@@ -1,0 +1,196 @@
+import { esc, format, duration, stamp } from '../lib.js'
+
+const labels = {
+  wan: '外网',
+  devices: '终端',
+  router: '路由器自身',
+  lan: '局域网互传',
+  ipv4: 'IPv4 终端',
+  ipv6: 'IPv6 终端',
+  unattributed: '独立未归属'
+}
+export function measured(value) {
+  if (!Number.isFinite(value)) throw Error()
+  return (value < 0 ? '−' : '') + format(Math.abs(value))
+}
+export function coverage(seconds, ctx) {
+  if (!Number.isSafeInteger(seconds) || seconds < 0 || seconds > ctx.to - ctx.from) throw Error()
+  return seconds
+    ? duration(seconds) + ' · ' + ((seconds * 100) / (ctx.to - ctx.from)).toFixed(1) + '%'
+    : '无覆盖'
+}
+export function connect(root, ctx, method, render, editor, parse) {
+  const view = root.querySelector('[data-live]')
+  const config = root.querySelector('[data-editor]')
+  let seq = 0
+  const refresh = async () => {
+    const current = ++seq
+    try {
+      const data = await ctx.read(method, { from: ctx.from, to: ctx.to })
+      if (!ctx.signal.aborted && seq === current) view.innerHTML = render(data, ctx)
+    } catch {
+      if (!ctx.signal.aborted && seq === current)
+        view.innerHTML =
+          '<p role="alert">读取失败，请检查采集服务。</p><button type="button" data-retry>重试</button>'
+    }
+  }
+  view.onclick = (e) => {
+    if (e.target.closest('[data-retry]')) refresh()
+  }
+  ctx.refresh(refresh)
+  const load = async () => {
+    if (!ctx.writable || ctx.privacy) {
+      config.hidden = true
+      return
+    }
+    try {
+      const initial = await ctx.config('traffic')
+      if (ctx.signal.aborted) return
+      config.innerHTML = editor(initial)
+      const form = config.querySelector('form')
+      const status = form.querySelector('output')
+      form.onsubmit = async (e) => {
+        e.preventDefault()
+        if (!ctx.writable || ctx.privacy || ctx.signal.aborted) return
+        let patch
+        try {
+          patch = parse(form)
+        } catch {
+          status.textContent = '请检查输入格式、重复项和数量限制。'
+          return
+        }
+        const fields = form.querySelector('fieldset')
+        fields.disabled = true
+        status.textContent = '正在保存…'
+        try {
+          const latest = await ctx.config('traffic')
+          if (Object.keys(patch).some((k) => JSON.stringify(latest[k]) !== JSON.stringify(initial[k]))) {
+            status.textContent = '配置已在别处更新，请重新打开页面后再编辑。'
+            return
+          }
+          const result = await ctx.save('traffic', { ...latest, ...patch })
+          if (ctx.signal.aborted) return
+          for (const k of Object.keys(patch)) initial[k] = result[k]
+          status.textContent = '已保存，新的统计从下一轮采样开始。'
+          await refresh()
+        } catch {
+          status.textContent = '保存失败，请检查配置、权限和服务状态。'
+        } finally {
+          fields.disabled = false
+        }
+      }
+    } catch {
+      if (!ctx.signal.aborted) {
+        config.innerHTML =
+          '<p role="alert">配置读取失败，未启用编辑。</p><button type="button">重试</button>'
+        config.querySelector('button').onclick = load
+      }
+    }
+  }
+  return Promise.all([refresh(), load()])
+}
+
+const fields = [
+  ['wans', '外网逻辑名称', 'wan wan6'],
+  ['lans', '内网逻辑名称', 'lan guest'],
+  ['excludeInterfaces', '排除实际接口', 'eth2'],
+  ['excludeCIDRs', '排除网段', '192.168.20.0/24']
+]
+function editor(c) {
+  const local = Object.entries(c.localCIDRs || {})
+    .flatMap(([n, ps]) => ps.map((p) => n + ' ' + p))
+    .join('\n')
+  return `<details><summary>计量范围</summary><form><fieldset><p>名称和网段用空格分隔。外网、内网各限 8 个，留空沿用启动设置。网段排除不改变网卡原始字节。</p>
+ ${fields.map(([k, label, hint]) => `<label>${label}<input name="${k}" placeholder="${hint}" maxlength="1600" value="${esc((c[k] || []).join(' '))}"></label>`).join('')}
+ <label>附加本地网段，每行填写逻辑名称和网段<textarea name="local" rows="3" maxlength="3000" placeholder="guest 192.168.30.0/24">${esc(local)}</textarea></label>
+ <label class="wf-diag-check"><input type="checkbox" name="lanTotal" ${c.lanTotal ? 'checked' : ''}>统计可观测的局域网互传</label>
+ <p>仅记录经过路由器转发的本地连接，原向为下载、回复为上传。排除 DNAT，桥内直通流量不可见。</p>
+ <button type="submit">保存范围</button></fieldset><output role="status"></output></form></details>`
+}
+function parse(form) {
+  const raw = new FormData(form)
+  const c = { localCIDRs: Object.create(null), lanTotal: raw.has('lanTotal') }
+  const valid = /^[a-zA-Z0-9_]{1,32}$/
+  const cidr = /^[a-fA-F0-9:.]+\/\d{1,3}$/
+  const names = new Set()
+  for (const [k] of fields) {
+    const list = raw.get(k).split(/\s+/).filter(Boolean)
+    const network = k === 'wans' || k === 'lans'
+    const re = network ? valid : k === 'excludeInterfaces' ? /^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,14}$/ : cidr
+    if (list.length > (network ? 8 : k === 'excludeInterfaces' ? 16 : 32) || list.some((n) => !re.test(n)))
+      throw Error()
+    if (network)
+      for (const n of list) {
+        if (names.has(n)) throw Error()
+        names.add(n)
+      }
+    c[k] = list
+  }
+  const lines = raw
+    .get('local')
+    .trim()
+    .split(/\n/)
+    .filter((l) => l.trim())
+  if (lines.length > 32) throw Error()
+  for (const line of lines) {
+    const [name, p, ...rest] = line.trim().split(/\s+/)
+    if (rest.length || !valid.test(name) || !cidr.test(p) || (c.lans.length && !c.lans.includes(name)))
+      throw Error()
+    ;(c.localCIDRs[name] ??= []).push(p)
+  }
+  return c
+}
+function report({ telemetry: t, issues, meters, history, difference, hardwareOffload }, ctx) {
+  if (!Array.isArray(issues) || !Array.isArray(history) || history.length > 96 || !meters || !t)
+    throw Error()
+  const links = (t.wans || [])
+    .map(
+      (w, i) =>
+        `<li>${ctx.privacy ? '外网 ' + (i + 1) : esc(w.name) + ' · ' + esc(w.device)}　${!w.known ? '未知' : w.up ? '已连接' : '未连接'}</li>`
+    )
+    .join('')
+  const rows = Object.entries(labels)
+    .filter(([k]) => meters[k]?.seconds)
+    .map(([k, label]) => {
+      const m = meters[k]
+      return `<article><strong>${label}</strong><div>↓ ${measured(m.down)}　↑ ${measured(m.up)}</div><small>${coverage(m.seconds, ctx)}</small></article>`
+    })
+    .join('')
+  const bins = history.filter((b) => b.seconds > 0)
+  const max = Math.max(1, ...bins.flatMap((b) => [Math.abs(b.down), Math.abs(b.up)]))
+  const line = (value) =>
+    `<div class="wf-diag-bar" data-sign="${value < 0 ? 'minus' : 'plus'}"><i style="width:${(Math.abs(value) * 50) / max}%"></i></div>`
+  return `<section><h3>当前采集状态</h3><ul>${links || '<li>没有外网状态</li>'}</ul>
+ <p>内网 ${ctx.privacy ? (t.lans || []).length + ' 个' : (t.lans || []).map(esc).join('、') || '未获取'} · 终端规则${t.rules ? '已加载' : '未就绪'} · 软件卸载${t.softwareOffload ? '已开启' : '未报告开启'} · 硬件卸载${hardwareOffload ? '已开启' : '未报告开启'}</p>
+ ${issues.map((i) => `<div class="wf-diag-note"><strong>${esc(i.message)}</strong><div>${esc(i.advice)}</div></div>`).join('') || '<p>当前未报告采集异常。</p>'}</section>
+ <section><h3>流量与覆盖</h3><div class="wf-diag-grid">${rows || '<p>所选时段暂无计量数据。</p>'}</div></section>
+ <section><h3>外网差异</h3><p>外网减去终端和路由器自身流量，仅比较共同覆盖时段。负值向左，正值向右。封装与代理会影响差异，不能据此判断未归属流量。</p>
+ ${difference?.seconds ? `<p><strong>↓ ${measured(difference.down)}　↑ ${measured(difference.up)}</strong> · 共同覆盖 ${coverage(difference.seconds, ctx)}</p>` : ''}
+ ${
+   bins.length
+     ? `<div class="wf-diag-list" tabindex="0" role="region" aria-label="差异历史">${history
+         .slice()
+         .reverse()
+         .map((b) => {
+           if (
+             !Number.isSafeInteger(b.from) ||
+             !Number.isSafeInteger(b.to) ||
+             !Number.isSafeInteger(b.seconds) ||
+             b.seconds < 0 ||
+             b.seconds > b.to - b.from ||
+             b.from >= b.to ||
+             b.from < ctx.from ||
+             b.to > ctx.to
+           )
+             throw Error()
+           return `<article><small>${stamp(b.from)} – ${stamp(b.to, 'hms')} · ${b.seconds ? duration(b.seconds) : '无共同覆盖'}</small>${b.seconds ? `<div>↓ ${measured(b.down)}${line(b.down)}</div><div>↑ ${measured(b.up)}${line(b.up)}</div>` : ''}</article>`
+         })
+         .join('')}</div>`
+     : '<p>所选时段没有共同覆盖。</p>'
+ }</section>`
+}
+export async function mount(root, ctx) {
+  root.innerHTML =
+    '<div class="wf-diag"><h2>计量诊断</h2><div data-live>正在读取…</div><section data-editor></section></div>'
+  await connect(root, ctx, 'traffic.diagnostics', report, editor, parse)
+}
