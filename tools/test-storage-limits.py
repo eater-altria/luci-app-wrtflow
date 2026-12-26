@@ -18,4 +18,4 @@ with TemporaryDirectory() as temp:
     overlay = Path(temp) / 'overlay.json'
     overlay.write_text(json.dumps({'Replace': {str(source): str(code)}}))
     subprocess.run(['go', 'test', '-race', '-count=1', '-v', f'-overlay={overlay}',
-                    '-run', '^Test(F07Limit|BackupLimit)', './daemon'], cwd=root, check=True)
+                    '-run', '^Test(F07Limit|BackupLimit|F17)', './daemon'], cwd=root, check=True)

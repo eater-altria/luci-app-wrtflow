@@ -28,23 +28,35 @@ IMAGES = {
     PREFIX + 'kernel.bin': 'ac821b8f23495f788fbc0f54e8fedd034ec214c41d2e34525147e004dc7648db',
     PREFIX + 'ext4-rootfs.img.gz': '5b531f01262b36bb4f69ef431c63857772ae2059dd26fd55f36a3107cc629e8a',
 }
+X86_PREFIX = 'immortalwrt-25.12.2-x86-64-generic-'
+X86_IMAGES = {
+    X86_PREFIX + 'kernel.bin': '980c16f57a5178abf0ac8fadbac2fcad965d92fbacf70c5334704b4aba420113',
+    X86_PREFIX + 'ext4-rootfs.img.gz': '73436986a4198e11aff90dd0bed1749b59ae417562236bcf8fd5415e1d4f97e0',
+}
 LUCI = '/cgi-bin/luci/admin/status/wrtflow'
 
 
-def firmware(download):
+def firmware(download, arch='aarch64_generic'):
+    images, base = IMAGES, BASE
+    if arch == 'x86_64':
+        images = X86_IMAGES
+        base = 'https://downloads.immortalwrt.org/releases/25.12.2/targets/x86/64/'
     CACHE.mkdir(parents=True, exist_ok=True)
     fetch = runpy.run_path(str(ROOT / 'tools/package-fetch.py'))['fetch']
-    for name, digest in IMAGES.items():
+    for name, digest in images.items():
         if download:
-            fetch(CACHE, BASE + name, digest)
+            fetch(CACHE, base + name, digest)
         path = CACHE / name
         if not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != digest:
             raise SystemExit('Missing or invalid ' + name + ', use --fetch for pinned images')
 
 
 class Guest:
-    def __init__(self, tmp, ram, current, previous):
-        with gzip.open(CACHE / (PREFIX + 'ext4-rootfs.img.gz')) as src, (tmp / 'root.img').open('wb') as dst:
+    def __init__(self, tmp, ram, current, previous, arch='aarch64_generic'):
+        self.arch = arch
+        x86 = arch == 'x86_64'
+        prefix = X86_PREFIX if x86 else PREFIX
+        with gzip.open(CACHE / (prefix + 'ext4-rootfs.img.gz')) as src, (tmp / 'root.img').open('wb') as dst:
             shutil.copyfileobj(src, dst)
         with tarfile.open(tmp / 'inputs.tar', 'w', format=tarfile.USTAR_FORMAT) as dest:
             dest.add(current.resolve(strict=True), arcname='new.apk', recursive=False)
@@ -54,12 +66,15 @@ class Guest:
             s.bind(('127.0.0.1', 0))
             self.port = s.getsockname()[1]
         fast = platform.system() == 'Darwin' and platform.machine() == 'arm64'
-        self.cmd = [
-            'qemu-system-aarch64', '-machine', 'virt,accel=' + ('hvf' if fast else 'tcg'),
-            '-cpu', 'host' if fast else 'cortex-a72', '-smp', '2', '-m', str(ram),
+        machine = (['qemu-system-x86_64', '-machine', 'pc,accel=tcg', '-cpu', 'max'] if x86 else
+                   ['qemu-system-aarch64', '-machine', 'virt,accel=' + ('hvf' if fast else 'tcg'),
+                    '-cpu', 'host' if fast else 'cortex-a72'])
+        console = 'ttyS0,115200' if x86 else 'ttyAMA0'
+        self.cmd = machine + [
+            '-smp', '2', '-m', str(ram),
             '-nographic', '-nodefaults', '-monitor', 'none', '-serial', 'stdio', '-no-reboot',
-            '-kernel', str(CACHE / (PREFIX + 'kernel.bin')),
-            '-append', 'console=ttyAMA0 root=/dev/vda rootwait rw',
+            '-kernel', str(CACHE / (prefix + 'kernel.bin')),
+            '-append', f'console={console} root=/dev/vda rootwait rw',
             '-drive', 'if=virtio,format=raw,file=root.img',
             '-drive', 'if=virtio,format=raw,readonly=on,file=inputs.tar',
             '-netdev', 'user,id=lan,restrict=on,net=10.81.0.0/24,hostfwd=tcp:127.0.0.1:%d-10.81.0.15:80' % self.port,
@@ -112,10 +127,12 @@ class Guest:
         time.sleep(3)
         self.send('')
         self.until(b'root@.*#', 30)
-        self.shell('tar -xf /dev/vdb -C /tmp')
+        # Preserve the kernel ring buffer (including OOM evidence). Keep link
+        # notifications out of the serial protocol during asynchronous boot.
+        self.shell('dmesg -n 1 && tar -xf /dev/vdb -C /tmp')
         self.shell('for i in $(seq 1 50); do ip link show br-lan >/dev/null 2>&1 && break; sleep 1; done; ip addr add 10.81.0.15/24 dev br-lan', 75)
         kernel = self.shell('uname -r && uname -m')
-        assert kernel.split() == ['6.12.103', 'aarch64'], kernel
+        assert kernel.split() == ['6.12.103', 'x86_64' if self.arch == 'x86_64' else 'aarch64'], kernel
         print('Guest Linux', kernel, flush=True)
         self.cookie = self.token = ''
 
@@ -171,7 +188,7 @@ class Guest:
         version = '2.0.0-r1' if self.new else '1.1.0-r3'
         self.shell('apk --no-network add --allow-untrusted /tmp/'+name+'.apk')
         installed = self.shell('apk list -I luci-app-wrtflow 2>/dev/null')
-        assert installed.split()[:2] == ['luci-app-wrtflow-' + version, 'aarch64_generic'], installed
+        assert installed.split()[:2] == ['luci-app-wrtflow-' + version, self.arch], installed
         print('Installed', installed, flush=True)
         return self.running()
 
@@ -477,16 +494,19 @@ def main():
     p.add_argument('--ram',type=int,choices=(128,256,512),default=256)
     p.add_argument('--upgrade',action='store_true')
     p.add_argument('--reboot',action='store_true')
-    p.add_argument('--current',type=Path,default=ROOT/'dist/luci-app-wrtflow-2.0.0-r1.aarch64_generic.apk')
-    p.add_argument('--previous',type=Path,default=ROOT/'dist/luci-app-wrtflow-1.1.0-r3.aarch64_generic.apk')
+    p.add_argument('--arch',choices=('aarch64_generic','x86_64'),default='aarch64_generic')
+    p.add_argument('--current',type=Path)
+    p.add_argument('--previous',type=Path)
     args=p.parse_args()
+    args.current = args.current or ROOT / f'dist/luci-app-wrtflow-2.0.0-r1.{args.arch}.apk'
+    args.previous = args.previous or ROOT / f'dist/luci-app-wrtflow-1.1.0-r3.{args.arch}.apk'
     for path in [args.current] + ([args.previous] if args.upgrade else []):
         if not path.is_file():
             p.error(f'Missing APK: {path}')
         print(path.name, hashlib.sha256(path.read_bytes()).hexdigest(), flush=True)
-    firmware(args.fetch)
+    firmware(args.fetch,args.arch)
     with tempfile.TemporaryDirectory(dir=CACHE) as work:
-        g=Guest(Path(work),args.ram,args.current,args.previous if args.upgrade else None)
+        g=Guest(Path(work),args.ram,args.current,args.previous if args.upgrade else None,args.arch)
         try:
             exercise(g,args.upgrade,args.reboot)
         except Exception:

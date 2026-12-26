@@ -1,0 +1,83 @@
+#!/bin/sh
+# Use an isolated checkout. No SSH, firmware download or external service.
+set -eu
+cd "$(dirname "$0")/.."
+export GOTOOLCHAIN=local GOPROXY=off GOWORK=off PYTHONDONTWRITEBYTECODE=1
+export GOMAXPROCS="${GOMAXPROCS:-4}"
+mkdir -p .work/checks
+
+backend() {
+    go vet -tags wrtflow_integration ./...
+    if ! go test -json -race -tags wrtflow_integration -timeout 360s -count=1 ./... >.work/checks/go.jsonl; then
+        grep -E '"Action":"fail"|--- FAIL:|WARNING: DATA RACE' .work/checks/go.jsonl >&2 || :
+        exit 1
+    fi
+    python3 - <<'PY'
+import collections, json
+stats = collections.Counter()
+with open('.work/checks/go.jsonl') as stream:
+    for row in map(json.loads, stream):
+        if row.get('Test') and row['Action'] in ('pass', 'skip', 'fail'):
+            stats['sub' if '/' in row['Test'] else 'top', row['Action']] += 1
+            if row['Action']=='skip':
+                print("Skipped in default build:", row['Test'])
+if stats['top','pass'] == 0:
+    raise SystemExit('No Go test results')
+print('Go race tests', dict(stats))
+PY
+    python3 tools/test-storage-limits.py
+    go run -race tests/router-quality.go --self-test
+    python3 tests/router-network-checks.py
+    python3 tests/router-transport-checks.py
+    python3 tests/router-transport-fixed.py
+}
+
+browser() {
+    npm test
+    npm run test:features
+    npm run test:ui
+    FULL_AXE=1 REVIEW_CONTRAST=1 QUICK=0 npm run test:platform
+    node tests/shell-history.mjs
+    node tests/browser-benchmark.mjs
+}
+
+packages() {
+    sh tests/package.sh
+    ARCH=aarch64_generic sh tools/build.sh
+}
+
+routers() {
+    # All guest commands require pre-verified local images and local packages.
+    test "$(cat build/arch)" = aarch64_generic
+    python3 tests/router-lifecycle.py --ram 256
+    python3 tests/router-lifecycle.py --ram 256 --upgrade --reboot
+    python3 tests/router-transport.py --ram 256
+    python3 tests/router-transport-sessions.py --ram 256
+    python3 tests/router-transport-http.py --ram 256
+    python3 tests/router-network.py --images .work/vm --daemon build/wrtflow
+    python3 tests/router-network.py --images .work/vm --daemon build/wrtflow --software-offload
+    python3 tests/router-network.py --images .work/vm --daemon build/wrtflow --exclude-guest
+    python3 tests/router-quality.py --vm-dir .work/vm
+    python3 tests/router-quality.py --vm-dir .work/vm --speed
+    python3 tests/router-lifecycle.py --arch x86_64 --ram 256
+    python3 tests/router-lifecycle.py --arch x86_64 --ram 256 --upgrade --reboot
+}
+
+benchmarks() {
+    go test ./daemon -run '^$' -bench '^Benchmark90DayQuery$' -benchmem -count=3
+    WRTFLOW_SCALE=1 sh tools/scale-benchmark.sh >.work/checks/scale.jsonl
+    cat .work/checks/scale.jsonl
+    npm run build
+    GOMAXPROCS=2 node tools/browser-benchmark.mjs
+}
+
+case "${1:-host}" in
+    backend) backend ;;
+    browser) browser ;;
+    host) backend; browser ;;
+    package) packages ;;
+    router) routers ;;
+    bench) benchmarks ;;
+    all) backend; browser; packages; routers; benchmarks ;;
+    *) echo "Usage: $0 [host|backend|browser|package|router|bench|all]" >&2; exit 2 ;;
+esac
