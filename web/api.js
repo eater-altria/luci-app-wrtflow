@@ -47,15 +47,36 @@ export async function connect(signal) {
   const session = await exchange('session', null, signal)
   const writable = session?.writable === true && !!session.token
   const read = (method, args) => request(method, args, signal)
+  const versions = new Map()
+  const editors = new WeakMap()
+  const pending = new Map()
+  const revision = (module, config) => (config ? editors.get(config) : versions.get(module))
+  async function editor(module, request) {
+    const ticket = Symbol()
+    pending.set(module, ticket)
+    const result = await request
+    if (ticket !== pending.get(module)) throw new Error('config_changed')
+    if (!result?.config || typeof result.config !== 'object') throw new Error('unavailable')
+    const version = result.revision
+    versions.set(module, version)
+    editors.set(result.config, version)
+    return result.config
+  }
   const write = async (method, args = {}) => {
     if (!writable) throw new Error('forbidden')
+    if (method === 'integrations.confirmCleanup' || method.startsWith('storage.')) {
+      const version = revision(method.split('.')[0])
+      if (version && !Object.hasOwn(args, 'revision')) args = { ...args, revision: version }
+    }
     return exchange('manage', { version: 1, method, args }, signal, session.token)
   }
   return {
     writable,
     read,
     write,
-    config: async (module) => (await read('config.get', { module })).config,
-    save: async (module, config) => (await write('config.set', { module, config })).config
+    revision,
+    config: (module) => editor(module, read('config.get', { module })),
+    save: (module, config, expected = revision(module)) =>
+      editor(module, write('config.set', { module, config, revision: expected }))
   }
 }

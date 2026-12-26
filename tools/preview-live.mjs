@@ -145,7 +145,7 @@ export async function livePreview({
               if (
                 !Object.hasOwn(q.args, 'module') ||
                 !Object.hasOwn(q.args, 'config') ||
-                Object.keys(q.args).length !== 2
+                Object.keys(q.args).some((k) => !['module', 'config', 'revision'].includes(k))
               )
                 return error(403)
               if (
