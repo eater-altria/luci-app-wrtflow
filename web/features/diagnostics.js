@@ -92,6 +92,11 @@ export function connect(root, ctx, method, render, editor, parse, bind) {
         try {
           patch = parse(form, defaultLAN)
         } catch (err) {
+          if (err.message === 'carrier') {
+            status.textContent =
+              '请检查承载绑定。每行填写已选外网逻辑名称和专用接口名，最多 8 行，不能重复或使用 lo。'
+            return
+          }
           if (err.message === 'unselected_lan') {
             status.textContent = '附加网段所属网络未参与采集，请在内网逻辑名称中填写对应网络。'
             return
@@ -158,6 +163,9 @@ const fields = [
   ['excludeCIDRs', '排除网段', '192.168.20.0/24']
 ]
 function editor(c) {
+  const carriers = Object.entries(c.pppoeCarriers || {})
+    .map(([network, device]) => network + ' ' + device)
+    .join('\n')
   const counters = Object.entries(c.counterLimits || {})
     .map(([name, v]) => name + ' ' + v.bits + ' ' + v.maxMbps)
     .join('\n')
@@ -166,6 +174,9 @@ function editor(c) {
     .join('\n')
   return `<details><summary>计量范围</summary><form><fieldset><p>名称和网段用空格分隔。外网、内网各限 8 个，留空沿用启动设置。网段排除不改变网卡原始字节。</p>
  ${fields.map(([k, label, hint]) => `<label>${label}<input name="${k}" placeholder="${hint}" maxlength="1600" value="${esc((c[k] || []).join(' '))}"></label>`).join('')}
+ <div class="wf-diag-binding"><label>PPPoE 专用承载接口（可选）<textarea name="pppoeCarriers" aria-describedby="carrier-help" rows="2" maxlength="512" spellcheck="false" placeholder="wan eth0.2">${esc(carriers)}</textarea></label>
+ <p id="carrier-help">每行填写一个外网逻辑名称和一个专用承载接口名，用空格分隔。须同时在上方外网逻辑名称中选中，最多 8 行。仅在确认接口独占时绑定，勿用共享接口或 lo。</p>
+ <p>切换来源后重新建立基线，只改变后续外网汇总，不重算历史。若绑定失效或承载共享，受影响的在线线路暂不计量，不自动换层。服务和探测仍使用三层接口。清空并保存可恢复默认计量，回退旧版前请先清空并保存。</p></div>
  <label>附加本地网段，每行填写逻辑名称和网段<textarea name="local" rows="3" maxlength="3000" placeholder="guest 192.168.30.0/24">${esc(local)}</textarea></label>
  <label>已知计数器，每行填写实际接口名、位宽、单向上限（Mbps）<textarea name="counters" rows="2" maxlength="1200" placeholder="eth0 32 1000">${esc(counters)}</textarea></label><p>只在确认位宽为 32 或 64 时填写。位宽未知时，正常正向增量按单向上限 1,000,000 Mbps 计量，计数器回退时不推断回绕。增量超限或可能多次回绕的区间留空。</p>
  <label class="wf-diag-check"><input type="checkbox" name="lanTotal" ${c.lanTotal ? 'checked' : ''}>统计可观测的局域网互传</label>
@@ -195,6 +206,30 @@ function parse(form, defaultLAN) {
       }
     c[k] = list
   }
+  const bindings = raw
+    .get('pppoeCarriers')
+    .split(/\n/)
+    .filter((line) => line.trim())
+  const carriers = Object.create(null)
+  const used = new Set()
+  if (bindings.length > 8) throw Error('carrier')
+  for (const line of bindings) {
+    const [network, device, ...rest] = line.trim().split(/\s+/)
+    if (
+      rest.length ||
+      !c.wans.includes(network) ||
+      !device ||
+      !/^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,14}$/.test(device) ||
+      device === 'lo' ||
+      Object.hasOwn(carriers, network) ||
+      used.has(device)
+    )
+      throw Error('carrier')
+    carriers[network] = device
+    used.add(device)
+  }
+  // Keep the key for conflict detection. JSON omits it when removing the last binding.
+  c.pppoeCarriers = bindings.length ? carriers : undefined
   const counters = raw
     .get('counters')
     .split(/\n/)
@@ -409,7 +444,53 @@ function differences(diff, common, ctx) {
   ${!bytes(down) || !bytes(up) || !down || !up ? '<small>共同覆盖的外网字节缺失、覆盖时长不一致或分母为零时，对应差异率未知。</small>' : ''}`
 }
 
-function report({ telemetry: t, issues, meters, history, difference, commonWAN, hardwareOffload }, ctx) {
+function pppoeComparison(paths, wans, stale, ctx) {
+  if (!Array.isArray(paths) || !paths.length) return ''
+  if (paths.length > 8) throw Error()
+  const sources = new Map([
+    ['logical', '会话接口'],
+    ['carrier', '承载接口'],
+    ['unavailable', '不可用']
+  ])
+  const valid = (m) =>
+    Number.isSafeInteger(m?.seconds) &&
+    m.seconds > 0 &&
+    m.seconds <= ctx.to - ctx.from &&
+    [m.down, m.up].every((n) => Number.isInteger(n) && n >= 0)
+  const rows = paths
+    .map(({ name, logical, carrier, source, session, underlay }, i) => {
+      const index = wans.findIndex((w) => w.name === name)
+      const title = ctx.privacy ? (index < 0 ? '线路 ' + (i + 1) : '外网 ' + (index + 1)) : esc(name)
+      const selected = stale ? '未知' : (sources.get(source) ?? '未知')
+      const paired = valid(session) && valid(underlay) && session.seconds === underlay.seconds
+      const layer = (label, device, meter) => {
+        const suffix = ctx.privacy || !device ? '' : ' · ' + esc(device)
+        const value = paired ? '↓ ' + measured(meter.down) + '　↑ ' + measured(meter.up) : '未知'
+        return `<div><span>${label}${suffix}</span><strong>${value}</strong></div>`
+      }
+      return `<article data-pppoe><header><h4>${title}</h4><span>当前计量来源 · ${selected}</span></header>
+    ${layer('会话', logical, session)}${layer('承载', carrier, underlay)}
+    <small>${paired ? '共同覆盖 ' + coverage(session.seconds, ctx) : '无共同覆盖或读数不完整'}</small></article>`
+    })
+    .join('')
+  return `<section><h3>PPPoE 双层对照</h3>
+    <p>按当前接口映射查询所选时段，只比较两层都有读数的区间。历史拓扑和拨号会话可能已变更。</p>
+    <div class="wf-diag-grid">${rows}</div>
+    <p>每条外网只取一层计入汇总，两层不可相加。承载可能共享，也可能包含封装开销。流量卸载会影响读数，差值不能证明发生了卸载或由代理引起。</p></section>`
+}
+
+function issueText(issue, privacy) {
+  if (privacy && issue.code === 'pppoe_gap')
+    return ['PPPoE 两层读数差异较大', '请核对封装开销、共享承载和流量卸载。']
+  if (privacy && issue.code === 'pppoe_conflict')
+    return ['PPPoE 计量来源冲突', '受影响的在线外网汇总留空，不自动换层。请核对承载绑定。']
+  return [issue.message, issue.advice]
+}
+
+function report(
+  { telemetry: t, pppoe, issues, meters, history, difference, commonWAN, hardwareOffload },
+  ctx
+) {
   if (!Array.isArray(issues) || !Array.isArray(history) || history.length > 96 || !meters || !t)
     throw Error()
   const stale = issues.some((i) => i.code === 'stale')
@@ -446,9 +527,19 @@ function report({ telemetry: t, issues, meters, history, difference, commonWAN, 
   return `<section><h3>当前采集状态</h3><ul>${links || '<li>没有外网状态</li>'}</ul>
  <p>当前所选外网 IPv6 地址${address}。下方 IPv6 终端覆盖仅反映所选时段的计量。地址和流量都不能代替主动连通性检测。</p>
  <p>内网 ${ctx.privacy ? (t.lans || []).length + ' 个' : (t.lans || []).map(esc).join('、') || '未获取'} · 终端规则${stale ? '未知' : t.rules ? '已加载' : '未就绪'} · 软件卸载配置${setting(t.softwareOffload)} · 硬件卸载配置${setting(hardwareOffload)}。配置开关无法确认实际加速状态。</p>
- ${issues.map((i) => `<div class="wf-diag-note"><strong>${esc(i.message)}</strong><div>${esc(i.advice)}</div></div>`).join('') || '<p>当前未报告采集异常。</p>'}</section>
+ ${
+   issues
+     .map((i) => issueText(i, ctx.privacy))
+     .map(
+       ([message, advice]) =>
+         `<div class="wf-diag-note"><strong>${esc(message)}</strong><div>${esc(advice)}</div></div>`
+     )
+     .join('') || '<p>当前未报告采集异常。</p>'
+ }</section>
+ ${pppoeComparison(pppoe, t.wans || [], stale, ctx)}
  <section><h3>流量与覆盖</h3>${hasData ? '' : '<p>所选时段暂无计量数据。请调整时间范围或检查采集状态。</p>'}<div class="wf-diag-grid">${rows}</div></section>
  <section><h3>外网差异</h3><p>外网减去终端和路由器自身流量，仅比较共同覆盖时段。零轴上方为正，下方为负。</p>
+ <p>路由器自身的入站与出站（input/output）包含代理对外连接，终端另计客户端到代理的连接。同一业务可能在两处计量，使差额为负。不能将终端和本机流量相加作为外网总量。DIRECT 表示代理选择直连出口，不代表客户端绕过代理。</p>
  ${differences(difference, commonWAN, ctx)}
  ${trend(history, ctx)}
  <details data-explain><summary data-keep="explain">为什么会有差异？</summary><p>部分内核的出口计数每包包含额外 14 字节以太网头。封装和代理都会影响差异，不能据此判断未归属流量。</p></details></section>`

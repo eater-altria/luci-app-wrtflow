@@ -264,3 +264,29 @@
 .wf-diag .wf-diag-diff strong {
   margin-inline-start: auto;
 }
+.wf-diag [data-pppoe] header {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  align-items: baseline;
+  justify-content: space-between;
+}
+.wf-diag [data-pppoe] h4 {
+  margin: 0;
+}
+.wf-diag [data-pppoe] header span {
+  color: var(--accent-text);
+  font-size: 0.875rem;
+}
+.wf-diag [data-pppoe] strong {
+  display: block;
+  margin-top: 4px;
+}
+.wf-diag-binding {
+  padding: 12px;
+  border: 1px solid var(--separator);
+  border-radius: var(--radius-md);
+}
+.wf-diag-binding p {
+  margin-top: 8px;
+}

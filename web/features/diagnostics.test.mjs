@@ -263,6 +263,113 @@ test('traffic trend, gaps, paging, services and accessible mobile layout', async
     assert.match(await live.innerText(), /IPv6 地址未知/)
     assert.match(await live.locator('[data-meter="ipv6"]').innerText(), /未知/)
     await audit()
+    assert.equal(await live.locator('[data-pppoe]').count(), 0)
+    await page.evaluate(async () => {
+      window.settings = { revision: 5, autoServices: true }
+      window.writes = []
+      ctx.config = async () => structuredClone(settings)
+      ctx.save = async (_, config, expected) => {
+        writes.push(expected)
+        settings = JSON.parse(JSON.stringify(config))
+        return structuredClone(settings)
+      }
+      const session = { down: 123, up: 0, seconds: 60 }
+      payload.pppoe = ['logical', 'carrier', 'unavailable'].map((source, i) => ({
+        source,
+        name: 'privateLink' + i,
+        logical: 'privatePPP' + i,
+        carrier: 'privateEth' + i,
+        session: i === 2 ? { ...session, seconds: 0 } : session,
+        underlay: { down: 456, up: 12, seconds: i === 2 ? 0 : 60 }
+      }))
+      payload.telemetry.wans = payload.pppoe
+        .slice()
+        .reverse()
+        .map((r) => ({ name: r.name, device: r.logical, up: true, known: true }))
+      payload.issues = ['pppoe_gap', 'pppoe_conflict'].map((code) => ({
+        code,
+        message: 'privateLink',
+        advice: 'privateEth'
+      }))
+      await features.diag(root, ctx)
+    })
+    const paths = live.locator('[data-pppoe]')
+    assert.equal(await paths.count(), 3)
+    assert.match(await paths.first().innerText(), /当前.*会话[\s\S]*123 B[\s\S]*0 B[\s\S]*456 B[\s\S]*12 B/)
+    assert.match(await paths.nth(1).innerText(), /当前.*承载/)
+    assert.match(await paths.last().innerText(), /不可用[\s\S]*无共同覆盖/)
+    assert.doesNotMatch(await paths.last().innerText(), /\d B/)
+    assert.match(await live.innerText(), /DIRECT/)
+    assert.match(await paths.first().innerText(), /privatePPP0[\s\S]*privateEth0/)
+    assert.match(await paths.first().innerText(), /共同覆盖 60 秒/)
+    assert.match(await rates.first().innerText(), /−30 B/)
+    await page.locator('[data-editor] summary').click()
+    const carriers = page.locator('[name=pppoeCarriers]')
+    const networks = page.locator('[name=wans]')
+    const save = page.getByRole('button', { name: '保存范围' })
+    assert.equal(await carriers.inputValue(), '')
+    await audit()
+    await save.click()
+    await page.locator('output').filter({ hasText: '配置已保存' }).waitFor()
+    assert.equal(await page.evaluate(() => Object.hasOwn(settings, 'pppoeCarriers')), false)
+    await carriers.fill('wan eth1')
+    await save.click()
+    assert.match(await page.innerText('output'), /承载/)
+    await networks.fill('wan wan2')
+    for (const bad of [
+      'other eth1',
+      'wan lo',
+      'wan',
+      'wan eth1 extra',
+      'wan eth/1',
+      'wan 1234567890123456',
+      'wan eth1\nwan eth2',
+      'wan eth1\nwan2 eth1'
+    ]) {
+      await carriers.fill(bad)
+      await save.click()
+      assert.match(await page.innerText('output'), /承载/)
+    }
+    assert.equal(await page.evaluate(() => writes.length), 1)
+    await carriers.fill('wan eth0.2\nwan2 eth1')
+    await page.evaluate(() => reloadTraffic())
+    assert.equal(await carriers.inputValue(), 'wan eth0.2\nwan2 eth1')
+    await save.click()
+    await page.locator('output').filter({ hasText: '配置已保存' }).waitFor()
+    assert.deepEqual(
+      await page.evaluate(() => [settings.pppoeCarriers, settings.autoServices, settings.revision, writes]),
+      [{ wan: 'eth0.2', wan2: 'eth1' }, true, 7, ['original', 'original']]
+    )
+    await page.evaluate(() => features.diag(root, ctx))
+    await page.locator('[data-editor] summary').click()
+    assert.equal(await carriers.inputValue(), 'wan eth0.2\nwan2 eth1')
+    await carriers.fill('')
+    await save.click()
+    await page.locator('output').filter({ hasText: '配置已保存' }).waitFor()
+    assert.equal(await page.evaluate(() => settings.pppoeCarriers), undefined)
+    await page.evaluate(() => {
+      settings.pppoeCarriers = { wan: 'eth7' }
+    })
+    await save.click()
+    await page.locator('output').filter({ hasText: '别处更新' }).waitFor()
+    assert.equal(await page.evaluate(() => writes.length), 3)
+    await page.evaluate(() => features.diag(root, { ...ctx, writable: false }))
+    assert.equal(await carriers.count(), 0)
+    assert.equal(await paths.count(), 3)
+    await page.evaluate(() => features.diag(root, { ...ctx, privacy: true }))
+    assert.equal(await carriers.count(), 0)
+    assert.doesNotMatch(await page.innerHTML('main'), /private|eth7/)
+    assert.match(await paths.first().innerText(), /外网 3/)
+    assert.match(await live.innerText(), /两层读数差异较大/)
+    assert.match(await live.innerText(), /计量来源冲突/)
+    await audit()
+    await page.evaluate(async () => {
+      payload.issues = [{ code: 'stale', message: '过期', advice: '等待' }]
+      payload.pppoe[0].session.seconds = 59
+      await reloadTraffic()
+    })
+    assert.match(await paths.first().innerText(), /当前.*未知/)
+    assert.doesNotMatch(await paths.first().innerText(), /123 B|456 B/)
     await page.evaluate(() => {
       ctx.to = ctx.from + 86400
       Object.assign(payload.services[0], { seconds: 86399, hairpinSeconds: 1 })
