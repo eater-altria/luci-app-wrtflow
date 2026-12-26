@@ -45,39 +45,49 @@ const report = {
 // browser's own time origin and frame clock are used for navigation metrics.
 function observe() {
   const m = (window.__bench = { startEpochMs: performance.timeOrigin })
+  let chartBefore = false,
+    readyBefore = false
+  function visible(el, plot = false) {
+    if (!el?.checkVisibility({ visibilityProperty: true, opacityProperty: true })) return false
+    const box = el.getBoundingClientRect()
+    if (!(box.width > 0) || (!box.height && el.localName !== 'path')) return false
+    return !plot || (box.right > 0 && box.left < innerWidth && box.bottom > 0 && box.top < innerHeight)
+  }
   function frame() {
-    const plot = document.querySelector('#plot-area svg .curve.download')
     const error = document.querySelector('#error:not([hidden])')
     if (error) {
-      m.failure = error.innerText
+      m.failure = error.innerText || 'dashboard error'
       return
     }
-    if (!m.curveMs && plot && plot.getAttribute('d')) {
-      const box = plot.getBoundingClientRect()
-      if (
-        box.width > 0 &&
-        box.right > 0 &&
-        box.left < innerWidth &&
-        box.bottom > 0 &&
-        box.top < innerHeight &&
-        plot.checkVisibility({ visibilityProperty: true, opacityProperty: true })
-      ) {
-        m.curveMs = performance.now()
-        requestAnimationFrame(() => {
-          m.firstChartMs = performance.now()
-        })
-      }
+    const svg = document.querySelector('#plot-area svg')
+    const loaded = !!document.querySelector('#dashboard[aria-busy=false]')
+    if (loaded && visible(document.querySelector('#chart-empty:not([hidden])'))) {
+      m.chartType = 'empty'
+      m.failure = 'no chart data'
+      return
     }
-    if (
-      m.curveMs &&
-      document.querySelector('#dashboard[aria-busy=false]') &&
-      document.querySelector('#overview-cards:not([hidden]) [data-card=online]') &&
-      document.querySelector('#rows tr')
-    ) {
-      requestAnimationFrame(() => {
-        m.readyMs = performance.now()
-      })
-    } else requestAnimationFrame(frame)
+    const down = svg?.querySelector('.curve.download')
+    const points = svg?.querySelectorAll('circle[fill="var(--download)"]')
+    const shape = down || points?.[0]
+    const up = svg?.querySelector(down ? '.curve.upload' : 'rect[fill="var(--upload)"]')
+    const chart = (m.chartVisible = visible(svg, true) && visible(shape, true) && visible(up, true))
+    if (chart) {
+      m.chartType = down ? 'curve' : points.length === 1 ? 'point' : 'points'
+      m.curveMs ??= performance.now()
+      if (chartBefore) m.firstChartMs ??= performance.now()
+    }
+    const online = document.querySelector('#overview-cards [data-card=online] strong')
+    const entry = document.querySelector('#rows tr[data-target] button.entry')
+    m.onlineVisible = visible(online) && /^\d+$/.test(online.textContent.trim())
+    m.rankingVisible = visible(entry) && !!entry.innerText.trim()
+    const ready = chart && loaded && m.onlineVisible && m.rankingVisible
+    if (ready && readyBefore) {
+      m.readyMs = performance.now()
+      return
+    }
+    chartBefore = chart
+    readyBefore = ready
+    requestAnimationFrame(frame)
   }
   requestAnimationFrame(frame)
 }
@@ -85,6 +95,9 @@ function observe() {
 function redraw(count) {
   const button = document.querySelector('[data-line=up]')
   const area = document.querySelector('#plot-area')
+  const curve = window.__bench.chartType === 'curve'
+  const down = curve ? '.curve.download' : 'circle[fill="var(--download)"]'
+  const upShape = curve ? '.curve.upload' : 'rect[fill="var(--upload)"]'
   const samples = []
   for (let i = 0; i < count; i++) {
     const old = area.querySelector('svg')
@@ -98,11 +111,11 @@ function redraw(count) {
     if (
       svg === old ||
       !(width > 0) ||
-      !svg.querySelector('.curve.download') ||
-      !!svg.querySelector('.curve.upload') !== up ||
+      !svg.querySelector(down) ||
+      !!svg.querySelector(upShape) !== up ||
       button.ariaPressed !== String(up)
     )
-      throw Error('legend did not redraw the expected curves')
+      throw Error('legend did not redraw the expected series')
     samples.push(elapsed)
   }
   return samples
@@ -122,7 +135,11 @@ async function prepare(browser, base, client) {
   page.on('requestfailed', (r) => sample.errors.push(r.failure()?.errorText || 'failed request'))
   page.on('response', (r) => {
     if (!r.ok()) sample.errors.push(new URL(r.url()).pathname + ' HTTP ' + r.status())
-    if (r.request().resourceType() === 'fetch') responses.push(r)
+    if (r.request().resourceType() === 'fetch') {
+      const record = { path: new URL(r.url()).pathname, status: r.status() }
+      sample.http.push(record)
+      responses.push({ r, record })
+    }
   })
   await page.addInitScript(observe)
   return { page, context, sample, responses, base }
@@ -142,46 +159,62 @@ async function navigate({ page, sample, base }) {
 
 // Inspect the production requests only after all clients have finished loading.
 // Do not issue synthetic count queries that would compete for Go reader slots.
-async function validate({ sample, responses }, devices) {
-  if (sample.timeout) return
+async function validate({ sample, responses, page }, devices) {
   const pair = responses.slice()
-  for (const r of pair) {
-    const path = new URL(r.url()).pathname
-    const record = { path, status: r.status() }
-    sample.http.push(record)
+  const diagnostic = sample.errors.length
+    ? page
+        .evaluate(() => ({
+          ...window.__bench,
+          loadMs: performance.getEntriesByType('navigation')[0]?.loadEventEnd
+        }))
+        .then((m) => Object.assign(sample, m))
+    : null
+  const bodies = pair.map(async ({ r, record }) => {
+    const { path } = record
     const result = await r.json()
     if (result.error) {
       record.error = result.error
       sample.errors.push(path + ' ' + result.error)
-      continue
+      return
     }
     if (path === '/data') {
       const keys = result.rows.filter((x) => x.role === 'device').map((x) => x.key)
       sample.actualDevices = new Set(keys).size
       sample.points = result.series.length
+      sample.resolution = result.resolution
+      sample.step = result.step
       if (sample.actualDevices !== devices || keys.length !== devices || !sample.points)
         throw Error('unexpected dashboard size')
     } else if (path === '/api' && result.version === 1) {
       sample.online = result.data.online
     }
-  }
+  })
+  await Promise.all(
+    [...bodies, diagnostic].map(async (job) => {
+      try {
+        await job
+      } catch (err) {
+        sample.errors.push('diagnostic ' + err.message)
+      }
+    })
+  )
   if (pair.length !== 2) throw Error('expected dashboard and summary')
   if (!sample.errors.length && (sample.actualDevices !== devices || sample.online !== devices))
     throw Error('unexpected device count')
 }
 
-async function timed(client, phase, work) {
+async function timed(client, phase, work, budget = timeout) {
   const { sample } = client
   let timer
   try {
     await Promise.race([
       work(),
       new Promise((_, reject) => {
-        timer = setTimeout(() => reject(new Error('benchmark timeout')), timeout)
+        timer = setTimeout(() => reject(new Error('benchmark timeout')), budget)
       })
     ])
   } catch (err) {
-    sample.timeout = err.name === 'TimeoutError' || err.message === 'benchmark timeout'
+    sample.timeout ||= err.name === 'TimeoutError' || err.message === 'benchmark timeout'
     sample.errors.push(phase + ' ' + err.message)
   } finally {
     clearTimeout(timer)
@@ -194,7 +227,16 @@ async function round(browser, base, group, index) {
   )
   try {
     await Promise.all(clients.map((c) => timed(c, 'navigate', () => navigate(c))))
-    await Promise.all(clients.map((c) => timed(c, 'validate', () => validate(c, group.devices))))
+    await Promise.all(
+      clients.map((c) =>
+        timed(
+          c,
+          'validate',
+          () => validate(c, group.devices),
+          c.sample.errors.length ? Math.min(timeout, 1000) : timeout
+        )
+      )
+    )
     // The slowest navigation must finish before any client benchmarks layout.
     await Promise.all(
       clients.map((c) =>

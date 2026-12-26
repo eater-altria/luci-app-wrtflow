@@ -9,7 +9,7 @@
     "preview": "npm run build && node tools/preview-live.mjs",
     "preview:legacy": "node tools/preview.mjs",
     "test:features": "npm run build && node --test --test-concurrency=2 web/features/*.test.mjs",
-    "test:platform": "npm run build && node tests/shell-browser.mjs && node tests/platform-browser.mjs",
+    "test:platform": "npm run build && node tests/shell-browser.mjs && node tests/platform-browser.mjs && node tests/platform-actions.mjs",
     "test:ui": "node tests/browser.mjs"
   },
   "devDependencies": {
