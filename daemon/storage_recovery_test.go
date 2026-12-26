@@ -161,3 +161,33 @@ func TestScheduledBackupProblemSurvivesOrdinarySaves(t *testing.T) {
 		t.Fatal(d.info(), a.r.Signals())
 	}
 }
+
+func TestInventoryBudgetSeparatesHistoryFromBackups(t *testing.T) {
+	if testing.Short() {
+		t.Skip("wide storage directory")
+	}
+	a, c := isolatedService(t)
+	d := a.disk
+	cfg := *d.options.Load()
+	cfg.BackupCount = 1
+	cfg.BackupHours = 1
+	d.module().Apply(a.r, cfg)
+	dir := d.directories(&cfg)["scheduled"]
+	checkedF01(t, os.MkdirAll(dir, 0700))
+	for i := range 2 {
+		checkedF01(t, os.WriteFile(filepath.Join(dir, fmt.Sprintf("wrtflow-%d-12.wfb", t0+int64(i))), []byte("test"), 0600))
+	}
+	// Wide histories can legitimately contain many more segments than there
+	// are backups. Enumeration must remain bounded and visit later entries.
+	for i := range 16385 {
+		checkedF01(t, os.WriteFile(filepath.Join(c.history, fmt.Sprintf("file-%05d", i)), nil, 0600))
+	}
+	checkedF01(t, os.WriteFile(filepath.Join(c.history, "wrtflow-1735732800-22.wfb"), []byte("manual"), 0600))
+	if err := d.rotate(&cfg); err != nil {
+		t.Error(err)
+	}
+	list, err := d.inventory(&cfg)
+	if err != nil || len(list) != 2 || list[0].Name == list[1].Name {
+		t.Fatalf("got %d backups: %v", len(list), err)
+	}
+}

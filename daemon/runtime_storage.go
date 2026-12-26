@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -388,6 +387,10 @@ func (d *diskWorker) confirm(j diskJob) (string, error) {
 }
 
 func (d *diskWorker) inventory(c *storageConfig) ([]backupEntry, error) {
+	return d.listBackups(c, false)
+}
+
+func (d *diskWorker) listBackups(c *storageConfig, scheduledOnly bool) ([]backupEntry, error) {
 	d.store.backupMountPoint = d.backupMount(c)
 	var problem error
 	files := []backupEntry{}
@@ -398,41 +401,49 @@ func (d *diskWorker) inventory(c *storageConfig) ([]backupEntry, error) {
 		}
 	}
 	for kind, dir := range dirs {
+		if scheduledOnly && kind != "scheduled" {
+			continue
+		}
 		if err := d.checkSource(dir); err != nil {
 			if !os.IsNotExist(err) {
 				problem = err
 			}
 			continue
 		}
-		f, err := os.Open(dir)
-		if err != nil {
-			problem = err
-			continue
-		}
-		entries, err := f.ReadDir(16385)
-		f.Close()
-		if err != nil && len(entries) == 0 && !errors.Is(err, io.EOF) {
-			problem = err
-			continue
-		}
-		if len(entries) > 16384 {
-			problem = errors.New("backup_directory_limit")
-			continue
-		}
-		for _, item := range entries {
+
+		// History files may outnumber backups by several orders of magnitude.
+		// Scan bounded batches and charge only actual backups to the list cap.
+		budget, matched := maxStorageEntries, 0
+		err := scanStorage(dir, &budget, func(item os.DirEntry) error {
 			if !backupName.MatchString(item.Name()) || item.Type()&os.ModeSymlink != 0 {
-				continue
+				return nil
 			}
 			fi, err := item.Info()
-			if err != nil || !fi.Mode().IsRegular() {
-				continue
+			if err != nil {
+				return err
+			}
+			if !fi.Mode().IsRegular() {
+				return nil
 			}
 			at, err := strconv.ParseInt(strings.Split(item.Name(), "-")[1], 10, 64)
 			if err != nil || at <= 0 {
-				continue
+				return nil
 			}
-			files = append(files, backupEntry{Name: kind + "/" + item.Name(), Ref: backupRef(dir, fi), At: at, Bytes: fi.Size(), Kind: kind})
+			matched++
+			if matched > 16384 {
+				return errors.New("backup_directory_limit")
+			}
+			ref := backupRef(dir, fi)
+			if ref == "" {
+				return errors.New("backup_changed")
+			}
+			files = append(files, backupEntry{Name: kind + "/" + item.Name(), Ref: ref, At: at, Bytes: fi.Size(), Kind: kind})
+			return nil
+		})
+		if err != nil {
+			problem = err
 		}
+
 	}
 	sort.Slice(files, func(i, j int) bool {
 		if files[i].At == files[j].At {
@@ -444,7 +455,7 @@ func (d *diskWorker) inventory(c *storageConfig) ([]backupEntry, error) {
 }
 
 func (d *diskWorker) rotate(c *storageConfig) error {
-	list, err := d.inventory(c)
+	list, err := d.listBackups(c, true)
 	if err != nil {
 		return err
 	}
@@ -453,7 +464,7 @@ func (d *diskWorker) rotate(c *storageConfig) error {
 		if e.Kind == "scheduled" {
 			count++
 			if count > c.BackupCount {
-				if err := d.remove(c, e.Name); err != nil {
+				if err := d.removeReference(c, e.Name, e.Ref); err != nil {
 					return err
 				}
 			}
@@ -463,6 +474,10 @@ func (d *diskWorker) rotate(c *storageConfig) error {
 }
 
 func (d *diskWorker) remove(c *storageConfig, name string) error {
+	return d.removeReference(c, name, "")
+}
+
+func (d *diskWorker) removeReference(c *storageConfig, name, ref string) error {
 	dir, base, err := d.resolve(c, name)
 	if err != nil {
 		return err
@@ -472,7 +487,7 @@ func (d *diskWorker) remove(c *storageConfig, name string) error {
 	}
 	path := filepath.Join(dir, base)
 	fi, err := os.Lstat(path)
-	if err != nil || !fi.Mode().IsRegular() {
+	if err != nil || !fi.Mode().IsRegular() || ref != "" && backupRef(dir, fi) != ref {
 		return errInvalid
 	}
 	if err = os.Remove(path); err != nil {
