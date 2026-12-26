@@ -1,0 +1,11 @@
+# alerts
+
+空配置关闭全部规则与通知。zone 默认 Local，可用 IANA 时区。quiet 可填 HH:MM-HH:MM，左闭右开，支持跨午夜。rules 最多 32 条，每条包含唯一 id（1–32 位字母数字、下划线或短横线）、name、enabled、level（info/warning/critical）、target（wan、d: 地址或 g:组名）、any（默认全部满足）、count（1–720）、duration（0–86400 秒）、cooldown（0–604800 秒）和 1–6 个 conditions。
+
+条件 metric 取公共 quality 和 system 信号、offline、device.new、wan.ip、rate、bytes 或 deviation。threshold 为大于等于的正阈值，布尔和事件填 1。后三个流量指标需 direction 取 down/up/total，单位分别为 B/s、B 和百分比。bytes 的 window 取 day/week/month（当地午夜、周一或月初起算）、24h 或 30d。deviation 比较最近一小时与前一小时的平均速率增幅，要求两段各覆盖至少 90% 且基线大于零。累计量使用已观测数据。含历史条件的整条规则按需每分钟后台评估，其余按样本评估。事件独立为单条件即时规则，device.new 用 wan 匹配任意新设备，通知后直接记入历史。未知中断连续计数，保留活动状态。
+
+channels 最多 6 个，每个 kind 唯一，enabled 默认关闭。webhook 使用完整 HTTPS url，bark 使用服务根 url 与 token 设备码，telegram 使用 token 与 chat（固定官方端点），gotify 使用根 url 与 token，ha 使用完整服务 url 与 token，smtp 使用 smtps://主机:端口、from（兼登录名）、to 与 password。URL 和密钥通过平台掩码保留，快照不含渠道配置。通知合并一秒内的消息，队列有界，单次最多 8 秒，暂时性 HTTP 失败最多重试一次。静默和冷却只抑制发送，不补发。
+
+- 读 alerts.history 接受 {} 或 {key}，返回 {alerts:[{at,key,level,message,id,kind,suppressed}]}，最新在前，最多 256 条。
+- 读 alerts.status 接受 {}，返回 {active,states,failed,dropped,sent}，states 按 id 索引，包含 active、ack、mute、since、hits、last。发布 alerts.active、alerts.failed 和 alert.open、alert.recover。
+- 写 alerts.ack 接受 {id}，确认本次活动。alerts.mute 接受 {id,seconds}，最长七天，零取消。alerts.test 接受 {kind}，仅向指定已启用渠道排队测试，绕过静默。成功返回 {ok:true}。发送计数按渠道累计，重启恢复规则状态和历史，不恢复在途发送。
