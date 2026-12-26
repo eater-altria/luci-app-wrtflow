@@ -27,7 +27,7 @@ MAX_PACKAGE = 32 << 20
 CHUNK = 64 << 10
 
 
-def package_prefix(data):
+def package_prefix(data, payloads):
     # Bound both input and output chunks: unconsumed_tail is a copy. Retain
     # only the metadata prefix and any split block header, never the payload.
     if not data.startswith(b'ADBd') or len(data) > MAX_PACKAGE:
@@ -36,7 +36,6 @@ def package_prefix(data):
     prefix = bytearray()
     total, next_header = 0, 8
     pending = b''
-    payload = False
     for start in range(4, len(data), CHUNK):
         source = memoryview(data)[start:start + CHUNK]
         while source:
@@ -56,14 +55,19 @@ def package_prefix(data):
                 if size < 4 or kind == 3 or (next_header == 8) != (kind == 0):
                     return b''
                 if kind == 2:
-                    if size <= 12:
+                    # Data headers include one-based directory and file IDs.
+                    # A split header stays in pending until all 12 bytes arrive.
+                    if size <= 12 or len(payloads) >= CHUNK // 4:
                         return b''
-                    payload = True
+                    if next_header + 12 > total:
+                        break
+                    payloads.append((int.from_bytes(block[pos+4:pos+8], 'little'),
+                                     int.from_bytes(block[pos+8:pos+12], 'little'), size - 12))
                 next_header += (size + 7) & ~7
                 if next_header > MAX_PACKAGE:
                     return b''
             pending = block[next_header - base:] if next_header < total else b''
-    if not stream.eof or not payload or next_header != total:
+    if not stream.eof or not payloads or next_header != total:
         return b''
     return prefix
 
@@ -71,7 +75,8 @@ def package_prefix(data):
 def package_identity(data, arch, version):
     # Guest apk still verifies individual files and the full ADB schema.
     try:
-        prefix = package_prefix(data)
+        payloads = []
+        prefix = package_prefix(data, payloads)
     except zlib.error:
         return False
     if not prefix.startswith(b'ADB.pckg'):
@@ -84,15 +89,18 @@ def package_identity(data, arch, version):
     def word(pos):
         return int.from_bytes(adb[pos:pos + 4], 'little')
 
-    def object_at(pos, last):
+    def object_at(pos, last, *, array=False):
         ref = word(pos)
         offset = ref & 0x0fffffff
-        if ref >> 28 != 0xe or offset < 8 or offset % 4 or offset + 4 > len(adb):
+        # Published v1 arrays use 0xd, newer mkpkg also uses 0xe.
+        if ref >> 28 != 0xe and not (array and ref >> 28 == 0xd):
+            return None
+        if offset < 8 or offset % 4 or offset + 4 > len(adb):
             return None
         count = word(offset)
         return offset if count > last and offset + 4 * count <= len(adb) else None
 
-    root = object_at(4, 1)
+    root = object_at(4, 2)
     info = object_at(root + 4, 5) if root else None
     if not info:
         return False
@@ -101,7 +109,31 @@ def package_identity(data, arch, version):
         offset = ref & 0x0fffffff
         if ref >> 28 != 8 or adb[offset:offset + 1 + len(expected)] != bytes([len(expected)]) + expected:
             return False
-    return True
+    # WRTFlow mkpkg outputs nonempty regular files in path order. Match
+    # their inline sizes to the data headers, independent of toolchain,
+    # compression and timestamps. A sidecar alone cannot prove completeness.
+    paths = object_at(root + 8, 1, array=True)
+    if not paths:
+        return False
+    matched = 0
+    for directory in range(1, word(paths)):
+        path = object_at(paths + 4 * directory, 2)
+        if not path:
+            return False
+        if word(path) == 3:
+            continue
+        files = object_at(path + 12, 1, array=True)
+        if not files:
+            return False
+        for index in range(1, word(files)):
+            entry = object_at(files + 4 * index, 3)
+            if not entry or matched >= len(payloads):
+                return False
+            size = word(entry + 12)
+            if size >> 28 != 1 or payloads[matched] != (directory, index, size & 0x0fffffff):
+                return False
+            matched += 1
+    return matched == len(payloads)
 
 
 def check(previous):

@@ -46,7 +46,24 @@ class RouterInputs(unittest.TestCase):
                 # Keep all identity strings intact but break the root reference.
                 bad_root = raw[:16] + b'\xff' * 4 + raw[20:]
                 metadata_end = 8 + ((int.from_bytes(raw[8:12], 'little') + 7) & ~7)
+                blocks = []
+                pos = metadata_end
+                while pos < len(raw):
+                    header = int.from_bytes(raw[pos:pos+4], 'little')
+                    size = header & 0x3fffffff
+                    self.assertGreater(size, 12)
+                    end = pos + ((size + 7) & ~7)
+                    if header >> 30 == 2:
+                        blocks.append((pos, end))
+                    pos = end
+                self.assertEqual(pos, len(raw))
+                self.assertGreater(len(blocks), 2)
+                middle, after = blocks[len(blocks)//2]
                 for case, data in [
+                    ('only first payload', repack(raw[:blocks[0][1]])),
+                    ('missing last payload', repack(raw[:blocks[-1][0]])),
+                    ('missing middle payload', repack(raw[:middle] + raw[after:])),
+                    ('duplicate payload', repack(raw[:middle] + raw[middle:after] + raw[middle:])),
                     ('wrong architecture', opposite),
                     ('wrong version', current),
                     ('wrong name', repack(raw.replace(b'luci-app-wrtflow', b'luci-app-unknown', 1))),

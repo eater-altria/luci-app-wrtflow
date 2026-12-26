@@ -169,29 +169,56 @@ class Minor(unittest.TestCase):
         self.assertIn('ping -I eth1', g.shell.call_args.args[0])
 
     def test_legacy_stream(self):
-        # A small ADB with real object references and an aligned payload block.
-        adb = bytearray(128)
-        for offset, value in [(4, 0xe0000008), (8, 2), (12, 0xe0000010), (16, 6)]:
-            adb[offset:offset+4] = value.to_bytes(4, 'little')
-        for field, offset, text in [(1, 40, b'luci-app-wrtflow'), (2, 64, b'1.1.0-r3'), (5, 80, b'x86_64')]:
-            adb[16+4*field:20+4*field] = (0x80000000 + offset).to_bytes(4, 'little')
-            adb[offset:offset+1+len(text)] = bytes([len(text)]) + text
-        header = b'ADB.pckg' + (132).to_bytes(4, 'little') + adb + bytes(4)
+        # Two declared files in one directory. The second can reach the
+        # decompression limit without materializing its contents in memory.
+        adb = bytearray(168)
 
-        def package(size):
+        def words(offset, *values):
+            for v in values:
+                adb[offset:offset+4] = v.to_bytes(4, 'little')
+                offset += 4
+
+        words(4, 0xe0000008)
+        words(8, 3, 0xe0000018, 0xe0000064)
+        words(24, 6)
+        for field, offset, text in [(1, 52, b'luci-app-wrtflow'), (2, 76, b'1.1.0-r3'), (5, 88, b'x86_64')]:
+            words(24+4*field, 0x80000000 + offset)
+            adb[offset:offset+1+len(text)] = bytes([len(text)]) + text
+        words(100, 2, 0xe000006c)
+        words(108, 4, 0, 0, 0xe000007c)
+        words(124, 3, 0xe0000088, 0xe0000098)
+        header_size = 8 + 4 + len(adb) + 4 + 16
+
+        def package(size, *, missing=False, index=2, extra=0, padding=0):
+            words(136, 4, 0, 0, 0x10000004 + padding)
+            first = (0x80000010 + padding).to_bytes(4, 'little') + bytes.fromhex(
+                '01000000 01000000 00000000') + bytes(padding)
+            words(152, 4, 0, 0, 0x10000000 + size - 12 + extra)
+            header = b'ADB.pckg' + (172).to_bytes(4, 'little') + adb + bytes(4) + first
             stream = zlib.compressobj(wbits=-15)
-            block = (0x80000000 + size).to_bytes(4, 'little')
-            data = bytearray(b'ADBd' + stream.compress(header + block))
-            for start in range(4, size, 65536):
-                data.extend(stream.compress(bytes(min(65536, size - start))))
+            data = bytearray(b'ADBd' + stream.compress(header))
+            if not missing:
+                block = (0x80000000 + size).to_bytes(4, 'little')
+                data.extend(stream.compress(block + (1).to_bytes(4, 'little') + index.to_bytes(4, 'little')))
+                for start in range(12, size, 65536):
+                    data.extend(stream.compress(bytes(min(65536, size - start))))
             return bytes(data) + stream.flush()
 
         identity = minor['inputs']['package_identity']
         valid = package(131072)
         self.assertTrue(identity(valid, 'x86_64', minor['V1']))
-        capacity = (32 << 20) - len(header)
+        # Split the second data header after its first eight bytes.
+        padding = 65536 - 8 - header_size
+        self.assertTrue(identity(package(131072, padding=padding), 'x86_64', minor['V1']))
+        self.assertFalse(identity(package(131072, padding=padding, index=3), 'x86_64', minor['V1']))
+        # Published v1 and newer builders encode array references differently.
+        words(16, 0xd0000064)
+        words(120, 0xd000007c)
+        self.assertTrue(identity(package(131072), 'x86_64', minor['V1']))
+        capacity = (32 << 20) - header_size
         self.assertTrue(identity(package(capacity), 'x86_64', minor['V1']))
-        for bad in (valid[:-1], valid + b'!', valid + valid[4:], package(capacity + 8)):
+        for bad in (valid[:-1], valid + b'!', valid + valid[4:], package(capacity + 8),
+                    package(131072, missing=True), package(131072, index=1), package(131072, extra=1)):
             with self.subTest(length=len(bad)):
                 self.assertFalse(identity(bad, 'x86_64', minor['V1']))
 
