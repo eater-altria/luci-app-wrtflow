@@ -1,0 +1,319 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"regexp"
+	"strings"
+	"sync"
+	"time"
+)
+
+const (
+	maxRequest  = 72 << 10
+	maxResponse = 2 * MiB
+	adminSocket = runDir + "/manage.sock"
+)
+
+type apiRequest struct {
+	Version int             `json:"version"`
+	Method  string          `json:"method"`
+	Args    json.RawMessage `json:"args"`
+}
+
+type apiResponse struct {
+	Version int    `json:"version"`
+	Data    any    `json:"data,omitempty"`
+	Error   string `json:"error,omitempty"`
+}
+
+var methodPattern = regexp.MustCompile(`^[a-z]{1,24}\.[a-z][a-zA-Z0-9_]{0,31}$`)
+var codePattern = regexp.MustCompile(`^[a-z][a-z0-9_]{0,47}$`)
+
+type gateway struct {
+	r      *Runtime
+	config *settings
+	state  *stateStore
+	manage sync.Mutex
+	group  sync.WaitGroup
+	life   context.Context
+	stream chan struct{}
+}
+
+func errorCode(err error) string {
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		return "timeout"
+	}
+	if codePattern.MatchString(err.Error()) {
+		return err.Error()
+	}
+	return "operation_failed"
+}
+
+func (g *gateway) events(ctx context.Context, args json.RawMessage) (any, error) {
+	var q struct {
+		After uint64 `json:"after"`
+		Wait  int    `json:"wait"`
+	}
+	if decodeArgs(args, &q) != nil || q.Wait < 0 || q.Wait > 3 {
+		return nil, errInvalid
+	}
+	r := g.r
+	r.mu.RLock()
+	ch := r.changed
+	current := r.seq
+	r.mu.RUnlock()
+	if q.Wait > 0 && current == q.After {
+		select {
+		case g.stream <- struct{}{}:
+			defer func() { <-g.stream }()
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-ch:
+			case <-time.After(time.Duration(q.Wait) * time.Second):
+			}
+		default:
+			return nil, errors.New("busy")
+		}
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	events := make([]Event, 0)
+	reset := q.After > r.seq || (len(r.events) > 0 && q.After > 0 && r.events[0].ID > q.After+1)
+	for _, e := range r.events {
+		if reset || e.ID > q.After {
+			events = append(events, e)
+		}
+	}
+	return map[string]any{"events": events, "last": r.seq, "reset": reset}, nil
+}
+
+func (g *gateway) call(ctx context.Context, q apiRequest, write bool) (any, error) {
+	if q.Version != 1 {
+		return nil, errors.New("unsupported_version")
+	}
+	if !methodPattern.MatchString(q.Method) {
+		return nil, errMethod
+	}
+	if len(q.Args) == 0 {
+		q.Args = json.RawMessage("{}")
+	}
+	if p := bytes.TrimSpace(q.Args); len(p) == 0 || p[0] != '{' {
+		return nil, errInvalid
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if write {
+		if !g.manage.TryLock() {
+			return nil, errors.New("busy")
+		}
+		defer g.manage.Unlock()
+	}
+	switch q.Method {
+	case "config.get", "config.set":
+		if write != (q.Method == "config.set") {
+			return nil, errors.New("forbidden")
+		}
+		return g.config.handle(write, q.Args)
+	case "events.list":
+		if write {
+			return nil, errMethod
+		}
+		return g.events(ctx, q.Args)
+	case "history.query":
+		var params Query
+		if write || decodeArgs(q.Args, &params) != nil {
+			return nil, errInvalid
+		}
+		return g.r.History().query(params, g.r.Status(), g.r.now().Unix())
+	}
+	name, op, _ := strings.Cut(q.Method, ".")
+	mod, exists := g.r.modules[name]
+	if !exists {
+		return nil, errMethod
+	}
+	handler := mod.Read
+	if write {
+		handler = mod.Write
+	}
+	if handler == nil {
+		return nil, errMethod
+	}
+	out, err := handler(ctx, g.r, op, q.Args)
+	if err == nil && write && mod.Snapshot != nil && g.state != nil {
+		if g.state.save(g.r, name) != nil {
+			g.r.Emit("system.storage", name, "操作已在内存生效，状态尚未写入", "warning")
+			return nil, errors.New("state_not_saved")
+		}
+	}
+	return out, err
+}
+
+func (g *gateway) response(ctx context.Context, raw json.RawMessage, write bool) []byte {
+	var q apiRequest
+	var out any
+	err := decodeArgs(raw, &q)
+	// Commands installed before v2 used a bare Query on data.sock.
+	legacy := false
+	if err != nil && !write {
+		var old Query
+		if decodeArgs(raw, &old) == nil && old.Target != "" {
+			legacy = true
+			q = apiRequest{1, "history.query", raw}
+			err = nil
+		}
+	}
+	if err == nil {
+		out, err = g.call(ctx, q, write)
+	}
+	if err == nil {
+		err = ctx.Err()
+	}
+	if err != nil {
+		out = apiResponse{Version: 1, Error: errorCode(err)}
+	} else if !legacy {
+		out = apiResponse{Version: 1, Data: out}
+	}
+	buf, e := json.Marshal(out)
+	if e != nil || len(buf) > maxResponse {
+		return []byte(`{"version":1,"error":"response_limit"}`)
+	}
+	return buf
+}
+
+func (g *gateway) reply(c net.Conn, write bool) {
+	defer c.Close()
+	// A module error must not stop the sampler. Never log the request or panic data.
+	defer func() {
+		if recover() != nil {
+			_, _ = io.WriteString(c, "{\"version\":1,\"error\":\"operation_failed\"}\n")
+		}
+	}()
+	ttl := 5 * time.Second
+	if write {
+		ttl = 14 * time.Second
+	}
+	end := time.Now().Add(ttl)
+	c.SetDeadline(end)
+	var raw json.RawMessage
+	if json.NewDecoder(io.LimitReader(c, maxRequest+1)).Decode(&raw) != nil || len(raw) > maxRequest {
+		_, _ = io.WriteString(c, "{\"version\":1,\"error\":\"invalid_arguments\"}\n")
+		return
+	}
+	ctx, cancel := context.WithDeadline(g.life, end.Add(-100*time.Millisecond))
+	defer cancel()
+	_, _ = c.Write(append(g.response(ctx, raw, write), '\n'))
+}
+
+// Each socket has its own connection limit. A long administrator operation
+// cannot consume the read budget and no requests start a new sampler.
+func (g *gateway) accept(l net.Listener, write bool, n int) {
+	slots := make(chan struct{}, n)
+	for {
+		c, err := l.Accept()
+		if err != nil {
+			return
+		}
+		select {
+		case slots <- struct{}{}:
+			g.group.Add(1)
+			go func() { defer g.group.Done(); defer func() { <-slots }(); g.reply(c, write) }()
+		default:
+			c.SetWriteDeadline(time.Now().Add(100 * time.Millisecond))
+			_, _ = io.WriteString(c, "{\"version\":1,\"error\":\"busy\"}\n")
+			c.Close()
+		}
+	}
+}
+
+func rpcExchange(path string, payload []byte) ([]byte, error) {
+	if len(payload) > maxRequest || !json.Valid(payload) {
+		return nil, errInvalid
+	}
+	c, err := net.DialTimeout("unix", path, time.Second)
+	if err != nil {
+		return nil, err
+	}
+	defer c.Close()
+	deadline := 6 * time.Second
+	if path == adminSocket {
+		deadline = 15 * time.Second
+	}
+	c.SetDeadline(time.Now().Add(deadline))
+	if _, err = c.Write(append(payload, '\n')); err != nil {
+		return nil, err
+	}
+	buf, err := io.ReadAll(io.LimitReader(c, maxResponse+2))
+	if err != nil || len(buf) > maxResponse+1 || !json.Valid(buf) {
+		return nil, errors.New("unavailable")
+	}
+	return bytes.TrimSpace(buf), nil
+}
+
+// rpcd invokes a fixed executable with "list" or "call" and a method.
+// Secrets and arbitrary parameters only travel over stdin and private sockets.
+func rpcPlugin(args []string, input io.Reader, output io.Writer) error {
+	if len(args) == 1 && args[0] == "list" {
+		_, err := fmt.Fprintln(output, `{"read":{"version":0,"method":"","args":{},"request":""},"manage":{"version":0,"method":"","args":{},"request":""}}`)
+		return err
+	}
+	if len(args) != 2 || args[0] != "call" || (args[1] != "read" && args[1] != "manage") {
+		return errMethod
+	}
+	var params struct {
+		apiRequest
+		Request string `json:"request"`
+		Session string `json:"ubus_rpc_session"`
+	}
+	d := json.NewDecoder(io.LimitReader(input, 2*maxRequest+1024))
+	d.DisallowUnknownFields()
+	if d.Decode(&params) != nil {
+		return errInvalid
+	}
+	if params.Version == 0 {
+		params.Version = 1
+	}
+	buf, err := json.Marshal(params.apiRequest)
+	if err != nil {
+		return errInvalid
+	}
+	if params.Request != "" {
+		buf = []byte(params.Request)
+	}
+	path := socketPath
+	if args[1] == "manage" {
+		path = adminSocket
+	}
+	resp, err := rpcExchange(path, buf)
+	if err != nil {
+		resp = []byte(`{"version":1,"error":"unavailable"}`)
+	}
+	// Preserve 64-bit integers and avoid blob conversion for the LuCI bridge.
+	if params.Request != "" {
+		return json.NewEncoder(output).Encode(map[string]string{"response": string(resp)})
+	}
+	_, err = output.Write(append(resp, '\n'))
+	return err
+}
+
+func bindSocket(path string) (net.Listener, error) {
+	if fi, err := os.Lstat(path); err == nil {
+		if fi.Mode()&os.ModeSocket == 0 {
+			return nil, errors.New("unsafe_socket")
+		}
+		if err = os.Remove(path); err != nil {
+			return nil, err
+		}
+	} else if !os.IsNotExist(err) {
+		return nil, err
+	}
+	return net.Listen("unix", path)
+}
