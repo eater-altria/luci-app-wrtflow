@@ -457,7 +457,12 @@ func (ss *stateStore) write(key string, value any) error {
 	if err != nil || len(data) > maxModuleState {
 		return errors.New("state_too_large")
 	}
+	return ss.writeBytes(key, data)
+}
+
+func (ss *stateStore) writeBytes(key string, data []byte) error {
 	var buf bytes.Buffer
+	var err error
 	gz, _ := gzip.NewWriterLevel(&buf, gzip.BestSpeed)
 	if err = json.NewEncoder(gz).Encode(privateRecord{1, data}); err != nil {
 		return err
@@ -505,7 +510,7 @@ func (ss *stateStore) save(r *Runtime, only string) error {
 			continue
 		}
 		if fn := r.modules[key].Snapshot; fn != nil {
-			if err := ss.write(key, fn()); err != nil {
+			if err := ss.saveModule(key, fn()); err != nil {
 				failed = append(failed, key)
 			}
 		}
@@ -545,15 +550,16 @@ func (ss *stateStore) load(r *Runtime) {
 				}
 			}
 		} else if err == nil {
-			err = fn(data)
+			var badExtra bool
+			badExtra, err = ss.loadModule(key, data, fn)
+			if badExtra {
+				failed = append(failed, key+"-extra")
+				ss.isolate(key + "-extra")
+			}
 		}
 		if err != nil {
 			failed = append(failed, key)
-			source := filepath.Join(ss.dir, key+".state.gz")
-			// Retain one bounded quarantine per module rather than clearing it silently.
-			if st, e := os.Lstat(source); e == nil && st.Mode().IsRegular() {
-				_ = os.Rename(source, source+".damaged")
-			}
+			ss.isolate(key)
 		}
 	}
 	for _, key := range failed {
