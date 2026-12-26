@@ -302,6 +302,11 @@ test('settings in an offline browser', async (t) => {
     })
     await update()
     assert.match(await feedback(), /已完成/)
+    assert.ok(
+      await loc('[data-op=restore]').isDisabled(),
+      'deletion must not move selection to another file'
+    )
+    await page.selectOption('[data-backups]', '0')
     await click('[data-op=restore]')
     await page.evaluate(() => (disk.backups = []))
     await update()
@@ -404,12 +409,56 @@ test('settings in an offline browser', async (t) => {
       await update()
       assert.equal(await loc('dialog').isVisible(), false)
       assert.equal(await count(), 0)
+      assert.ok(await loc('[data-op=' + op + ']').isDisabled())
+      await page.selectOption('[data-backups]', '0')
       await confirm(op)
       assert.deepEqual(await page.evaluate(() => writes[0]), [
         'storage.' + op,
         { name: 'same.wfb', ref: 'folder-B', confirm: op }
       ])
     }
+  })
+  await t.test('a refresh cannot silently transfer a backup choice to a different directory', async () => {
+    await reset()
+    await page.evaluate(() => {
+      window.currentRevision = 'one'
+      ctx.revision = () => currentRevision
+      cfg.storage.backupDir = '/mnt/one/wrtflow'
+      disk.revision = 'one'
+    })
+    await click('[data-refresh]')
+    await page.waitForSelector('[data-op=delete]:enabled')
+    await click('[data-op=delete]')
+    assert.match(await page.innerText('[data-choice]'), /\/mnt\/one\/wrtflow\/same.wfb/)
+    await click('[data-cancel]')
+    await page.evaluate(() => {
+      currentRevision = disk.revision = 'two'
+      cfg.storage.backupDir = '/mnt/two/wrtflow'
+      disk.backups[0].ref = 'folder-B'
+    })
+    await update()
+    assert.equal(await page.inputValue('[name=backupDir]'), '/mnt/one/wrtflow')
+    for (const op of ['restore', 'delete', 'backup', 'maintain'])
+      assert.ok(await loc('[data-op=' + op + ']').isDisabled())
+    assert.match(await page.innerText('[data-selection]'), /其他会话/)
+    await click('[data-refresh]')
+    assert.equal(await page.inputValue('[name=backupDir]'), '/mnt/two/wrtflow')
+    assert.ok(await loc('[data-op=restore]').isDisabled())
+    assert.equal(await page.evaluate(() => document.querySelector('[data-backups]').selectedIndex), -1)
+    await page.selectOption('[data-backups]', '0')
+    await click('[data-op=restore]')
+    assert.match(await page.innerText('[data-choice]'), /\/mnt\/two\/wrtflow\/same.wfb/)
+    await click('[data-cancel]')
+    await page.fill('[name=days]', '198')
+    assert.ok(await loc('[data-op=maintain]').isDisabled())
+    await page.fill('[name=backupDir]', '/mnt/draft/wrtflow')
+    assert.ok(await loc('[data-op=backup]').isDisabled())
+    await click('[data-config=storage] [data-discard]')
+    assert.equal(await page.inputValue('[name=backupDir]'), '/mnt/two/wrtflow')
+    assert.equal(await count(), 0)
+    await page.evaluate(() => {
+      delete ctx.revision
+    })
   })
   await t.test('accepted without a job ID never confirms success', async () => {
     await reset()
@@ -485,6 +534,9 @@ test('settings in an offline browser', async (t) => {
       { name: 'same.wfb', ref: 'folder-A', confirm: 'delete' }
     ])
     release()
+    await b.waitForSelector('[data-backups]:enabled')
+    assert.ok(await b.isDisabled('[data-op=restore]'))
+    await b.selectOption('[data-backups]', '0')
     await b.click('[data-op=restore]')
     await b.click('[data-confirm]')
     await b.waitForFunction(() => document.querySelector('[data-feedback]').textContent.includes('未确认'))

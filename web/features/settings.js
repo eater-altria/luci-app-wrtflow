@@ -78,7 +78,8 @@ function configForm(module, title, glyph, content) {
   return `<form class="panel" data-config="${module}">${heading(glyph, title)}
     <fieldset disabled>${content}</fieldset>
     <div class="ws-row"><span role="status">正在读取配置…</span>
-      <button type="submit" class="primary" disabled>保存${title}</button></div></form>`
+      <button type="submit" class="primary" disabled>保存${title}</button>
+      <button type="button" data-discard hidden>放弃修改并重新读取</button></div></form>`
 }
 const layout = `<div class="ws-top"><p data-access></p><button type="button" data-refresh>${icon('refresh-cw')}刷新状态</button></div>
   <div class="ws-grid">
@@ -185,6 +186,7 @@ export function mount(root, ctx) {
     dialog = $('dialog'),
     feedback = $('[data-feedback]')
   const loaded = new Set(),
+    revisions = new Map(),
     dirty = new Set()
   let system,
     storage,
@@ -192,6 +194,7 @@ export function mount(root, ctx) {
     list = [],
     selected,
     choice,
+    requireSelection = false,
     job,
     timer,
     stopped = false,
@@ -203,9 +206,19 @@ export function mount(root, ctx) {
   const alive = () => !stopped && !ctx.signal?.aborted
   const allowed = () => alive() && ctx.writable && !writing && !job
   const busy = () => !storage || storage.busy || storage.lastResult === 'running'
+  const outdated = () => !!storage && storage.revision !== revisions.get('storage')
+  function origin(b) {
+    const folder = b.kind === 'local' ? storage.path : policy?.backupDir || storage.path
+    if (!folder || ctx.privacy) return ''
+    return folder + (b.kind === 'scheduled' ? '/scheduled/wrtflow/' : '/') + b.name.split('/').pop()
+  }
   const label = (b) => [lookup(kinds, b.kind, '备份'), time(b.at), bytes(b.bytes), b.name].join(' · ')
+  const description = (b) => [label(b), origin(b)].filter(Boolean).join(' · ')
   const can = (op) =>
     allowed() &&
+    loaded.has('storage') &&
+    !dirty.has('storage') &&
+    !outdated() &&
     !busy() &&
     (!['restore', 'delete'].includes(op) || (!ctx.privacy && validId(selected?.ref)))
   function controls() {
@@ -218,7 +231,10 @@ export function mount(root, ctx) {
       const key = form.dataset.config
       const locked = !allowed() || !loaded.has(key) || (key === 'storage' && (ctx.privacy || busy()))
       form.querySelector('fieldset').disabled = locked
-      form.querySelector('button').disabled = locked || !dirty.has(key)
+      form.querySelector('button').disabled = locked || !dirty.has(key) || (key === 'storage' && outdated())
+      const reset = form.querySelector('[data-discard]')
+      reset.hidden = !dirty.has(key)
+      reset.disabled = !allowed() || (key === 'storage' && ctx.privacy)
     }
     picker.disabled = ctx.privacy || !list.length || writing || !!job
     for (const btn of page.querySelectorAll('[data-op]')) btn.disabled = !can(btn.dataset.op)
@@ -244,23 +260,29 @@ export function mount(root, ctx) {
       input.setCustomValidity('')
     }
     if (key === 'storage') policy = config
+    revisions.set(key, ctx.revision?.(key, config))
     loaded.add(key)
     dirty.delete(key)
     budget()
   }
   function selection() {
     selected = list[picker.selectedIndex]
+    if (selected) requireSelection = false
     $('[data-selection]').textContent = ctx.privacy
       ? '备份详情已隐藏'
-      : selected
-        ? validId(selected.ref)
-          ? '备份标识　' + selected.name
-          : '此备份缺少有效标识，请刷新清单后重试。'
-        : ''
+      : outdated()
+        ? '存储设置已在其他会话更新，请刷新状态后重新选择备份。如有未保存的修改，请先核对并放弃旧草稿。'
+        : selected
+          ? validId(selected.ref)
+            ? '备份来源　' + (origin(selected) || selected.name)
+            : '此备份缺少有效标识，请刷新清单后重试。'
+          : requireSelection && list.length
+            ? '原备份已变化，请重新选择备份。'
+            : ''
     controls()
   }
   function showStorage() {
-    $('[data-storage]').innerHTML = storageHTML(storage, ctx.privacy, policy)
+    $('[data-storage]').innerHTML = storageHTML(storage, ctx.privacy, outdated() ? null : policy)
     const st = storage
     $('[data-last]').innerHTML = facts([
       [
@@ -272,25 +294,25 @@ export function mount(root, ctx) {
       ['当前状态', !st ? '—' : busy() ? '处理中' : st.busy === false ? '空闲' : '—']
     ])
     list =
-      !ctx.privacy && Array.isArray(st?.backups)
+      !ctx.privacy && !outdated() && Array.isArray(st?.backups)
         ? st.backups.filter((b) => typeof b?.name === 'string' && b.name).sort((a, b) => b.at - a.at)
         : []
     const options = list.length
       ? list.map((b, i) => `<option value="${i}">${esc(label(b))}</option>`).join('')
-      : `<option>${ctx.privacy ? '已隐藏' : Array.isArray(st?.backups) ? '暂无备份' : '列表不可用'}</option>`
+      : `<option>${ctx.privacy ? '已隐藏' : outdated() ? '请刷新配置' : Array.isArray(st?.backups) ? '暂无备份' : '列表不可用'}</option>`
+    const index = list.findIndex((b) => sameBackup(b, selected))
+    if (outdated() || (selected && index < 0)) requireSelection = true
     if (options !== picker._options) {
       picker.innerHTML = options
       picker._options = options
-      picker.selectedIndex = Math.max(
-        0,
-        list.findIndex((b) => sameBackup(b, selected))
-      )
     }
+    // A ref can change even when every visible option has identical text.
+    picker.selectedIndex = requireSelection && list.length ? -1 : Math.max(0, index)
     selection()
     if (
       choice &&
       (!can(choice.op) ||
-        (choice.entry && (!sameBackup(choice.entry, selected) || choice.label !== label(selected))))
+        (choice.entry && (!sameBackup(choice.entry, selected) || choice.label !== description(selected))))
     ) {
       dialog.close()
       choice = null
@@ -373,6 +395,14 @@ export function mount(root, ctx) {
   for (const form of forms) {
     const key = form.dataset.config
     const state = form.querySelector('[role=status]')
+    form.querySelector('[data-discard]').onclick = () => {
+      if (!allowed()) return
+      dirty.delete(key)
+      loaded.delete(key)
+      if (key === 'storage') draftPaths = undefined
+      state.textContent = '正在重新读取…'
+      refresh()
+    }
     form.oninput = (e) => {
       e.target.setCustomValidity('')
       if (e.target.name === 'backupDir') form.elements.namedItem('backupMount').setCustomValidity('')
@@ -387,7 +417,7 @@ export function mount(root, ctx) {
         !allowed() ||
         !loaded.has(key) ||
         !dirty.has(key) ||
-        (key === 'storage' && (ctx.privacy || busy()))
+        (key === 'storage' && (ctx.privacy || busy() || outdated()))
       )
         return
       const payload = {}
@@ -424,7 +454,7 @@ export function mount(root, ctx) {
       }
       state.textContent = '正在保存…'
       try {
-        const saved = await ctx.save(key, payload)
+        const saved = await ctx.save(key, payload, revisions.get(key))
         if (!alive()) return
         if (key === 'storage') draftPaths = undefined
         populate(form, saved)
@@ -432,7 +462,11 @@ export function mount(root, ctx) {
       } catch (err) {
         if (alive())
           state.textContent =
-            err?.message === 'forbidden' ? '没有写入权限。' : '保存未确认，请核对配置与目录权限。'
+            err?.message === 'forbidden'
+              ? '没有写入权限。'
+              : err?.message === 'config_changed'
+                ? '设置已变化，请核对并放弃旧草稿后重新读取。'
+                : '保存未确认，请核对配置与目录权限。'
       } finally {
         writing = false
         if (alive()) {
@@ -451,6 +485,7 @@ export function mount(root, ctx) {
     try {
       const args =
         op === 'backup' ? {} : entry ? { name: entry.name, ref: entry.ref, confirm: op } : { confirm: op }
+      if (revisions.get('storage')) args.revision = revisions.get('storage')
       const result = await ctx.write('storage.' + op, args)
       if (!alive()) return
       if (result?.accepted !== true || !validId(result.jobId)) throw Error('unconfirmed')
@@ -459,7 +494,11 @@ export function mount(root, ctx) {
     } catch (err) {
       if (alive())
         feedback.textContent =
-          err?.message === 'forbidden' ? '没有管理权限。' : '未能确认任务提交，请刷新状态后再决定是否重试。'
+          err?.message === 'forbidden'
+            ? '没有管理权限。'
+            : err?.message === 'config_changed'
+              ? '存储设置已更改，操作已取消。请刷新状态。'
+              : '未能确认任务提交，请刷新状态后再决定是否重试。'
     } finally {
       writing = false
       if (alive()) {
@@ -477,7 +516,7 @@ export function mount(root, ctx) {
       if (!can(op)) return
       if (op === 'backup') return run(op)
       const entry = op === 'maintain' ? null : selected
-      choice = { op, entry, label: entry ? label(entry) : '' }
+      choice = { op, entry, label: entry ? description(entry) : '' }
       $('#ws-confirm-heading').textContent = operations[op]
       $('[data-choice]').textContent = choice.label
       $('[data-warning]').textContent = {
