@@ -349,20 +349,127 @@ func dailyHistory(d, now int64) *History {
 	}
 	return newHistory(90)
 }
-func (s *Store) repack(f segment, now int64) error {
+
+// Reserve two slots for today's tier transitions. Rotate through up to
+// four older singleton days per maintenance or quota pass, even on failure.
+// Neither the cursor nor the identity cache is required for correctness.
+const repackBacklog = 4
+
+type repackObservation struct {
+	info os.FileInfo
+	step int64
+}
+
+func (s *Store) repackDays(h *History, files []segment, now int64) (bool, error) {
+	today := now / day * day
+	hourly, daily := today-91*day, today-366*day
+	index := func(d int64) int { return sort.Search(len(files), func(i int) bool { return files[i].start >= d }) }
+	eligible := func(i int) bool {
+		return i < len(files) && files[i].width == day && files[i].start <= hourly && (i+1 == len(files) || files[i+1].start >= files[i].start+day)
+	}
+	var batch []segment
+	for _, d := range []int64{daily, hourly} {
+		if i := index(d); eligible(i) && files[i].start == d {
+			batch = append(batch, files[i])
+		}
+	}
+	// The sorted inventory after the cutoff cannot contain any backlog.
+	end := index(hourly)
+	first := min(index(s.repackCursor), end)
+	left := repackBacklog
+	for n := 0; n < end && left > 0; n++ {
+		i := (first + n) % end
+		if eligible(i) && files[i].start != hourly && files[i].start != daily {
+			batch = append(batch, files[i])
+			left--
+		}
+	}
+	before := s.writtenBytes
+	for _, f := range batch {
+		if f.start != hourly && f.start != daily {
+			s.repackCursor = f.start + day
+		}
+		step := int64(hour)
+		if f.start <= daily {
+			step = day
+		}
+		err := s.repack(h, f, step)
+		if s.retirePending {
+			return false, err
+		}
+		if errors.Is(err, errStorageReserve) || errors.Is(err, errSegmentLimit) || errors.Is(err, errQuarantined) || errors.Is(err, errDirectoryLimit) || errors.Is(err, syscall.ENOSPC) || errors.Is(err, syscall.EDQUOT) {
+			continue
+		}
+		if err != nil {
+			return false, err
+		}
+	}
+	return before != s.writtenBytes, nil
+}
+
+// Valid archives can hold counters that fit individually but not as
+// a sum. Keep the original boundary in that case. Both lists are sorted.
+func repackFits(x, y []Value) bool {
+	for len(x) > 0 && len(y) > 0 {
+		switch {
+		case x[0].Key < y[0].Key:
+			x = x[1:]
+		case x[0].Key > y[0].Key:
+			y = y[1:]
+		default:
+			if x[0].Down > ^y[0].Down || x[0].Up > ^y[0].Up {
+				return false
+			}
+			x, y = x[1:], y[1:]
+		}
+	}
+	return true
+}
+
+func (s *Store) repack(h *History, f segment, step int64) error {
+	slot := &s.repacked[uint64(f.start/day)%uint64(len(s.repacked))]
+	st, err := os.Lstat(f.path)
+	if err != nil {
+		return err
+	}
+	if slot.step == step && sameObservation(slot.info, st) {
+		return nil
+	}
 	a, err := s.readLive(f)
 	if err != nil {
 		return err
 	}
-	h := dailyHistory(f.start, now)
-	h.entities = a.Entities
+	// Never split a coarse row or bridge gaps. For untouched rows reuse
+	// the validated values and peak columns, including any missing peaks.
+	rows := make([]Frame, 0, len(a.Frames))
+	peaks := map[int64][]peakRate{}
 	for _, r := range a.Frames {
-		h.insert(0, r, a.Peaks[r.Start])
+		if len(rows) > 0 {
+			prev := rows[len(rows)-1]
+			if prev.End == r.Start && prev.Start/step == (r.End-1)/step && repackFits(prev.Values, r.Values) {
+				rows = roll(rows, peaks, r, a.Peaks[r.Start], step)
+				continue
+			}
+		}
+		rows = append(rows, r)
+		peaks[r.Start] = a.Peaks[r.Start]
 	}
-	if len(h.tiers[0]) >= len(a.Frames) {
-		return s.syncHistory()
+	if len(rows) < len(a.Frames) {
+		a.Frames, a.Peaks = rows, peaks
+		before := s.writtenBytes
+		if err = s.publishSegment(h, f.start, day, a); err != nil {
+			if before != s.writtenBytes {
+				s.retirePending = true
+			}
+			return err
+		}
+		st, err = os.Lstat(f.path)
+		if err != nil {
+			return err
+		}
 	}
-	return s.write(h, f.start, day)
+	*slot = repackObservation{st, step}
+	return nil
 }
 
 const (

@@ -29,6 +29,8 @@ type firstObservation struct {
 }
 
 type Store struct {
+	repackCursor                 int64
+	repacked                     [64]repackObservation
 	conflict                     string
 	retirePending                bool
 	firstRow                     firstObservation
@@ -545,6 +547,11 @@ func (s *Store) write(h *History, start, width int64) error {
 			return errors.New("missing archive entity")
 		}
 	}
+	return s.publishSegment(h, start, width, a)
+}
+
+func (s *Store) publishSegment(h *History, start, width int64, a storedArchive) error {
+	path := filepath.Join(s.dir, fileName(start, width))
 	buf, err := encodeSegment(a, width, s.limit)
 	if err != nil {
 		return err
@@ -631,15 +638,11 @@ func (s *Store) pruneFiles(h *History, now int64, compact bool, files []segment)
 		}
 		done := map[int64]bool{}
 		deferred := map[int64]bool{}
-		for i, f := range files {
-			if f.width == day && (i+1 == len(files) || files[i+1].start >= f.start+day) && compact && (f.start+day == (now/day-90)*day || f.start+day == (now/day-365)*day) {
-				if err := s.repack(f, now); errors.Is(err, errStorageReserve) || errors.Is(err, errSegmentLimit) || errors.Is(err, errQuarantined) {
-					continue
-				} else if err != nil {
-					return err
-				}
-				done[f.start] = true
-			}
+		changed, err := s.repackDays(h, files, now)
+		if err != nil {
+			return err
+		}
+		for _, f := range files {
 			d := f.start / day * day
 			if f.width == day || d >= before || d+day <= now-h.retention {
 				continue
@@ -664,7 +667,7 @@ func (s *Store) pruneFiles(h *History, now int64, compact bool, files []segment)
 				return err
 			}
 		}
-		if len(done) > 0 || s.damaged {
+		if changed || len(done) > 0 || s.damaged {
 			files, err = s.files()
 			if err != nil {
 				return err
