@@ -20,10 +20,15 @@ type profileBudget struct {
 	Readers  int   `json:"readers"`
 }
 
+func budgetFor(heapMiB int64, frames, readers int) profileBudget {
+	// Match the effective per-reading allowance in History.setBudget.
+	return profileBudget{heapMiB, int(heapMiB * MiB / 256), frames, readers}
+}
+
 var profiles = map[string]profileBudget{
-	"lite":     {24, 100000, 4800, 2},
-	"standard": {52, 320000, 14000, 4},
-	"advanced": {160, 1150000, 36000, 8},
+	"lite":     budgetFor(24, 4800, 2),
+	"standard": budgetFor(52, 14000, 4),
+	"advanced": budgetFor(160, 36000, 8),
 }
 
 type systemConfig struct {
@@ -150,6 +155,11 @@ func (sys *systemService) health(r *Runtime, st Status) []Issue {
 		issues = append(issues, Issue{"info", "budget", "数据量触及内存预算，旧数据可能降精度", "关注有效覆盖时长，如有充足内存可调整运行配置。"})
 	}
 	signals := r.Signals()
+	if signals["migration.recoveryRequired"] > 0 {
+		issues = append(issues, Issue{"critical", "migration.recoveryRequired", "无法确认旧迁移目录为空的原因，历史写入已暂停", "保留原目录和私有状态。按升级指南核对回执，离线恢复已验证的备份。"})
+	} else if signals["migration.failed"] > 0 {
+		issues = append(issues, Issue{"critical", "migration.failed", "历史迁移尚未完成，当前采样可能仅保留在内存中", "检查原始目录、挂载、迁移凭证和可用空间。不要清空原始历史。"})
+	}
 	if signals["migration.legacyBytes"] > 0 {
 		issues = append(issues, Issue{"info", "legacy", "升级前的历史归档已独立保留", "原归档不参与新配额清理。回滚前请保留原目录。"})
 	}

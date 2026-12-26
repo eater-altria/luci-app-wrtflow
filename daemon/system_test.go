@@ -80,3 +80,37 @@ func TestProfilesAndSettings(t *testing.T) {
 		}
 	}
 }
+
+func TestReportedHistoryCapacity(t *testing.T) {
+	for name, budget := range profiles {
+		if int64(budget.Readings) != budget.HeapMiB*MiB/256 {
+			t.Errorf("%s advertised %d readings for %d MiB", name, budget.Readings, budget.HeapMiB)
+		}
+	}
+}
+func TestMigrationHealthAdvice(t *testing.T) {
+	a, _ := isolatedService(t)
+	for _, key := range []string{"migration.failed", "migration.recoveryRequired", ""} {
+		m := map[string]float64{}
+		if key != "" {
+			m["failed"] = 1
+		}
+		if key == "migration.recoveryRequired" {
+			m["recoveryRequired"] = 1
+		}
+		a.r.SetSignals("migration", m)
+		found := ""
+		for _, issue := range a.sys.health(a.r, a.server.currentStatus()) {
+			if issue.Code != "migration.recoveryRequired" && issue.Code != "migration.failed" {
+				continue
+			}
+			if issue.Level != "critical" || issue.Message == "" || issue.Advice == "" || found != "" {
+				t.Fatal(issue)
+			}
+			found = issue.Code
+		}
+		if found != key {
+			t.Errorf("expected %q, got %q", key, found)
+		}
+	}
+}
