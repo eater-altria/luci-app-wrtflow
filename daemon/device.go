@@ -34,6 +34,9 @@ type deviceTransition struct {
 	At    int64  `json:"at"`
 	State string `json:"state"`
 }
+
+const deviceSharedLimit = 4
+
 type deviceAddress struct {
 	Key     string  `json:"key"`
 	IP      string  `json:"ip"`
@@ -41,11 +44,41 @@ type deviceAddress struct {
 	Since   int64   `json:"since,omitempty"`
 	Samples []int64 `json:"samples,omitempty"`
 	Shared  bool    `json:"shared,omitempty"`
+	// A removal changes membership without observing the removed IP.
+	// Keep these transitions separate from service evidence.
+	SharedChanges []int64 `json:"sharedChanges,omitempty"`
+}
+
+func (a *deviceAddress) setShared(at int64, shared bool) {
+	if a.Shared == shared {
+		return
+	}
+	changes := a.SharedChanges
+	n := len(changes)
+	if n > 0 && at < changes[n-1] {
+		return
+	}
+	if n > 0 && at == changes[n-1] {
+		// Two opposite changes in one second cancel.
+		a.SharedChanges = changes[: n-1 : n-1]
+	} else {
+		// Drop whole pairs so the state before the retained history stays
+		// unchanged. Never mutate arrays held by an unlocked snapshot.
+		if n == deviceSharedLimit {
+			changes = changes[2:]
+		}
+		a.SharedChanges = append(changes[:len(changes):len(changes)], at)
+	}
+	a.Shared = shared
 }
 
 // asOf never invents a reading at the rollback boundary. The backing
 // samples are immutable because snapshots may be encoded after unlock.
 func (a deviceAddress) asOf(now int64) deviceAddress {
+	for n := len(a.SharedChanges); n > 0 && a.SharedChanges[n-1] > now; n-- {
+		a.Shared = !a.Shared
+		a.SharedChanges = a.SharedChanges[: n-1 : n-1]
+	}
 	if a.At <= now {
 		return a
 	}
@@ -196,7 +229,7 @@ func (b *deviceBook) snapshot() any {
 	}
 	b.Unlock()
 	// Trim only the copy. Small directories fit even with maximum escaping.
-	if len(out) > 128 {
+	if len(out) > 96 {
 		for _, limit := range []int{12, 8, 4, 2} {
 			raw, _ := json.Marshal(out)
 			if len(raw) <= 1<<20 {
@@ -276,6 +309,18 @@ func (b *deviceBook) restore(raw json.RawMessage) error {
 		for _, a := range d.Addresses {
 			if len(a.Samples) > 4 || a.Since != 0 && (a.Since < d.First || a.Since >= a.At) {
 				return errInvalid
+			}
+			if len(a.SharedChanges) > deviceSharedLimit {
+				return errInvalid
+			}
+			first := a.Since
+			if first == 0 {
+				first = a.At
+			}
+			for i, at := range a.SharedChanges {
+				if at < first || at > 253402300799 || i > 0 && at <= a.SharedChanges[i-1] {
+					return errInvalid
+				}
 			}
 			prev := a.Since
 			for _, at := range a.Samples {
@@ -450,6 +495,7 @@ func (b *deviceBook) page(now int64, rich, compact bool, offset, limit int) ([]d
 						}
 						if a.At >= latest[i].At {
 							a.Samples = nil
+							a.SharedChanges = nil
 							latest[i] = a
 						}
 					}
@@ -461,6 +507,7 @@ func (b *deviceBook) page(now int64, rich, compact bool, offset, limit int) ([]d
 				} else {
 					for _, a := range x.Addresses {
 						if a := a.asOf(now); a.At > 0 {
+							a.SharedChanges = nil
 							v.Addresses = append(v.Addresses, a)
 						}
 					}

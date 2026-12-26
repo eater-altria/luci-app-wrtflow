@@ -279,7 +279,7 @@ func (d *deviceRecord) recordAddresses(k string, ips []string, now int64, set bo
 			if x.At != prev && !x.Shared {
 				continue
 			}
-			a.Shared = x.Shared
+			a.Shared, a.SharedChanges = x.Shared, x.SharedChanges
 			a.Since = x.Since
 			if a.Since == 0 {
 				a.Since = x.At
@@ -303,7 +303,7 @@ func (d *deviceRecord) recordAddresses(k string, ips []string, now int64, set bo
 			a := &d.Addresses[i]
 			f := family(a.IP)
 			if counts[f] > 0 && now >= latest[f] {
-				a.Shared = counts[f] > 1 && a.At == now && slices.Contains(ips, a.IP)
+				a.setShared(now, counts[f] > 1 && a.At == now && slices.Contains(ips, a.IP))
 			}
 		}
 	}
