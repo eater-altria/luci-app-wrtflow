@@ -190,3 +190,145 @@ test(
     }
   }
 )
+
+test('rule editor exposes thresholds, enforces event constraints and preserves extension settings', async () => {
+  const bundle = buildSync({
+    entryPoints: ['web/features/alerts.js'],
+    bundle: true,
+    write: false,
+    globalName: 'alerts'
+  })
+  const browser = await chromium.launch({
+    channel: process.env.CHROME_CHANNEL || 'chrome',
+    args: ['--disable-background-networking']
+  })
+  try {
+    for (const colorScheme of ['light', 'dark']) {
+      const page = await browser.newPage({
+        offline: true,
+        viewport: { width: 320, height: 820 },
+        colorScheme
+      })
+      await page.setContent('<main></main>')
+      for (const path of ['web/style.css', 'web/features/alerts.css']) await page.addStyleTag({ path })
+      await page.addScriptTag({ content: bundle.outputFiles[0].text })
+      await page.evaluate(async () => {
+        window.messages = []
+        await alerts.mount(document.querySelector('main'), {
+          writable: true,
+          privacy: false,
+          now: 123,
+          refresh() {},
+          toast: (s) => messages.push(s),
+          config: async () => ({
+            channels: [{ kind: 'relay', enabled: true, url: '********' }],
+            rules: [
+              {
+                id: 'a',
+                name: '家庭流量',
+                enabled: true,
+                level: 'critical',
+                target: 'g:home',
+                count: 3,
+                duration: 60,
+                conditions: [{ metric: 'bytes', direction: 'down', window: '30d', threshold: 1073741824 }]
+              }
+            ]
+          }),
+          read: async (k) => (k.endsWith('history') ? { alerts: [] } : { states: {}, active: 0 }),
+          save: async (_, data) => {
+            window.saved = data
+            return data
+          }
+        })
+      })
+      const row = page.locator('.al-rule')
+      const summary = await row.locator('summary').innerText()
+      for (const part of ['严重', 'g:home', '滚动 30 天', '下行', '1 GiB'])
+        assert.ok(summary.includes(part), summary)
+      await row.locator('summary').click()
+      const metric = row.locator('[name=metric]').first()
+      assert.equal(await metric.locator('option').count(), 16)
+      const controls = await row.evaluate((node) => {
+        const select = node.querySelector('[name=metric]')
+        const result = {}
+        for (const option of select.options) {
+          select.value = option.value
+          select.dispatchEvent(new Event('change', { bubbles: true }))
+          result[option.value] = ['unit', 'window', 'direction', 'threshold'].filter(
+            (name) => !node.querySelector('[name=' + name + ']').disabled
+          )
+        }
+        return result
+      })
+      for (const [key, fields] of Object.entries(controls)) {
+        const expected =
+          {
+            bytes: ['unit', 'window', 'direction', 'threshold'],
+            rate: ['unit', 'direction', 'threshold'],
+            deviation: ['direction', 'threshold']
+          }[key] ||
+          ([
+            'quality.rtt',
+            'quality.jitter',
+            'quality.redials',
+            'quality.lossPct',
+            'system.storagePct'
+          ].includes(key)
+            ? ['threshold']
+            : [])
+        assert.deepEqual(fields, expected, key)
+      }
+      await metric.selectOption('rate')
+      assert.equal(await row.locator('[name=unit] option:checked').textContent(), 'GiB/s')
+      await metric.selectOption('bytes')
+      await row.locator('[name=unit]').selectOption('GiB')
+      await row.locator('[name=threshold]').fill('1.5')
+      await row.locator('[data-action=addCondition]').click()
+      assert.ok(await metric.locator('[value="wan.ip"]').isDisabled())
+      await row.locator('[data-action=removeCondition]').last().click()
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 320)
+      await page.addScriptTag({ path: require.resolve('axe-core/axe.min.js') })
+      const violations = await page.evaluate(async () =>
+        (
+          await axe.run(document.querySelector('.al-page'), {
+            runOnly: { type: 'tag', values: ['wcag2a', 'wcag2aa', 'wcag21aa'] }
+          })
+        ).violations.map((v) => [v.id, v.nodes.map((n) => n.target)])
+      )
+      assert.deepEqual(violations, [])
+      for (const width of [320, 768, 1280]) {
+        await page.setViewportSize({ width, height: 820 })
+        assert.ok(
+          await page.evaluate(
+            () =>
+              document.documentElement.scrollWidth === innerWidth &&
+              [...document.querySelectorAll('.al-page :is(input,select,summary,button)')]
+                .filter((n) => n.offsetHeight)
+                .every((n) => n.offsetHeight >= 44 && n.offsetWidth >= 44)
+          )
+        )
+      }
+      await page.setViewportSize({ width: 320, height: 820 })
+      await page.locator('.al-save').click()
+      assert.equal(await page.evaluate(() => saved.rules[0].conditions[0].threshold), 1610612736)
+      assert.deepEqual(await page.evaluate(() => saved.channels.find((c) => c.kind === 'relay')), {
+        kind: 'relay',
+        enabled: true,
+        url: '********'
+      })
+      await row.locator('summary').click()
+      await metric.selectOption('wan.ip')
+      assert.ok(await row.locator('[data-action=addCondition]').isDisabled())
+      await page.locator('.al-save').click()
+      const q = await page.evaluate(() => saved.rules[0])
+      assert.deepEqual(
+        [q.target, q.count, q.duration, q.conditions],
+        ['wan', 1, 0, [{ metric: 'wan.ip', threshold: 1 }]]
+      )
+      await page.close()
+    }
+  } finally {
+    await browser.close()
+  }
+})

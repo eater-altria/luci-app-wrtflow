@@ -90,3 +90,22 @@
   border-radius: var(--radius-md);
   padding: 12px;
 }
+.al-page summary span {
+  display: block;
+  font-size: var(--text-subhead);
+  font-weight: 400;
+  line-height: 1.55;
+  margin-top: 4px;
+}
+.al-page .al-hint {
+  grid-column: 1 / -1;
+  margin: 0;
+}
+.al-page :is(input, select, button, summary):focus-visible {
+  outline: 2px solid var(--accent-text);
+  outline-offset: 2px;
+}
+.al-page button:disabled {
+  cursor: default;
+  color: var(--label-2);
+}
