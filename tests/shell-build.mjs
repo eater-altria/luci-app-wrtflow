@@ -31,13 +31,35 @@ await writeFile(dir + '/web/features/quality.css', '.quality-test{display:grid}'
 await writeFile(
   dir + '/web/features/devices.js',
   `
-export function mount(root,ctx){window.updateDevices=ctx.updateDevices}`
+export function mount(root,ctx){
+  window.updateDevices=ctx.updateDevices
+  root.textContent=ctx.privacy?'匿名':'PrivatePhone'
+  window.deviceCtx=ctx
+}`
 )
 await writeFile(
   dir + '/web/features/analytics.js',
   `
 import {multiChart} from '../chart.js'
 export function mount(root,ctx){
+  if(ctx.target==='ranges'){
+    window.reportCtx=ctx
+    const input=document.createElement('input'),output=document.createElement('output')
+    input.disabled=!ctx.writable
+    root.append(input,output)
+    let serial=0
+    async function load(){
+      const id=++serial
+      const {from,to}=ctx
+      try{
+        const {name}=await ctx.read('analytics.report',{from,to})
+        if(id===serial&&!ctx.signal.aborted)output.textContent=(ctx.privacy?'匿名':name)+' '+(to-from)
+      }catch{if(id===serial&&!ctx.signal.aborted)output.textContent='读取失败'}
+    }
+    ctx.refresh(load)
+    load()
+    return ()=>{window.unmounted=true}
+  }
   if(ctx.target==='empty')return multiChart(root,{lines:[{key:'d:2',name:'offline',points:[[0,1,0,0,0]]}]})
   return multiChart(root,{lines:[{key:'d:1',name:'<x>',color:'#007aff',points:[[2,4,10,20,2],[5,7,0,0,0],[7,9,5,3,2]]}],events:[{at:4,message:'<evt>'}],metric:'speed',onSelect:key=>window.selected=key})
 }`
