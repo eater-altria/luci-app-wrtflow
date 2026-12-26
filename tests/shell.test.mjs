@@ -73,3 +73,40 @@ test('summary distinguishes missing data from measured zero and calculates direc
   assert.deepEqual(v.usage, ['↓ 10%', '↑ 0%'])
   assert.equal(cardValues({}, null, true, true).live[0], '↓ —')
 })
+
+import { preferences, displayData, privateExport } from '../web/display.js'
+import { stamp, setClock } from '../web/lib.js'
+test('privacy omits identifiers, relays and future fields in JSON while keeping totals', () => {
+  const d = {
+    target: 'd:secret',
+    rows: [
+      {
+        key: 'd:secret',
+        role: 'device',
+        name: 'secret',
+        mac: 'secret',
+        ip: 'secret',
+        up: 3,
+        down: 4,
+        meta: 'secret'
+      }
+    ],
+    relays: ['secret'],
+    router: 'secret',
+    total: { up: 3, down: 4 },
+    series: []
+  }
+  const result = privateExport(displayData({ privacy: true }, d))
+  assert.doesNotMatch(JSON.stringify(result), /secret/)
+  assert.equal(result.rows[0].down, 4)
+  assert.equal(d.rows[0].name, 'secret')
+  assert.equal(preferences({ order: ['today', 'today', 'bogus'], privacy: 'false' }).order.length, 8)
+})
+test('12 hour display does not change machine-readable dates', () => {
+  const at = new Date(2026, 1, 3, 15, 30).getTime() / 1000
+  setClock(true)
+  assert.equal(stamp(at, 'hm'), '下午03:30')
+  assert.equal(stamp(at, 'input'), '2026-02-03T15:30')
+  assert.equal(stamp(at, 'export'), '2026-02-03 15:30:00')
+  setClock(false)
+})

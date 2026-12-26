@@ -1,3 +1,5 @@
+import { columns, preferences, displayData, privateExport } from './display.js'
+import { setClock } from './lib.js'
 import { cards, overview } from './overview.js'
 import * as modules from 'wrtflow:features'
 import { connect, request as readAPI } from './api.js'
@@ -116,13 +118,11 @@ function syncState() {
 }
 
 function render() {
-  nav(s, data)
+  const shown = displayData(s, data)
+  nav(s, shown)
   syncState()
   if (!data || s.external) return
-  const shown = {
-    ...data,
-    rows: data.rows.map((r) => (s.names?.get(r.key) ? { ...r, name: s.names.get(r.key) } : r))
-  }
+  s.events = s.privacy ? [] : s.info?.events || []
   if (s.view === 'overview') overview(s, shown)
   summary(s, shown)
   distribution(s, shown)
@@ -200,7 +200,7 @@ async function load(interactive = true) {
       const nextInfo = await info
       if (request !== controller) return
       s.info = nextInfo
-      s.events = nextInfo?.events || []
+      s.events = s.privacy ? [] : nextInfo?.events || []
       overview(s, data)
       renderChart(data, s)
     }
@@ -273,7 +273,7 @@ function route() {
   s.sort = 'all'
   s.asc = false
   s.lines = { down: true, up: true }
-  nav(s, data)
+  nav(s, displayData(s, data))
   syncState()
   window.scrollTo({ top: 0, behavior: 'instant' })
   load()
@@ -328,14 +328,15 @@ let exportData = null,
 function exportDialog() {
   if (!data) return
   exportSvg = exportPlot()
-  exportData = data
+  exportData = displayData(s, data)
   $('export-info').textContent =
-    title(s, data) +
+    title(s, exportData) +
     '，' +
     stamp(data.from, 'export') +
     ' 至 ' +
     stamp(data.to, 'export') +
-    '。流量按字节导出。'
+    '。流量按字节导出。' +
+    (s.privacy ? '身份信息已隐藏。' : '')
   for (const b of document.querySelectorAll('[data-save]')) {
     b.disabled =
       b.dataset.save === 'svg'
@@ -356,13 +357,15 @@ function save(kind) {
   const from = stamp(d.from, 'export'),
     to = stamp(d.to, 'export')
   if (kind === 'svg') return download(exportSvg, 'image/svg+xml', 'trend.svg')
-  if (kind === 'json') return download(JSON.stringify(d), 'application/json', 'traffic.json')
+  if (kind === 'json')
+    return download(JSON.stringify(s.privacy ? privateExport(d) : d), 'application/json', 'traffic.json')
+  const target = s.privacy ? privateExport(d).target : d.target
   const rows =
     kind === 'series'
       ? [
           ['对象', '开始时间', '结束时间', '下载 (B)', '上传 (B)', '总计 (B)', '有效采样 (s)'],
           ...d.series.map(([a, b, x, y, n]) => [
-            d.target,
+            target,
             stamp(a, 'export'),
             stamp(b, 'export'),
             n ? x : '',
@@ -451,23 +454,90 @@ $('card-order').onclick = (e) => {
 }
 const storeKey = 'wrtflow.display.v1'
 function saveDisplay() {
-  const { order, hidden } = s
   try {
-    localStorage.setItem(storeKey, JSON.stringify({ order, hidden }))
+    localStorage.setItem(storeKey, JSON.stringify(preferences(s)))
   } catch {
     toast('无法保存偏好，仅本次浏览有效')
   }
 }
-try {
-  const prefs = JSON.parse(localStorage.getItem(storeKey))
-  if (prefs) {
-    s.order = [...new Set([...prefs.order, ...s.order])].filter((id) => Object.hasOwn(cards, id))
-    s.hidden = s.order.filter((id) => prefs.hidden.includes(id))
+function applyDisplay(prefs) {
+  Object.assign(s, preferences(prefs))
+  setClock(s.hour12)
+  for (const id of Object.keys(columns))
+    document.querySelector('.ranking').classList.toggle('omit-' + id, s.omitted.includes(id))
+}
+function displayControls() {
+  const option = (name, label, checked) =>
+    `<label><input type="checkbox" data-option="${name}" ${checked ? 'checked' : ''}>${label}</label>`
+  $('settings-options').innerHTML =
+    option('privacy', '隐私模式', s.privacy) +
+    '<p class="note">隐藏看板和导出中的设备标识。地址栏中的详情链接仍包含原始键。</p>' +
+    option('bits', '速率使用比特每秒', s.bits) +
+    option('hour12', '使用 12 小时制', s.hour12) +
+    (document.fullscreenEnabled
+      ? '<button class="text-button" data-action="fullscreen">' +
+        icon(document.fullscreenElement ? 'minimize' : 'maximize') +
+        (document.fullscreenElement ? '退出全屏' : '进入全屏') +
+        '</button>'
+      : '') +
+    '<h3>列表显示列</h3>' +
+    Object.entries(columns)
+      .map(([id, label]) => option(id, label, !s.omitted.includes(id)))
+      .join('')
+}
+function refreshDisplay() {
+  applyDisplay(s)
+  if (s.privacy) {
+    s.filter = $('search').value = ''
+    $('toast').hidden = true
+    for (const id of ['events', 'download', 'about']) $(id).close()
   }
+  render()
+  if (s.external || s.view === 'devices') load(false)
+}
+$('settings-options').onchange = (e) => {
+  const {
+    checked,
+    dataset: { option }
+  } = e.target
+  if (Object.hasOwn(columns, option)) {
+    s.omitted = s.omitted.filter((id) => id !== option)
+    if (!checked) s.omitted.push(option)
+  } else if (['privacy', 'bits', 'hour12'].includes(option)) s[option] = checked
+  saveDisplay()
+  refreshDisplay()
+}
+applyDisplay(null)
+try {
+  applyDisplay(JSON.parse(localStorage.getItem(storeKey)))
 } catch {}
+window.addEventListener('storage', (e) => {
+  if (e.key !== storeKey) return
+  try {
+    applyDisplay(JSON.parse(e.newValue))
+  } catch {
+    return
+  }
+  if ($('preferences').open) {
+    displayControls()
+    showOrder()
+  }
+  refreshDisplay()
+})
 const actions = {
+  fullscreen: async () => {
+    $('preferences').close()
+    try {
+      if (document.fullscreenElement) await document.exitFullscreen()
+      else await document.documentElement.requestFullscreen()
+    } catch {
+      toast('浏览器未允许全屏显示')
+    }
+  },
+
   preferences: () => {
     $('menu').close()
+    displayControls()
     showOrder()
     $('preferences').showModal()
   },
@@ -508,11 +578,12 @@ const actions = {
   },
   unit: () => {
     s.bits = !s.bits
-    render()
+    saveDisplay()
+    refreshDisplay()
   },
   dates: dateDialog,
   about: () => {
-    help(data)
+    help(displayData(s, data))
     $('about').showModal()
   },
   export: exportDialog,

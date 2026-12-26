@@ -156,7 +156,7 @@ export function summary(s, d) {
         '</option>'
     )
     .join('')
-  if (document.activeElement !== selector || selector.value !== s.target) {
+  if (s.privacy || document.activeElement !== selector || selector.value !== s.target) {
     paint(selector, prefix + options)
     selector.value = s.target
   }
@@ -389,8 +389,11 @@ export function table(s, d) {
   $('count').textContent = q ? rows.length + ' / ' + list.length : String(list.length)
   $('caption').textContent = (isLink ? '网络接口' : '终端设备') + '的流量明细，选择名称查看详情'
   $('all').hidden = !overview
-  $('search').placeholder = isLink ? '搜索接口' : '搜索设备或 IP'
-  $('search').setAttribute('aria-label', isLink ? '搜索接口名称' : '搜索设备名称、IP 或 MAC')
+  $('search').placeholder = s.privacy ? '搜索显示名称' : isLink ? '搜索接口' : '搜索设备或 IP'
+  $('search').setAttribute(
+    'aria-label',
+    s.privacy ? '搜索显示名称' : isLink ? '搜索接口名称' : '搜索设备名称、IP 或 MAC'
+  )
   const showRate = s.range !== 'custom' && !s.paused && d.currentSeconds
   const headers = [
     ['name', isLink ? '接口名称' : '设备名称'],
@@ -462,7 +465,9 @@ export function table(s, d) {
       other +
       '</small></span>' +
       '<span class="row-mobile summary">' +
+      '<span>' +
       format(total(r)) +
+      '</span>' +
       '<small>' +
       (isLink ? state : portion) +
       '</small></span>' +

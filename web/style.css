@@ -2169,3 +2169,23 @@ button.overview-item:hover {
     font-size: 0.9375rem;
   }
 }
+
+.ranking.omit-down :is(th, td):nth-child(2),
+.ranking.omit-up :is(th, td):nth-child(3),
+.ranking.omit-total :is(th, td):nth-child(4),
+.ranking.omit-share :is(th, td):nth-child(5),
+.ranking.omit-down .volumes .down-text,
+.ranking.omit-up .volumes .up-text,
+.ranking.omit-total .row-mobile.summary span,
+.ranking.omit-share .row-mobile.summary small,
+.ranking.omit-share .volumes .bar,
+.ranking.omit-total.omit-share .row-mobile.summary,
+.ranking.omit-down.omit-up.omit-share .volumes {
+  display: none;
+}
+.ranking.omit-total.omit-share.omit-down.omit-up :is(th, td):first-child {
+  width: 100%;
+}
+#settings-options .note {
+  margin: 0 0 0.5rem;
+}

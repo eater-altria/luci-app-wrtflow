@@ -7,7 +7,7 @@ export const cards = {
   online: ['在线终端', 'monitor-smartphone'],
   usage: ['带宽利用率', 'gauge'],
   health: ['网络健康', 'shield-check'],
-  events: ['最近事件', 'clock'],
+  events: ['最近事件', 'clock-3'],
   alerts: ['当前告警', 'bell']
 }
 const missing = '—'
@@ -61,7 +61,7 @@ export function overview(s, d) {
       const [value, note] = values[id]
       const view = { online: 'devices', alerts: 'alerts', health: 'quality' }[id]
       const action =
-        id === 'events' && s.info?.events?.length
+        id === 'events' && !s.privacy && s.info?.events?.length
           ? 'data-action="events"'
           : view && (s.available.has(view) || view === 'devices')
             ? 'data-view="' + view + '"'

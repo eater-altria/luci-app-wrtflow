@@ -13,7 +13,11 @@ const origin = 'http://127.0.0.1:' + server.address().port
 const browser = await chromium.launch({ channel: process.env.CHROME_CHANNEL || 'chrome' })
 const errors = []
 try {
-  const p = await browser.newPage({ viewport: { width: 1440, height: 900 }, timezoneId: 'Asia/Shanghai' })
+  const p = await browser.newPage({
+    viewport: { width: 1440, height: 900 },
+    reducedMotion: 'reduce',
+    timezoneId: 'Asia/Shanghai'
+  })
   p.setDefaultTimeout(5000)
   p.on('pageerror', (e) => errors.push(e.message))
   await p.route('**/session', (r) => r.fulfill({ json: { version: 1, data: { writable: false } } }))
@@ -55,6 +59,32 @@ try {
   await p.waitForSelector('#dashboard[aria-busy=false]')
   assert.equal(await p.getAttribute('.overview-item:first-child', 'data-card'), 'today')
   assert.equal(await p.locator('[data-card=online]').count(), 0)
+  for (const width of [320, 375, 390, 430, 768, 899, 900, 1024, 1440, 1920]) {
+    await p.setViewportSize({ width, height: 900 })
+    for (const colorScheme of ['light', 'dark']) {
+      await p.emulateMedia({ colorScheme })
+      await p.evaluate(
+        () => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+      )
+      const overflow = await p.evaluate(() => document.documentElement.scrollWidth - innerWidth)
+      assert.equal(overflow, 0, String(width))
+      if ([390, 1440].includes(width))
+        await p.screenshot({ path: 'home-' + width + '-' + colorScheme + '.png' })
+    }
+  }
+  await p.setViewportSize({ width: 390, height: 900 })
+  await p.click('#tabs [data-action=menu]')
+  await p.click('#menu [data-action=preferences]')
+  assert.equal(
+    await p.evaluate(
+      () =>
+        document.querySelector('#preferences').scrollWidth -
+        document.querySelector('#preferences').clientWidth
+    ),
+    0
+  )
+  await p.click('#preferences .primary')
+  await p.setViewportSize({ width: 1440, height: 900 })
   const max = () => p.getAttribute('#plot-area', 'aria-valuemax').then(Number)
   const before = await max()
   await p.click('#zoom-in')
@@ -91,6 +121,21 @@ try {
   assert.match(await p.innerText('#rows tr:first-child'), /Alias/)
   await p.fill('#search', 'Alias')
   assert.equal(await p.locator('#rows tr').count(), 1)
+  await p.click('.sidebar [data-action=preferences]')
+  for (const key of ['privacy', 'bits', 'down', 'hour12']) await p.click('[data-option=' + key + ']')
+  await p.click('#preferences .primary')
+  await p.waitForSelector('#dashboard[aria-busy=false]')
+  assert.equal(await p.inputValue('#search'), '')
+  assert.equal(await p.isVisible('#rows td:nth-child(2)'), false)
+  assert.match(await p.innerText('#unit'), /bit/)
+  assert.match(await p.innerText('#period'), /[上下]午/)
+  const sensitive = /Alias|iPhone|192\.168|02:00:00:00|客厅电视|pppoe-wan/
+  assert.doesNotMatch(await p.innerText('body'), sensitive)
+  for (const kind of ['json', 'devices', 'series', 'svg'])
+    assert.doesNotMatch(await exported(kind), sensitive)
+  await p.reload()
+  await p.waitForSelector('#dashboard[aria-busy=false]')
+  assert.doesNotMatch(await p.innerText('body'), sensitive)
   assert.deepEqual(errors, [])
   console.log('feature lifecycle, device filters, chart interaction and exports passed')
 } finally {
