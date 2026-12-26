@@ -92,6 +92,9 @@ func (s *Store) compactDay(files []segment, d, now int64) error {
 			h.entities[k] = e
 		}
 		for _, r := range a.Frames {
+			if h.readings+len(r.Values) > 32768 || len(h.tiers[0]) >= 4096 {
+				return errSegmentLimit
+			}
 			h.insert(0, r, a.Peaks[r.Start])
 		}
 	}

@@ -180,3 +180,46 @@ func TestCheckpointClockOverlap(t *testing.T) {
 		t.Fatal(c.first())
 	}
 }
+
+func TestDenseDayStillPrunes(t *testing.T) {
+	h, s := sampleHistory(), tmpStore(t)
+	for i := 0; i < 2; i++ {
+		for n := int64(0); n < 3600; n += 2 {
+			h.add(Frame{t0 + int64(i)*hour + n, t0 + int64(i)*hour + n + 1, false, []Value{{"wan", Bytes{1, 2}}}})
+		}
+	}
+	// A third hour crosses the temporary frame budget without any mergeable runs.
+	for n := int64(0); n < 1200; n += 2 {
+		h.add(Frame{t0 + 2*hour + n, t0 + 2*hour + n + 1, false, []Value{{"wan", Bytes{1, 2}}}})
+	}
+	checkedF01(t, s.save(h, h.last(), false))
+	files, err := s.files()
+	checkedF01(t, err)
+	if len(files) != 3 {
+		t.Fatal(files)
+	}
+	s.limit = files[1].bytes + files[2].bytes
+	checkedF01(t, s.maintain(h, t0+3*day))
+	files, err = s.files()
+	checkedF01(t, err)
+	if len(files) != 2 || !s.pruned || files[0].start != t0+hour || s.usage > s.limit {
+		t.Fatal(files, s.usage)
+	}
+}
+
+func BenchmarkStorageQuarterHourCheckpoints(b *testing.B) {
+	s := Store{dir: b.TempDir(), limit: 16 * MiB}
+	h := sampleHistory()
+	for i := 0; i < b.N; i++ {
+		start := t0 + int64(i)*hour
+		for j := int64(0); j < hour; j += 5 {
+			h.add(testFrame(start + j))
+			if (j+5)%quarter == 0 {
+				if err := s.save(h.checkpoint(), h.last(), false); err != nil {
+					b.Fatal(err)
+				}
+			}
+		}
+	}
+	b.ReportMetric(float64(s.writtenBytes)/float64(b.N), "written-B/hour")
+}

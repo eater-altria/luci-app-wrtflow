@@ -3,10 +3,10 @@ package main
 import (
 	"bytes"
 	"compress/gzip"
-	"encoding/json"
+
 	"errors"
 	"fmt"
-	"io"
+
 	"os"
 	"path/filepath"
 	"regexp"
@@ -27,6 +27,7 @@ type Store struct {
 	limit            int64
 	saved, usage     int64
 	pruned, damaged  bool
+	writtenBytes     int64
 }
 
 type storedArchive struct {
@@ -112,14 +113,8 @@ func readArchive(f segment) (storedArchive, error) {
 		return a, err
 	}
 	defer gz.Close()
-	buf, err := io.ReadAll(io.LimitReader(gz, 16*MiB+1))
+	err = decodeArchive(gz, &a)
 	if err != nil {
-		return a, err
-	}
-	if len(buf) > 16*MiB {
-		return a, errors.New("archive too large")
-	}
-	if err = json.Unmarshal(buf, &a); err != nil {
 		return a, err
 	}
 	if (a.Version != 1 && a.Version != 2) || len(a.Frames) == 0 || len(a.Entities) > maxEntities {
@@ -355,6 +350,7 @@ func (s *Store) write(h *History, start, width int64) error {
 	if err = os.Rename(tmp.Name(), path); err != nil {
 		return err
 	}
+	s.writtenBytes += int64(buf.Len())
 	return syncDirectory(s.dir)
 }
 
@@ -371,6 +367,7 @@ func (s *Store) prune(h *History, now int64, compact bool) error {
 			before = now / day * day
 		}
 		done := map[int64]bool{}
+		deferred := map[int64]bool{}
 		for _, f := range files {
 			if f.width == day && compact && (f.start+day == (now/day-90)*day || f.start+day == (now/day-365)*day) {
 				if err := s.repack(f, now); err != nil {
@@ -382,8 +379,15 @@ func (s *Store) prune(h *History, now int64, compact bool) error {
 			if f.width != hour || d >= before || d+day <= now-h.retention {
 				continue
 			}
+			if deferred[d] {
+				continue
+			}
 			if !done[d] {
 				if err := s.compactDay(files, d, now); err != nil {
+					if errors.Is(err, errSegmentLimit) {
+						deferred[d] = true
+						continue
+					}
 					return err
 				}
 				done[d] = true
@@ -507,24 +511,22 @@ func encodeSegment(a storedArchive, width, limit int64) (bytes.Buffer, error) {
 				delete(a.Peaks, k)
 			}
 		}
-		raw, err := json.Marshal(a)
+		buf.Reset()
+		gz, _ := gzip.NewWriterLevel(&buf, gzip.DefaultCompression)
+		err := encodeArchive(gz, a)
+		closeErr := gz.Close()
+		if errors.Is(err, errSegmentLimit) {
+			continue
+		}
 		if err != nil {
 			return buf, err
 		}
-		if len(raw) > 16*MiB {
-			continue
-		}
-		buf.Reset()
-		gz, _ := gzip.NewWriterLevel(&buf, gzip.BestSpeed)
-		if _, err = gz.Write(raw); err != nil {
-			return buf, err
-		}
-		if err = gz.Close(); err != nil {
-			return buf, err
+		if closeErr != nil {
+			return buf, closeErr
 		}
 		if int64(buf.Len()+4095)/4096*4096 <= limit {
 			return buf, nil
 		}
 	}
-	return buf, errors.New("segment exceeds quota or archive limit")
+	return buf, errSegmentLimit
 }
