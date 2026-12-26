@@ -223,8 +223,10 @@ func (b *deviceBook) sample(r *Runtime, s Sample) {
 	}
 	previous := b.prev
 	delta := now - previous
-	valid := s.Valid && s.Clients && !s.Telemetry.Partial
-	if b.prev == 0 || s.Start != b.prev || delta > sampleSeconds*3 || !valid || s.Seconds != 0 && (s.Seconds < float64(delta)-1 || s.Seconds > float64(delta)+1) {
+	// Partial also reports unrelated WAN and service issues. Clients is the
+	// sampler’s coverage flag for device counters.
+	covered := s.Valid && s.Clients
+	if b.prev == 0 || s.Start != b.prev || delta > sampleSeconds*3 || !covered || s.Seconds != 0 && (s.Seconds < float64(delta)-1 || s.Seconds > float64(delta)+1) {
 		delta = 0
 	}
 	b.prev = now
@@ -241,7 +243,7 @@ func (b *deviceBook) sample(r *Runtime, s Sample) {
 		}
 		return d
 	}
-	if s.Valid && s.Clients {
+	if covered {
 		for _, v := range s.Values {
 			if v.Down != 0 || v.Up != 0 {
 				if d := get(v.Key, now); d != nil {
@@ -268,7 +270,7 @@ func (b *deviceBook) sample(r *Runtime, s Sample) {
 			}
 		}
 	}
-	if s.Valid && s.Clients {
+	if covered {
 		for k, e := range s.Entities {
 			if d := get(k, now); d != nil {
 				if e.Name != "" && deviceText(e.Name, 96) {
@@ -288,7 +290,7 @@ func (b *deviceBook) sample(r *Runtime, s Sample) {
 			state := "offline"
 			if d.active > 0 && now-d.active <= 90 && s.Valid {
 				state = "online"
-			} else if !valid || hints[id] != nil || now-d.Last < 1800 {
+			} else if !covered || hints[id] != nil || now-d.Last < 1800 {
 				state = "unknown"
 			}
 			d.Clock.advance(previous, now, delta, d.state, state)
