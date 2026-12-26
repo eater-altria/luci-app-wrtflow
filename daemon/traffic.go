@@ -234,6 +234,12 @@ func (cfg *trafficSettings) readTraffic(ctx context.Context, r *Runtime, op stri
 	rows := map[string]*trafficServiceRow{}
 	meters := map[string]trafficMeter{}
 	var commonWAN trafficMeter
+	var sample Sample
+	var comparison trafficComparison
+	if op == "diagnostics" {
+		sample = r.Latest()
+		comparison.selectWANs(sample.Telemetry.WANs)
+	}
 	step := max(sampleSeconds, (q.To-q.From+95)/96)
 	bins := []trafficBucket{}
 	for a := q.From; a < q.To; a += step {
@@ -296,6 +302,10 @@ func (cfg *trafficSettings) readTraffic(ctx context.Context, r *Runtime, op stri
 				router, rOK = v.Bytes, true
 			case "lan", "ipv4", "ipv6", "unattributed":
 			default:
+				if comparison.slots != nil && strings.HasPrefix(key, "i:") {
+					comparison.observe(v)
+					continue
+				}
 				if !strings.HasPrefix(key, "d:") || !f.Clients {
 					continue
 				}
@@ -309,6 +319,9 @@ func (cfg *trafficSettings) readTraffic(ctx context.Context, r *Runtime, op stri
 				m.Seconds += z - a
 			}
 			meters[key] = m
+		}
+		if comparison.present != 0 {
+			comparison.finish(a-f.Start, z-f.Start, f.End-f.Start)
 		}
 		if op != "diagnostics" || !f.Clients {
 			return
@@ -347,7 +360,6 @@ func (cfg *trafficSettings) readTraffic(ctx context.Context, r *Runtime, op stri
 		sort.Slice(list, func(i, j int) bool { return list[i].Key < list[j].Key })
 		return map[string]any{"services": list}, nil
 	}
-	sample := r.Latest()
 	t := sample.Telemetry
 	issues := append([]Issue{}, t.Issues...)
 	age := r.now().Unix() - sample.End
@@ -372,5 +384,12 @@ func (cfg *trafficSettings) readTraffic(ctx context.Context, r *Runtime, op stri
 		diff.Up += b.Up
 		diff.Seconds += b.Seconds
 	}
-	return map[string]any{"defaultLAN": cfg.lanName(), "difference": diff, "commonWAN": commonWAN, "hardwareOffload": sample.Offload, "meters": meters, "telemetry": t, "issues": issues, "history": bins}, nil
+	if comparison.gap() && !slices.ContainsFunc(issues, func(i Issue) bool { return i.Code == "pppoe_gap" }) {
+		issues = append(issues, Issue{"info", "pppoe_gap", "PPPoE 会话与承载接口在共同采样时段内流量差异较大", "请核对当前接口映射、封装、共享承载和流量卸载设置。仅凭差值无法确定原因。"})
+	}
+	result := map[string]any{"defaultLAN": cfg.lanName(), "difference": diff, "commonWAN": commonWAN, "hardwareOffload": sample.Offload, "meters": meters, "telemetry": t, "issues": issues, "history": bins}
+	if len(comparison.pairs) > 0 {
+		result["pppoe"] = comparison.pairs
+	}
+	return result, nil
 }
