@@ -1,3 +1,7 @@
+import * as modules from 'wrtflow:features'
+import { connect, request as readAPI } from './api.js'
+import { views, resolveRoute } from './views.js'
+import { featureHost } from './host.js'
 import { $, icon, esc, datesFor, stamp, quickDates, csv, rowName, total } from './lib.js'
 import { chart } from './chart.js'
 import { nav, summary, distribution, table, devices, interfaces, help, title } from './panels.js'
@@ -6,6 +10,8 @@ for (const node of document.querySelectorAll('[data-icon]')) node.outerHTML = ic
 const container = $('dashboard')
 const renderChart = chart()
 const s = {
+  available: new Set(Object.keys(modules)),
+  privacy: false,
   view: 'overview',
   target: 'wan',
   range: 'live',
@@ -36,6 +42,47 @@ const unavailable = {
   network: '暂时无法连接路由器，稍后会自动重试。'
 }
 
+const zone = Intl.DateTimeFormat().resolvedOptions().timeZone
+let toastTimer
+function toast(text) {
+  $('toast').textContent = text
+  $('toast').hidden = false
+  clearTimeout(toastTimer)
+  toastTimer = setTimeout(() => ($('toast').hidden = true), 4000)
+}
+function featureError() {
+  const el = $(s.external ? 'feature' : 'device-extension')
+  el.hidden = false
+  if (!el.childElementCount)
+    el.innerHTML = '<div class="banner">页面加载失败<button data-action="retry">重试</button></div>'
+  else toast('页面刷新失败，请稍后再试')
+}
+const host = featureHost($('feature'), connect, featureError)
+const extension = featureHost($('device-extension'), connect, featureError)
+function ctx() {
+  const now = currentTime()
+  const [start, end] = datesFor(s.range, now, s.custom)
+  const page = s.page
+  return {
+    now,
+    from: start < 0 ? now + start : start,
+    to: end || now,
+    zone,
+    target: s.target,
+    privacy: s.privacy,
+    bits: s.bits,
+    data,
+    go,
+    toast,
+    updateDevices({ names, visible, pinned }) {
+      if (page !== s.page || s.view !== 'devices') return
+      if (names !== undefined) s.names = names instanceof Map ? names : new Map(Object.entries(names || {}))
+      if (visible !== undefined) s.visible = visible ? new Set(visible) : null
+      if (pinned !== undefined) s.pinned = new Map((pinned || []).map((k, i) => [k, i]))
+      render()
+    }
+  }
+}
 function syncState() {
   const paused = s.paused
   const btn = $('pause')
@@ -49,11 +96,11 @@ function syncState() {
     ? '更新失败'
     : paused
       ? '已暂停'
-      : !data
+      : !data && !s.external
         ? '正在连接'
         : s.range === 'custom'
           ? '历史记录'
-          : '更新于 ' + stamp(data.last || data.now, 'hms')
+          : '更新于 ' + stamp(s.external ? currentTime() : data.last || data.now, 'hms')
   $('last-update').textContent = statusLabel
   status.title = statusLabel
   btn.hidden = s.range === 'custom'
@@ -68,10 +115,14 @@ function syncState() {
 function render() {
   nav(s, data)
   syncState()
-  if (!data) return
-  summary(s, data)
-  distribution(s, data)
-  table(s, data)
+  if (!data || s.external) return
+  const shown = {
+    ...data,
+    rows: data.rows.map((r) => (s.names?.get(r.key) ? { ...r, name: s.names.get(r.key) } : r))
+  }
+  summary(s, shown)
+  distribution(s, shown)
+  table(s, shown)
   renderChart(data, s)
 }
 function schedule() {
@@ -93,6 +144,19 @@ async function load(interactive = true) {
   clearTimeout(timer)
   controller?.abort()
   const request = (controller = new AbortController())
+  if (interactive) $('skeleton').hidden = false
+  if (s.external) {
+    const context = ctx()
+    $('period').textContent = stamp(context.from) + ' – ' + stamp(context.to)
+    await host.update(modules[s.view], context)
+    if (request === controller) {
+      $('skeleton').hidden = true
+      controller = null
+      syncState()
+      schedule()
+    }
+    return
+  }
   const timeout = setTimeout(() => request.abort(), 9000)
   const [from, to] = datesFor(s.range, currentTime(), s.custom)
   const params = new URLSearchParams({ from, to, target: s.target })
@@ -126,6 +190,8 @@ async function load(interactive = true) {
     container.hidden = false
     $('error').hidden = true
     render()
+    clearTimeout(timeout)
+    if (s.view === 'devices') await extension.update(modules.devices, ctx())
   } catch (err) {
     if (request !== controller) return
     if (
@@ -149,6 +215,7 @@ async function load(interactive = true) {
       '</button>'
     $('error').hidden = false
     if (login) {
+      extension.dispose()
       data = null
       $('detail').hidden = true
       $('notice').hidden = true
@@ -158,6 +225,7 @@ async function load(interactive = true) {
   } finally {
     clearTimeout(timeout)
     if (request === controller) {
+      $('skeleton').hidden = true
       container.setAttribute('aria-busy', 'false')
       controller = null
       schedule()
@@ -166,17 +234,23 @@ async function load(interactive = true) {
 }
 
 function route() {
-  const [view, detail] = location.hash.slice(1).split('/')
-  s.view = ['overview', 'devices', 'interfaces'].includes(view) ? view : 'overview'
-  const id = detail && /^(i|d):[a-zA-Z0-9_.:-]{1,50}$/.test(detail) ? detail : ''
-  s.target =
-    s.view === 'devices'
-      ? id.startsWith('d:')
-        ? id
-        : 'devices'
-      : s.view === 'interfaces' && id.startsWith('i:')
-        ? id
-        : 'wan'
+  host.dispose()
+  extension.dispose()
+  Object.assign(s, resolveRoute(location.hash), { page: {}, names: null, visible: null, pinned: null })
+  if (s.external && !s.available.has(s.view)) Object.assign(s, resolveRoute('#overview'))
+  failure = false
+  $('feature').hidden = !s.external
+  $('device-extension').hidden = s.view !== 'devices' || !modules.devices
+  $('overview-cards').hidden = s.view !== 'overview'
+  $('notice').hidden =
+    $('detail').hidden =
+    $('error').hidden =
+    document.querySelector('.back').hidden =
+      true
+  container.hidden = true
+  document.querySelector('.export').hidden = s.external
+  document.title = $('heading').textContent = views.find(([v]) => v === s.view)[2]
+  $('menu').close()
   s.filter = ''
   s.limit = 30
   $('search').value = ''
@@ -189,7 +263,7 @@ function route() {
   load()
 }
 function go(view, target) {
-  const hash = '#' + view + (target ? '/' + target : '')
+  const hash = '#' + view + (target ? '/' + encodeURIComponent(target).replaceAll('%3A', ':') : '')
   if (hash === location.hash) route()
   else location.hash = hash
 }
@@ -312,6 +386,7 @@ function save(kind) {
 }
 
 const actions = {
+  menu: () => $('menu').showModal(),
   back: () => go(s.view),
   sidebar: () => {
     const closed = document.body.classList.toggle('no-side')
@@ -326,6 +401,7 @@ const actions = {
       if (controller) {
         controller.abort()
         controller = null
+        $('skeleton').hidden = true
         container.setAttribute('aria-busy', 'false')
       }
       render()
@@ -349,10 +425,11 @@ const actions = {
   login: () => location.reload(),
   more: () => {
     s.limit += 30
-    table(s, data)
+    render()
   }
 }
 document.addEventListener('click', (e) => {
+  if (e.target.closest('#feature,#device-extension')) return
   const btn = e.target.closest('button,tr[data-target]')
   if (!btn || btn.disabled) return
   const v = btn.dataset
@@ -365,7 +442,7 @@ document.addEventListener('click', (e) => {
   else if (v.sort) {
     s.asc = s.sort === v.sort ? !s.asc : v.sort === 'name'
     s.sort = v.sort
-    table(s, data)
+    render()
   } else if (v.line) {
     const other = v.line === 'down' ? 'up' : 'down'
     s.lines[v.line] = !s.lines[v.line]
@@ -383,12 +460,12 @@ $('source-options').addEventListener('change', (e) => {
 $('search').addEventListener('input', (e) => {
   s.filter = e.target.value
   s.limit = 30
-  if (data) table(s, data)
+  if (data) render()
 })
 $('sort').addEventListener('change', (e) => {
   s.sort = e.target.value
   s.asc = s.sort === 'name'
-  table(s, data)
+  render()
 })
 $('metric').addEventListener('change', (e) => {
   s.metric = e.target.value
@@ -396,7 +473,7 @@ $('metric').addEventListener('change', (e) => {
 })
 $('share-mode').addEventListener('change', (e) => {
   s.share = e.target.value
-  distribution(s, data)
+  render()
 })
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) clearTimeout(timer)

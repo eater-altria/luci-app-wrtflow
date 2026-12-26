@@ -1,3 +1,4 @@
+import { views } from './views.js'
 import {
   $,
   rowName,
@@ -15,13 +16,13 @@ import {
 } from './lib.js'
 
 export const devices = (data) => data.rows.filter((r) => r.role === 'device')
-export const interfaces = (data) => data.rows.filter((r) => r.role !== 'device')
+export const interfaces = (data) => data.rows.filter((r) => r.role !== 'device' && /^i:/.test(r.key))
 const role = { wan: '外网', lan: '局域网', other: '其他接口' }
 const colors = ['var(--slice-0)', 'var(--slice-1)', 'var(--slice-2)', 'var(--slice-3)', 'var(--slice-4)']
 export const allRows = (s, d) => (s.view === 'interfaces' ? interfaces(d) : devices(d))
 export const title = (s, d) => {
   const e = d?.rows.find((r) => r.key === s.target)
-  return e ? rowName(e) : { overview: '网络总览', devices: '终端设备', interfaces: '网络接口' }[s.view]
+  return e ? rowName(e) : views.find(([v]) => s.view === v)?.[2]
 }
 function paint(el, html) {
   if (el._source === html) return
@@ -32,20 +33,20 @@ function paint(el, html) {
   if (idx >= 0) {
     const btns = [...el.querySelectorAll('button')]
     const key = focused.dataset.target
-    const next = key ? btns.find((b) => b.dataset.target === key) : btns[idx]
+    const next = key
+      ? btns.find((b) => b.dataset.target === key)
+      : focused.dataset.view
+        ? btns.find((b) => b.dataset.view === focused.dataset.view)
+        : btns[idx]
     next?.focus({ preventScroll: true })
   }
 }
 
 export function nav(s, d) {
-  const links = [
-    ['overview', 'gauge', '网络总览', '总览'],
-    ['devices', 'monitor-smartphone', '终端设备', '终端'],
-    ['interfaces', 'ethernet-port', '网络接口', '接口']
-  ]
+  const links = views.filter(([v, , , short]) => short || s.available.has(v))
   for (const compact of [false, true]) {
     const root = $(compact ? 'tabs' : 'navigation')
-    const html = links
+    const html = (compact ? links.slice(0, 3) : links)
       .map(([view, glyph, name, short]) => {
         const count = d
           ? view === 'devices'
@@ -67,9 +68,31 @@ export function nav(s, d) {
         )
       })
       .join('')
-    paint(root, html)
+    paint(
+      root,
+      html +
+        (compact
+          ? '<button data-action="menu" aria-haspopup="dialog" ' +
+            (s.external ? 'aria-current="page"' : '') +
+            '>' +
+            icon('menu') +
+            '更多</button>'
+          : '')
+    )
+    if (!compact)
+      paint(
+        $('extra-links'),
+        links
+          .slice(3)
+          .map(([v, g, t]) => '<button data-view="' + v + '">' + icon(g) + t + '</button>')
+          .join('')
+      )
   }
-  if (!d) return
+  if (!d) {
+    paint($('links'), '')
+    $('router').textContent = 'WRTFlow'
+    return
+  }
   $('router').textContent = d.router || 'WRTFlow'
   const score = (r) => (r.name === d.wan ? 0 : r.name === d.lan ? 1 : r.present ? 2 : 3)
   const rows = interfaces(d).sort((a, b) => score(a) - score(b) || a.name.localeCompare(b.name))
@@ -352,12 +375,16 @@ export function table(s, d) {
   const names = new Map(active.slice(0, active.length > 5 ? 4 : 5).map((e, i) => [e.key, colors[i]]))
   const q = s.filter.trim().toLowerCase()
   const rows = sortRows(
-    list.filter((r) =>
-      [r.name, r.ip, r.ipv6, r.mac, role[r.role]].some((v) => v?.toLowerCase().includes(q))
+    list.filter(
+      (r) =>
+        (isLink || overview || !s.visible || s.visible.has(r.key)) &&
+        (!q || [r.name, r.ip, r.ipv6, r.mac, role[r.role]].some((v) => v?.toLowerCase().includes(q)))
     ),
     s.sort,
     s.asc
   )
+  if (!isLink && !overview && s.pinned?.size)
+    rows.sort((a, b) => (s.pinned.get(a.key) ?? Infinity) - (s.pinned.get(b.key) ?? Infinity))
   $('list-title').textContent = isLink ? '接口明细' : overview ? '终端排行' : '终端明细'
   $('count').textContent = q ? rows.length + ' / ' + list.length : String(list.length)
   $('caption').textContent = (isLink ? '网络接口' : '终端设备') + '的流量明细，选择名称查看详情'
