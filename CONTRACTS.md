@@ -36,3 +36,9 @@ Runtime.Checkpoint(name) 允许外部发布模块先同步保存不含秘密的�
 - History.orderedTiers() 以时间递增顺序提供只读帧切片，先包含等待持久化的受保护分片，再包含常规层。聚合禁止直接遍历 h.tiers。短区间优先用 h.visit，长查询须保留超时和取消检查。
 - 设备页 ctx.from、ctx.to 与已显示的 data.from、data.to 相同。设备更新、合并或拆分成功后调用 ctx.invalidateHistory()，外壳重读当前区间的逻辑排行，保留暂停状态和筛选。该方法不等待刷新完成。
 - storage.status 的每项 backups 增加不透明的 ref。storage.restore 和 storage.delete 需传入该项原始 name、ref 及 confirm，目录、文件身份或清单已变时拒绝执行。每次管理操作返回 {accepted:true,jobId:string}。状态中 jobId 表示最近的任务，jobs 是最近 8 条管理任务的 {jobId,op,result,at} 数组，result 为 running、ok、failed。多会话以 jobId 核对结果，清单缺项不能用来判断操作成功。切换目录后立即清除旧清单，由工作线程重新读取。
+
+## 多会话与采样时效
+
+- config.get、config.set 在 data 中增加不透明字符串 revision。页面通过 ctx.config 和 ctx.save 自动记住并回传对应配置的 revision，ctx.revision(module) 返回页面最后实际读取或保存的版本。revision 在每次配置改变或服务重启时更新，过期写入以 config_changed 拒绝。集成、质量与告警模块写回掩码，以及开启 MQTT 清理时必须带正确版本。
+- integrations.summary 和 storage.status 返回与当前配置一致的 revision。若与页面版本不符，禁止依据旧表单发起确认、恢复或删除。integrations.confirmCleanup 由 gateway 与 web/api.js 自动在参数中校验和传递 revision，领域操作仍然只处理 ref 和 confirm。
+- 采样器把失去载波后尚未重新基准化的 netifd uptime 标记为未知，避免恢复事件与下一次刷新按两次重拨计数。Runtime.SampleInterval() 返回采样周期秒数，诊断按照两倍周期另加两秒判断过期。
