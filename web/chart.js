@@ -383,6 +383,15 @@ export function chart() {
   })
   new ResizeObserver(draw).observe(area)
   return (next, opts) => {
+    if (!next) {
+      hide()
+      data = mode = options = windowRange = null
+      points = []
+      area.replaceChildren()
+      tip.replaceChildren()
+      area.removeAttribute('aria-valuetext')
+      return
+    }
     if (
       data &&
       (next.target !== data.target ||

@@ -4,10 +4,16 @@ export function featureHost(container, connect, report) {
     const page = active
     active = null
     if (!page) return
+    page.ctx.writable = false
+    page.ctx.data = null
     page.controller.abort()
     page.root.remove()
     page.callbacks.clear()
-    page.cleanup?.()
+    try {
+      page.cleanup?.()
+    } catch (err) {
+      report(err)
+    }
   }
   async function update(mount, context) {
     if (!mount) return
@@ -23,7 +29,7 @@ export function featureHost(container, connect, report) {
           try {
             await fn()
           } catch (err) {
-            if (active === page && page.pending === context) report(err)
+            if (active === page && (page.pending === context || err?.message === 'session')) report(err)
           }
         }
       })
@@ -49,6 +55,20 @@ export function featureHost(container, connect, report) {
             return () => page.callbacks.delete(fn)
           }
         })
+        // A feature may catch an API rejection and show a local error. Session loss
+        // must still invalidate the entire shell before control returns to it.
+        for (const method of ['read', 'write', 'config', 'save']) {
+          if (typeof api[method] !== 'function') continue
+          page.ctx[method] = async (...args) => {
+            if (signal.aborted) throw signal.reason
+            try {
+              return await api[method](...args)
+            } catch (err) {
+              if (active === page && err?.message === 'session') report(err)
+              throw err
+            }
+          }
+        }
         const cleanup = await mount(root, page.ctx)
         if (typeof cleanup === 'function') {
           if (signal.aborted) cleanup()

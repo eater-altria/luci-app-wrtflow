@@ -49,13 +49,55 @@ const unavailable = {
 const zone = Intl.DateTimeFormat().resolvedOptions().timeZone
 let toastTimer
 function toast(text) {
+  if (failure === 'session') return
   $('toast').textContent = text
   $('toast').hidden = false
   clearTimeout(toastTimer)
   toastTimer = setTimeout(() => ($('toast').hidden = true), 4000)
 }
+function expireSession() {
+  if (failure === 'session') return
+  failure = 'session'
+  clearTimeout(timer)
+  clearTimeout(toastTimer)
+  controller?.abort()
+  controller = null
+  Object.assign(s, {
+    page: null,
+    info: null,
+    events: [],
+    names: null,
+    visible: null,
+    pinned: null,
+    filter: ''
+  })
+  host.dispose()
+  extension.dispose()
+  data = exportData = exportSvg = null
+  renderChart(null, s)
+  for (const dialog of document.querySelectorAll('dialog')) dialog.close()
+  for (const id of ['feature', 'detail', 'notice', 'toast', 'dashboard', 'skeleton']) {
+    $(id).hidden = true
+    $(id).replaceChildren()
+  }
+  for (const id of ['event-list', 'export-info', 'help', 'period', 'date-note']) $(id).replaceChildren()
+  container.setAttribute('aria-busy', 'false')
+  document.title = $('heading').title = $('heading').textContent = 'WRTFlow'
+  nav(s, null)
+  syncState()
+  document.body.classList.add('no-side')
+  document.querySelectorAll('.top,.filters,.sidebar,#tabs').forEach((el) => el.remove())
+  $('error').innerHTML =
+    icon('triangle-alert') +
+    '<span>' +
+    unavailable.session +
+    '</span><button data-action="login">重新登录</button>'
+  $('error').hidden = false
+  $('error').querySelector('button').focus()
+}
 function featureError(err) {
-  if (s.external) failure = err?.message === 'session' ? 'session' : 'unavailable'
+  if (err?.message === 'session' || failure === 'session') return expireSession()
+  if (s.external) failure = 'unavailable'
   if (!s.external && err?.message === 'unavailable') {
     $('device-extension').hidden = true
     return
@@ -63,14 +105,8 @@ function featureError(err) {
   const el = $(s.external ? 'feature' : 'device-extension')
   el.hidden = false
   if (!el.childElementCount) {
-    const login = err?.message === 'session'
-    el.innerHTML =
-      '<div role="alert" class="banner">' +
-      (login ? '登录已过期' : '页面加载失败') +
-      '<button>' +
-      (login ? '重新登录' : '重试') +
-      '</button></div>'
-    el.querySelector('button').onclick = () => (login ? location.reload() : load())
+    el.innerHTML = '<div role="alert" class="banner">页面加载失败<button>重试</button></div>'
+    el.querySelector('button').onclick = () => load()
   } else toast('页面刷新失败，请稍后再试')
 }
 const host = featureHost($('feature'), connect, featureError)
@@ -161,6 +197,7 @@ function schedule() {
 }
 
 async function load(interactive = true) {
+  if (failure === 'session') return
   clearTimeout(timer)
   controller?.abort()
   const request = (controller = new AbortController())
@@ -179,7 +216,12 @@ async function load(interactive = true) {
     return
   }
   const info =
-    s.view === 'overview' ? readAPI('system.summary', { zone }, request.signal).catch(() => null) : null
+    s.view === 'overview'
+      ? readAPI('system.summary', { zone }, request.signal).catch((err) => {
+          if (request === controller && err?.message === 'session') expireSession()
+          return null
+        })
+      : null
   const timeout = setTimeout(() => request.abort(), 9000)
   const [from, to] = datesFor(s.range, currentTime(), s.custom)
   const params = new URLSearchParams({ from, to, target: s.target })
@@ -236,27 +278,20 @@ async function load(interactive = true) {
       !(err instanceof TypeError && err.message.includes('fetch'))
     )
       console.error(err)
+    if (err.message === 'session') return expireSession()
     failure = Object.hasOwn(unavailable, err.message) ? err.message : 'network'
-    const login = failure === 'session',
-      back = failure === 'unknown_target'
-    if (interactive || login) container.hidden = true
+    const back = failure === 'unknown_target'
+    if (interactive) container.hidden = true
     $('error').innerHTML =
       icon('triangle-alert') +
       '<span>' +
       unavailable[failure] +
       '</span><button data-action="' +
-      (login ? 'login' : back ? 'back' : 'retry') +
+      (back ? 'back' : 'retry') +
       '">' +
-      (login ? '重新登录' : back ? '返回列表' : '重试') +
+      (back ? '返回列表' : '重试') +
       '</button>'
     $('error').hidden = false
-    if (login) {
-      extension.dispose()
-      data = null
-      $('detail').hidden = true
-      $('notice').hidden = true
-      nav(s, null)
-    }
     syncState()
   } finally {
     clearTimeout(timeout)
@@ -270,6 +305,7 @@ async function load(interactive = true) {
 }
 
 function route() {
+  if (failure === 'session') return
   s.info = null
   s.events = []
   host.dispose()
@@ -535,7 +571,7 @@ try {
   applyDisplay(JSON.parse(localStorage.getItem(storeKey)))
 } catch {}
 window.addEventListener('storage', (e) => {
-  if (e.key !== storeKey) return
+  if (failure === 'session' || e.key !== storeKey) return
   try {
     applyDisplay(JSON.parse(e.newValue))
   } catch {
