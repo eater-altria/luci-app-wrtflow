@@ -30,8 +30,22 @@ function exchange(payload, write) {
 	try {
 		let lib;
 		try { lib = require('socket'); } catch (e) { lib = null; }
-		if (!lib)
-			return ubus.call('wrtflow', write ? 'manage' : 'read', { request: payload })?.response;
+		if (!lib) {
+			let reply = ubus.call('wrtflow', write ? 'manage' : 'read', { request: payload });
+			let chunks = [], total = 0;
+			while (type(reply?.response) == 'string' && length(reply.response)) {
+				total += length(reply.response);
+				if (total > 2097152 || length(chunks) >= 7)
+					return null;
+				push(chunks, reply.response);
+				if (reply.next == null || reply.next === '')
+					return join('', chunks);
+				if (write || length(chunks) >= 7 || !valid(reply.next, /^[a-f0-9]{48}$/, 48))
+					return null;
+				reply = ubus.call('wrtflow', 'read', { cursor: reply.next });
+			}
+			return null;
+		}
 
 		sock = lib.connect({ path: write ? '/var/run/wrtflow/manage.sock' : '/var/run/wrtflow/data.sock' }, null, null, 1000);
 		if (!sock)

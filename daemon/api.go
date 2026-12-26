@@ -335,7 +335,7 @@ func rpcExchange(path string, payload []byte) ([]byte, error) {
 // Secrets and arbitrary parameters only travel over stdin and private sockets.
 func rpcPlugin(args []string, input io.Reader, output io.Writer) error {
 	if len(args) == 1 && args[0] == "list" {
-		_, err := fmt.Fprintln(output, `{"read":{"version":0,"method":"","args":{},"request":""},"manage":{"version":0,"method":"","args":{},"request":""}}`)
+		_, err := fmt.Fprintln(output, `{"read":{"version":0,"method":"","args":{},"request":"","cursor":""},"manage":{"version":0,"method":"","args":{},"request":""}}`)
 		return err
 	}
 	if len(args) != 2 || args[0] != "call" || (args[1] != "read" && args[1] != "manage") {
@@ -345,11 +345,22 @@ func rpcPlugin(args []string, input io.Reader, output io.Writer) error {
 		apiRequest
 		Request string `json:"request"`
 		Session string `json:"ubus_rpc_session"`
+		Cursor  string `json:"cursor"`
 	}
 	const maxEnvelope = 2*maxRequest + 1024
 	body, inputErr := io.ReadAll(io.LimitReader(input, maxEnvelope+1))
 	if inputErr != nil || len(body) > maxEnvelope || decodeArgs(body, &params) != nil {
 		return errInvalid
+	}
+	if params.Cursor != "" {
+		if args[1] != "read" || params.Request != "" || params.Version != 0 || params.Method != "" || params.Args != nil {
+			return errInvalid
+		}
+		part, err := rpcContinue(runDir, params.Session, params.Cursor)
+		if err != nil {
+			return errInvalid
+		}
+		return part.encode(output)
 	}
 	if params.Version == 0 {
 		params.Version = 1
@@ -370,11 +381,7 @@ func rpcPlugin(args []string, input io.Reader, output io.Writer) error {
 		resp = []byte(`{"version":1,"error":"unavailable"}`)
 	}
 	// Preserve 64-bit integers and avoid blob conversion for the LuCI bridge.
-	if params.Request != "" {
-		return json.NewEncoder(output).Encode(map[string]string{"response": string(resp)})
-	}
-	_, err = output.Write(append(resp, '\n'))
-	return err
+	return rpcOutput(output, runDir, params.Session, params.Request != "", args[1] == "read", resp)
 }
 
 func bindSocket(path string) (net.Listener, error) {
