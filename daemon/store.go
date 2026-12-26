@@ -167,6 +167,9 @@ func (s *Store) load(h *History, now int64) error {
 	if err := s.check(); err != nil {
 		return err
 	}
+	if err := s.recoverRestore(now); err != nil {
+		return err
+	}
 	entries, err := s.files()
 	if err != nil {
 		return err
@@ -424,6 +427,9 @@ func (s *Store) save(h *History, now int64, compact bool) error {
 	s.configure(h)
 	if err := s.check(); err != nil {
 		return err
+	}
+	if _, err := os.Lstat(filepath.Join(s.dir, journal)); !os.IsNotExist(err) {
+		return errors.New("restore pending")
 	}
 	last := h.last()
 	if last > s.saved {
