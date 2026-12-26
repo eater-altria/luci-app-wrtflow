@@ -1,0 +1,403 @@
+{
+  "snapshot": "b84629a0d196c29a67cc89a87ec59c15756f30bf",
+  "version": "2.0.0-r3",
+  "packages": {
+    "luci-app-wrtflow-2.0.0-r3.aarch64_generic.apk": {
+      "bytes": 3406029,
+      "sha256": "3933527aa7a705f6e8145552df69a16d5b737b90e8033bbc4a9e9517a6afeb63"
+    },
+    "luci-app-wrtflow-2.0.0-r3.x86_64.apk": {
+      "bytes": 3750358,
+      "sha256": "262b702d6352216451b77c9710b25c9f82490924dfb0f0313ee7f13f2966fcfe"
+    },
+    "luci-app-wrtflow_2.0.0-r3_aarch64_generic.ipk": {
+      "bytes": 3401388,
+      "sha256": "e3e1863b510f4a0e1755d50400bdc5509f2e045556cc3f4cdafa956d2d1d7bb7"
+    },
+    "luci-app-wrtflow_2.0.0-r3_x86_64.ipk": {
+      "bytes": 3745735,
+      "sha256": "230884c0b34273787d04aa510d4b74b0f16f054465e15ca3bac6da2897889219"
+    }
+  },
+  "daemon": "0a70397cf74dba7d7595ee6a4d41fb2ffaaea4a8135c9aef174a7604bb05cd5d",
+  "html": "8114efb956417b7633d458706469c17018fd3c2e2af31c015a0dc8c4ae2c3f55",
+  "daemonTests": {
+    "top": 616,
+    "direct": 610,
+    "subtests": 465,
+    "deferred": [
+      "TestBackupLimit",
+      "TestBackupLimitWorker",
+      "TestF07Limit",
+      "TestF07LimitPaths",
+      "TestF07LimitQuotaRecovery",
+      "TestF07LimitStageRestart"
+    ],
+    "limitedRun": [
+      "TestBackupLimit",
+      "TestBackupLimitWorker",
+      "TestF07Limit",
+      "TestF07LimitPaths",
+      "TestF07LimitQuotaRecovery",
+      "TestF07LimitStageRestart",
+      "TestF17ConsecutiveDays",
+      "TestF17Interrupted",
+      "TestF17PendingGuards",
+      "TestF17Recovery",
+      "TestF18DamageHints",
+      "TestF18PendingVersion"
+    ],
+    "limitedSubtests": 43
+  },
+  "supportPython": [
+    16,
+    6,
+    13,
+    12,
+    1,
+    6,
+    2
+  ],
+  "node": {
+    "tests": [
+      24,
+      128,
+      47
+    ],
+    "pass": [
+      24,
+      128,
+      47
+    ],
+    "fail": [
+      0,
+      0,
+      0
+    ],
+    "skipped": [
+      0,
+      0,
+      0
+    ]
+  },
+  "layout": {
+    "routes": [
+      "alerts",
+      "alerts+edit",
+      "analytics",
+      "devices",
+      "devices+manage",
+      "devices/d:02:20:26:00:00:00",
+      "devices/d:02:20:26:00:00:00+edit",
+      "diagnostics",
+      "diagnostics+edit",
+      "integrations",
+      "interfaces",
+      "interfaces/i:ppp-demo",
+      "overview",
+      "quality",
+      "quality+edit",
+      "services",
+      "services+edit",
+      "settings",
+      "settings+confirm"
+    ],
+    "widths": [
+      320,
+      375,
+      390,
+      430,
+      768,
+      1024,
+      1440,
+      1920
+    ],
+    "themes": [
+      "dark",
+      "light"
+    ],
+    "layouts": 304,
+    "axe": 304,
+    "contrast": {
+      "layouts": 304,
+      "incomplete": 12681,
+      "byRule": {
+        "color-contrast": {
+          "total": 12681,
+          "automatic": 12681,
+          "manual": 0,
+          "failures": 0
+        },
+        "label-content-name-mismatch": {
+          "total": 0,
+          "automatic": 0,
+          "manual": 0,
+          "failures": 0
+        }
+      },
+      "checks": 14715,
+      "manual": 0,
+      "failures": 0
+    },
+    "actions": [
+      "paused merge updates totals, visible rows and export",
+      "custom period split conserves per-member bytes",
+      "batch tags, filtering, rank navigation, matching detail boundaries",
+      "cross-tab privacy, CSV, JSON and SVG, reload and clear",
+      "skeleton, unavailable history and real retry",
+      "time presets, keyboard cursor, legend toggle and zoom reset",
+      "authentication expiry clears private values",
+      "a second management session cannot silently retarget a selected backup",
+      "real backup, verified restore, rollback snapshot, delete and retention jobs",
+      "zero devices, all empty and read-only views at 320px"
+    ]
+  },
+  "pppoe": [
+    {
+      "source": "logical",
+      "software": false,
+      "replies": 768,
+      "forwarded": 768,
+      "seconds": 5,
+      "session": [
+        414720,
+        119808
+      ],
+      "underlay": [
+        431736,
+        136824
+      ],
+      "gap": false,
+      "wan": [
+        414720,
+        119808
+      ]
+    },
+    {
+      "source": "logical",
+      "software": true,
+      "replies": 768,
+      "forwarded": 12,
+      "seconds": 10,
+      "session": [
+        6480,
+        119808
+      ],
+      "underlay": [
+        431886,
+        136974
+      ],
+      "gap": true,
+      "wan": [
+        6480,
+        119808
+      ]
+    },
+    {
+      "source": "carrier",
+      "software": true,
+      "replies": 768,
+      "forwarded": 12,
+      "seconds": 10,
+      "session": [
+        6480,
+        119808
+      ],
+      "underlay": [
+        431856,
+        136944
+      ],
+      "gap": true,
+      "wan": [
+        431856,
+        136944
+      ]
+    },
+    {
+      "source": "unavailable",
+      "software": true,
+      "replies": 768,
+      "forwarded": 12,
+      "seconds": 5,
+      "session": [
+        6480,
+        119808
+      ],
+      "underlay": [
+        431736,
+        136824
+      ],
+      "gap": true,
+      "wan": [
+        0,
+        0
+      ]
+    },
+    {
+      "source": "logical",
+      "software": true,
+      "replies": 768,
+      "forwarded": 12,
+      "seconds": 10,
+      "session": [
+        6480,
+        119808
+      ],
+      "underlay": [
+        431856,
+        136944
+      ],
+      "gap": true,
+      "wan": [
+        6480,
+        119808
+      ]
+    }
+  ],
+  "guestTransport": [
+    {
+      "devices": 10,
+      "freeKiB": [
+        133788,
+        126324
+      ],
+      "peakKiB": {
+        "preview": 20424,
+        "rpcd": 2320,
+        "ubusd": 940,
+        "uhttpd": 1264
+      },
+      "ms": {
+        "/ubus/ history.dashboard hour": 3.2,
+        "/api history.dashboard hour": 7.1,
+        "/data history.dashboard hour": 7.0,
+        "/ubus/ devices.list list": 3.6,
+        "/api devices.list list": 8.2,
+        "/ubus/ analytics.report hour": 5.2,
+        "/api analytics.report hour": 8.5,
+        "/ubus/ analytics.report six": 5.9,
+        "/api analytics.report six": 9.8
+      }
+    },
+    {
+      "devices": 80,
+      "freeKiB": [
+        114576,
+        105364
+      ],
+      "peakKiB": {
+        "preview": 37084,
+        "rpcd": 2320,
+        "ubusd": 940,
+        "uhttpd": 1328
+      },
+      "ms": {
+        "/ubus/ history.dashboard hour": 4.4,
+        "/api history.dashboard hour": 7.3,
+        "/data history.dashboard hour": 9.5,
+        "/ubus/ devices.list list": 3.6,
+        "/api devices.list list": 7.6,
+        "/ubus/ analytics.report hour": 10.6,
+        "/api analytics.report hour": 13.3,
+        "/ubus/ analytics.report six": 11.0,
+        "/api analytics.report six": 15.7
+      }
+    },
+    {
+      "devices": 200,
+      "freeKiB": [
+        103212,
+        92612
+      ],
+      "peakKiB": {
+        "preview": 48940,
+        "rpcd": 2324,
+        "ubusd": 968,
+        "uhttpd": 1472
+      },
+      "ms": {
+        "/ubus/ history.dashboard hour": 7.6,
+        "/api history.dashboard hour": 12.8,
+        "/data history.dashboard hour": 14.3,
+        "/ubus/ devices.list list": 7.7,
+        "/api devices.list list": 9.9,
+        "/ubus/ analytics.report hour": 8.5,
+        "/api analytics.report hour": 11.7,
+        "/ubus/ analytics.report six": 8.8,
+        "/api analytics.report six": 12.9
+      }
+    },
+    {
+      "devices": 500,
+      "freeKiB": [
+        102388,
+        94544
+      ],
+      "peakKiB": {
+        "preview": 49408,
+        "rpcd": 3144,
+        "ubusd": 1116,
+        "uhttpd": 2836
+      },
+      "ms": {
+        "/ubus/ history.dashboard hour": 6.7,
+        "/api history.dashboard hour": 8.8,
+        "/data history.dashboard hour": 12.6,
+        "/ubus/ devices.list list": 12.7,
+        "/api devices.list list": 12.1,
+        "/ubus/ analytics.report hour": 6.4,
+        "/api analytics.report hour": 10.3,
+        "/ubus/ analytics.report six": 6.2,
+        "/api analytics.report six": 9.7
+      }
+    }
+  ],
+  "queueControl": [
+    {
+      "backlog": 1,
+      "apk": "3933527aa7a705f6e8145552df69a16d5b737b90e8033bbc4a9e9517a6afeb63",
+      "failed": 8,
+      "requests": 16,
+      "serial": 3,
+      "strictExit": 1
+    },
+    {
+      "backlog": 16,
+      "apk": "3933527aa7a705f6e8145552df69a16d5b737b90e8033bbc4a9e9517a6afeb63",
+      "failed": 0,
+      "requests": 16,
+      "serial": 3,
+      "strictExit": 0
+    }
+  ],
+  "isolatedHA": [
+    "PASS 11 HA readings, 30 retained messages",
+    "PASS retained discovery, 11 entities, one HA device",
+    "PASS individual availability, binary state, will, reconnect and stable IDs",
+    "PASS 4 HA readings, 14 retained messages",
+    "PASS 0 HA readings, 0 retained messages",
+    "PASS selective removal and full cleanup",
+    "PASS 11 HA readings, 30 retained messages",
+    "PASS 11 HA readings, 30 retained messages",
+    "PASS 0 HA readings, 0 retained messages",
+    "PASS scheduled publish, periodic update and persisted cleanup"
+  ],
+  "guestSuites": [
+    "arm",
+    "x86",
+    "minorarm",
+    "minorx86",
+    "armrev",
+    "x86rev",
+    "inputs",
+    "quality",
+    "transport",
+    "queue",
+    "network"
+  ],
+  "query90DaysNs": [
+    1795831,
+    1786462,
+    1793991
+  ]
+}
