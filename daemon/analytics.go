@@ -106,7 +106,20 @@ func analyticsBill(t time.Time, n int) analyticsRange {
 	y, m, _ := t.Date()
 	edge := func(m time.Month) time.Time {
 		last := time.Date(y, m+1, 0, 12, 0, 0, 0, t.Location()).Day()
-		return time.Date(y, m, min(n, last), 0, 0, 0, 0, t.Location())
+		// Walk constant-offset intervals in chronological order. A local
+		// midnight can occur twice or be skipped by an offset change.
+		midnight := time.Date(y, m, min(n, last), 0, 0, 0, 0, time.UTC).Unix()
+		cursor := midnight - 36*hour
+		for {
+			at := time.Unix(cursor, 0).In(t.Location())
+			_, offset := at.Zone()
+			_, end := at.ZoneBounds()
+			candidate := max(cursor, midnight-int64(offset))
+			if end.IsZero() || candidate < end.Unix() || end.Unix() <= cursor {
+				return time.Unix(candidate, 0).In(t.Location())
+			}
+			cursor = end.Unix()
+		}
 	}
 	if t.Before(edge(m)) {
 		m--
@@ -256,6 +269,65 @@ func analyticsRead(ctx context.Context, r *Runtime, op string, raw json.RawMessa
 		}
 	}
 
+	observed := map[string]bool{}
+	selected := map[string]bool{}
+	for _, k := range q.Keys {
+		selected[k] = true
+	}
+	var coverage []analyticsRange
+	var clientSpan int64
+	var frames, values int
+	for _, tier := range h.tiers {
+		frames += len(tier)
+		if frames > maxFrames {
+			return nil, analyticsLimit
+		}
+		for _, f := range tier {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			values += len(f.Values)
+			if values > maxReadings || len(f.Values) > 4096 {
+				return nil, analyticsLimit
+			}
+			if f.End > q.From && f.Start < q.To {
+				span := f.End - f.Start
+				if f.Clients {
+					clientSpan = max(clientSpan, span)
+					if n := len(coverage); n > 0 && coverage[n-1].To == f.Start {
+						coverage[n-1].To = min(f.End, q.To)
+					} else {
+						coverage = append(coverage, analyticsRange{max(f.Start, q.From), min(f.End, q.To)})
+					}
+				}
+				for _, v := range f.Values {
+					switch {
+					case v.Key == "wan":
+						p.Current.Resolution = max(p.Current.Resolution, span)
+					case strings.HasPrefix(v.Key, "i:"):
+						observed[v.Key] = true
+						if selected[v.Key] {
+							p.Step = max(p.Step, span)
+						}
+					case f.Clients && strings.HasPrefix(v.Key, "d:"):
+						observed[v.Key] = true
+					}
+				}
+				if len(observed) > 12288 {
+					return nil, analyticsLimit
+				}
+			}
+		}
+	}
+	// Sparse client frames imply idle traffic only for identities whose
+	// known lifetime intersects actual client coverage.
+	overlaps := func(first, last int64) bool {
+		if first <= 0 || last < first {
+			return false
+		}
+		i := sort.Search(len(coverage), func(i int) bool { return coverage[i].To > first })
+		return i < len(coverage) && coverage[i].From <= last
+	}
 	devices, groups, links, owners := map[string]*analyticsRow{}, map[string]*analyticsRow{}, map[string]*analyticsRow{}, map[string]*analyticsRow{}
 	device := func(k, name, g string) *analyticsRow {
 		if name == "" {
@@ -276,6 +348,11 @@ func analyticsRead(ctx context.Context, r *Runtime, op string, raw json.RawMessa
 	if len(catalog) > 4096 || len(h.entities) > 4096 {
 		return nil, analyticsLimit
 	}
+	for k, e := range h.entities {
+		if strings.HasPrefix(k, "d:") && overlaps(e.Seen, e.Seen) {
+			observed[k] = true
+		}
+	}
 	members := 0
 	for _, d := range catalog {
 		members += len(d.Members)
@@ -283,6 +360,15 @@ func analyticsRead(ctx context.Context, r *Runtime, op string, raw json.RawMessa
 			return nil, analyticsLimit
 		}
 		if !strings.HasPrefix(d.Key, "d:") || owners[d.Key] != nil {
+			continue
+		}
+		include := observed[d.Key] || overlaps(d.First, d.Last)
+		for _, k := range d.Members {
+			if observed[k] && owners[k] == nil && strings.HasPrefix(k, "d:") {
+				include = true
+			}
+		}
+		if !include {
 			continue
 		}
 		row := device(d.Key, d.Name, d.Group)
@@ -293,7 +379,7 @@ func analyticsRead(ctx context.Context, r *Runtime, op string, raw json.RawMessa
 			}
 		}
 	}
-	p.Fallback = len(devices) == 0
+	p.Fallback = len(catalog) == 0
 	discover := func(k string) {
 		if strings.HasPrefix(k, "d:") && owners[k] == nil {
 			owners[k] = device(k, h.entities[k].Name, "")
@@ -307,35 +393,18 @@ func analyticsRead(ctx context.Context, r *Runtime, op string, raw json.RawMessa
 			links[k] = &analyticsRow{Key: k, Name: name}
 		}
 	}
-	for k := range h.entities {
+	for k := range observed {
 		discover(k)
 	}
-	var frames, values int
-	for _, tier := range h.tiers {
-		frames += len(tier)
-		if frames > maxFrames {
-			return nil, analyticsLimit
-		}
-		for _, f := range tier {
-			if err := ctx.Err(); err != nil {
-				return nil, err
-			}
-			values += len(f.Values)
-			if values > maxReadings || len(f.Values) > 4096 {
-				return nil, analyticsLimit
-			}
-			if f.End > q.From && f.Start < q.To {
-				p.Current.Resolution = max(p.Current.Resolution, f.End-f.Start)
-				for _, v := range f.Values {
-					discover(v.Key)
-				}
-				if len(owners) > 8192 || len(devices)+len(links) > 4096 {
-					return nil, analyticsLimit
-				}
-			}
+	if len(owners) > 8192 || len(devices)+len(links) > 4096 {
+		return nil, analyticsLimit
+	}
+	for _, k := range q.Keys {
+		if strings.HasPrefix(k, "d:") {
+			p.Step = max(p.Step, clientSpan)
 		}
 	}
-	p.Step = max(1, q.Step, p.Current.Resolution, (q.To-q.From+239)/240)
+	p.Step = max(1, p.Step, q.Step, p.Current.Resolution, (q.To-q.From+239)/240)
 	lines := map[string]*analyticsLine{}
 	for _, k := range append([]string{"wan"}, q.Keys...) {
 		name := "WAN"
@@ -372,9 +441,6 @@ func analyticsRead(ctx context.Context, r *Runtime, op string, raw json.RawMessa
 			if a < z && f.Clients {
 				clients += z - a
 			}
-			if p.Previous != nil && f.End > p.Previous.From && f.Start < p.Previous.To {
-				p.Previous.Resolution = max(p.Previous.Resolution, d)
-			}
 			for _, v := range f.Values {
 				if v.Key == "wan" {
 					if x, y := max(f.Start, p.Billing.From), min(f.End, p.Now); x < y {
@@ -382,6 +448,7 @@ func analyticsRead(ctx context.Context, r *Runtime, op string, raw json.RawMessa
 					}
 					if c := q.Compare; c != nil {
 						if x, y := max(f.Start, c.From), min(f.End, c.To); x < y {
+							p.Previous.Resolution = max(p.Previous.Resolution, d)
 							previous.observe(f, v.Bytes, x, y)
 						}
 					}
@@ -448,7 +515,7 @@ func analyticsRead(ctx context.Context, r *Runtime, op string, raw json.RawMessa
 	}
 	s := r.Latest()
 	var live float64
-	if s.Valid && s.End <= p.Now && s.End >= p.Now-30 && s.Seconds > 0 && !math.IsInf(s.Seconds, 0) && len(s.Values) <= 4096 {
+	if s.Valid && s.Start >= q.From && s.End > s.Start && s.End <= q.To && s.End <= p.Now && s.End >= p.Now-30 && s.Seconds > 0 && !math.IsInf(s.Seconds, 0) && len(s.Values) <= 4096 {
 		if s.Clients {
 			live = s.Seconds
 		}

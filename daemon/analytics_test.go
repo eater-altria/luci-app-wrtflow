@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strconv"
 	"testing"
 	"time"
 )
@@ -90,5 +91,83 @@ func TestAnalyticsReject(t *testing.T) {
 	p := analyticsFixture(t, r, analyticsArgs{analyticsRange: analyticsRange{1, 30000000}, Zone: "UTC", BillDay: 1})
 	if p.Current.Amount != nil || len(p.Lines[0].Points) > 240 || p.Billing.Estimate != nil {
 		t.Fatal(p.Current)
+	}
+}
+
+func TestAnalyticsIdentityScope(t *testing.T) {
+	h := newHistory(7)
+	for i := 0; i < 1024; i++ {
+		k := "d:outside" + strconv.Itoa(i)
+		h.entities[k] = Entity{Key: k, Seen: 201}
+	}
+	h.tiers[2] = []Frame{{100, 105, true, []Value{{"wan", Bytes{1, 0}}, {"d:member", Bytes{2, 3}}}}}
+	r := newRuntime(func() *History { return h }, nil)
+	r.now = func() time.Time { return time.Unix(201, 0) }
+	r.SetDevices([]DeviceInfo{
+		{Key: "d:future", First: 105, Last: 201, Group: "outside"},
+		{Key: "d:past", First: 1, Last: 99, Group: "outside"},
+		{Key: "d:idle", First: 95, Last: 110, Group: "home"},
+		{Key: "d:main", Members: []string{"d:member"}, Group: "home"},
+	})
+	r.latest = Sample{Valid: true, Seconds: 5, Observation: Observation{Frame: Frame{196, 201, true, []Value{{"d:main", Bytes{5, 9}}}}}}
+	q := analyticsArgs{analyticsRange: analyticsRange{100, 105}, Zone: "UTC", BillDay: 1}
+	p := analyticsFixture(t, r, q)
+	if len(p.Devices) != 2 || len(p.Groups) != 1 || p.Devices[0].Key != "d:main" || p.Devices[0].Amount.Total != 5 || p.Devices[1].Key != "d:idle" || p.Devices[1].Amount.Total != 0 || p.Devices[0].Live != nil || p.Groups[0].Live != nil {
+		t.Errorf("devices=%d groups=%d", len(p.Devices), len(p.Groups))
+	}
+	h.tiers[2][0].Clients = false
+	h.tiers[2][0].Values = h.tiers[2][0].Values[:1]
+	p = analyticsFixture(t, r, q)
+	if len(p.Devices)+len(p.Groups) != 0 {
+		t.Errorf("WAN-only query returned %d identities", len(p.Devices))
+	}
+}
+func TestAnalyticsResolutionScope(t *testing.T) {
+	h := newHistory(7)
+	h.tiers[2] = []Frame{{100, 105, true, []Value{{"wan", Bytes{2, 3}}}}, {105, 1005, false, []Value{{"i:x", Bytes{1, 2}}}}}
+	r := newRuntime(func() *History { return h }, nil)
+	q := analyticsArgs{analyticsRange: analyticsRange{100, 1005}, Zone: "UTC", BillDay: 1, Compare: &analyticsRange{100, 1005}}
+	for _, step := range []int64{5, 900} {
+		p := analyticsFixture(t, r, q)
+		if p.Current.Resolution != 5 || p.Previous.Resolution != 5 || p.Step != step {
+			t.Errorf("WAN %d previous %d step %d want %d", p.Current.Resolution, p.Previous.Resolution, p.Step, step)
+		}
+		q.Keys = []string{"i:x"}
+	}
+}
+func TestAnalyticsMidnight(t *testing.T) {
+	for _, tc := range []struct {
+		zone, edge string
+		day        int
+	}{
+		{"America/Sao_Paulo", "2018-11-04T01:00:00-02:00", 4},
+		{"America/Havana", "2020-11-01T00:00:00-04:00", 1},
+	} {
+		l, err := time.LoadLocation(tc.zone)
+		if err != nil {
+			t.Fatal(err)
+		}
+		edge, err := time.Parse(time.RFC3339, tc.edge)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if analyticsBill(edge.Add(-time.Second).In(l), tc.day).To != edge.Unix() || analyticsBill(edge.In(l), tc.day).From != edge.Unix() {
+			t.Error(tc)
+		}
+	}
+}
+
+func TestAnalyticsEvidenceAndGap(t *testing.T) {
+	h := newHistory(7)
+	h.entities["d:alias"] = Entity{Seen: 102}
+	h.entities["d:gap"] = Entity{Seen: 108}
+	h.tiers[2] = []Frame{{100, 105, true, nil}, {110, 115, true, nil}}
+	r := newRuntime(func() *History { return h }, nil)
+	r.SetDevices([]DeviceInfo{{Key: "d:main", Members: []string{"d:alias"}}, {Key: "d:gap", First: 105, Last: 109}})
+	r.now = func() time.Time { return time.Unix(115, 0) }
+	r.latest = Sample{Valid: true, Seconds: 10, Observation: Observation{Frame: Frame{95, 105, true, []Value{{"d:alias", Bytes{20, 0}}}}}}
+	p := analyticsFixture(t, r, analyticsArgs{analyticsRange: analyticsRange{100, 115}, Zone: "UTC", BillDay: 1})
+	if len(p.Devices) != 1 || p.Devices[0].Key != "d:main" || p.Devices[0].Live != nil || p.Devices[0].Covered != 10 {
+		t.Fatal(p.Devices)
 	}
 }
