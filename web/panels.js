@@ -374,19 +374,20 @@ export function table(s, d) {
   const sum = list.reduce((n, r) => n + total(r), 0)
   const names = new Map(active.slice(0, active.length > 5 ? 4 : 5).map((e, i) => [e.key, colors[i]]))
   const q = s.filter.trim().toLowerCase()
+  const visible = isLink || overview || !s.visible ? list : list.filter((r) => s.visible.has(r.key))
   const rows = sortRows(
-    list.filter(
-      (r) =>
-        (isLink || overview || !s.visible || s.visible.has(r.key)) &&
-        (!q || [r.name, r.ip, r.ipv6, r.mac, role[r.role]].some((v) => v?.toLowerCase().includes(q)))
-    ),
+    q
+      ? visible.filter((r) =>
+          [r.name, r.ip, r.ipv6, r.mac, role[r.role]].some((v) => v?.toLowerCase().includes(q))
+        )
+      : visible,
     s.sort,
     s.asc
   )
   if (!isLink && !overview && s.pinned?.size)
     rows.sort((a, b) => (s.pinned.get(a.key) ?? Infinity) - (s.pinned.get(b.key) ?? Infinity))
   $('list-title').textContent = isLink ? '接口明细' : overview ? '终端排行' : '终端明细'
-  $('count').textContent = q ? rows.length + ' / ' + list.length : String(list.length)
+  $('count').textContent = q ? rows.length + ' / ' + visible.length : String(visible.length)
   $('caption').textContent = (isLink ? '网络接口' : '终端设备') + '的流量明细，选择名称查看详情'
   $('all').hidden = !overview
   $('search').placeholder = s.privacy ? '搜索显示名称' : isLink ? '搜索接口' : '搜索设备或 IP'
