@@ -29,7 +29,7 @@ const valid = (d) =>
   Object.hasOwn(states, d.state) &&
   d.profile &&
   typeof d.name === 'string'
-const when = (t) => (Number.isFinite(t) && t > 0 ? stamp(t, 'export') : '—')
+const when = (t) => (Number.isFinite(t) && t > 0 ? stamp(t, 'display') : '—')
 const type = (d) => d.profile.kind || deviceIcon({ name: d.name, role: 'device' })
 const glyph = (d) =>
   icon(

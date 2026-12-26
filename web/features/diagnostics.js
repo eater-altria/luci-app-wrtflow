@@ -237,8 +237,8 @@ function binCoverage(b) {
     : '部分覆盖 ' + b.seconds + ' 秒 / ' + span + ' 秒'
 }
 function period(b) {
-  const start = stamp(b.from, 'export'),
-    end = stamp(b.to, 'export')
+  const start = stamp(b.from, 'display'),
+    end = stamp(b.to, 'display')
   return start + ' – ' + (start.slice(0, 10) === end.slice(0, 10) ? end.slice(11) : end)
 }
 function trend(history, ctx) {

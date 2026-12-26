@@ -77,11 +77,14 @@ const js = (
   })
 ).outputFiles[0].text.trim()
 const css = (
-  await transform([await read('web/style.css'), ...styles, await read('web/chart-interactions.css')].join('\n'), {
-    loader: 'css',
-    minify: true,
-    target: ['safari16', 'chrome105', 'firefox110']
-  })
+  await transform(
+    [await read('web/style.css'), ...styles, await read('web/chart-interactions.css')].join('\n'),
+    {
+      loader: 'css',
+      minify: true,
+      target: ['safari16', 'chrome105', 'firefox110']
+    }
+  )
 ).code
 const hash = createHash('sha256').update(js).digest('base64')
 if (/<\/script/i.test(js)) throw new Error('Embedded script terminator')

@@ -110,8 +110,20 @@ export function quickDates(range, now, first) {
   }
 }
 const deviceIcons = new Set([
-  'smartphone', 'tablet', 'monitor', 'laptop', 'router', 'tv', 'server',
-  'cctv', 'speaker', 'box', 'watch', 'printer', 'lightbulb', 'gamepad-2'
+  'smartphone',
+  'tablet',
+  'monitor',
+  'laptop',
+  'router',
+  'tv',
+  'server',
+  'cctv',
+  'speaker',
+  'box',
+  'watch',
+  'printer',
+  'lightbulb',
+  'gamepad-2'
 ])
 export function deviceIcon(e) {
   if (e.role !== 'device')

@@ -1,5 +1,5 @@
 import { saveConfig } from './config-feedback.js'
-import { esc, format } from '../lib.js'
+import { esc, format, stamp } from '../lib.js'
 const num = (v, u = '') => (Number.isFinite(v) && v >= 0 ? Number(v.toFixed(2)) + u : '—')
 const ms = (v) => num(v, ' ms')
 const list = (a, f) =>
@@ -187,8 +187,8 @@ function probeHistory(d, ctx, date, state) {
   )
 }
 function report(d, ctx, state) {
-  const date = (t) =>
-    Number.isSafeInteger(t) ? esc(new Date(t * 1000).toLocaleString('zh-CN', { timeZone: ctx.zone })) : '—'
+  const date = (t) => (Number.isSafeInteger(t) && t > 0 ? stamp(t, 'display') : '—')
+  const throughput = (mbps) => (measured(mbps) ? format(mbps * 125000, true, ctx.bits) : '—')
   const title = (t, b) => '<section><h3>' + t + '</h3>' + b + '</section>'
   const days = d.days.filter((x) => x.covered > 0 && measured(x.onlinePct) && x.onlinePct <= 100)
   const total = (k) => days.reduce((sum, x) => sum + x[k], 0)
@@ -229,7 +229,7 @@ function report(d, ctx, state) {
           list(
             d.speeds,
             (s) =>
-              `<strong>${date(s.at)} · ${s.ok ? '完成' : '未完成'}</strong><p>下载 ${num(s.down, ' Mbps')} · 上传 ${num(s.up, ' Mbps')} · 空载 ${ms(s.idle)} · 负载 ${ms(s.loaded)}</p><p>测速载荷 ↓ ${measured(s.downBytes) ? format(s.downBytes) : '—'} ↑ ${measured(s.upBytes) ? format(s.upBytes) : '—'}</p>`
+              `<strong>${date(s.at)} · ${s.ok ? '完成' : '未完成'}</strong><p>下载 ${throughput(s.down)} · 上传 ${throughput(s.up)} · 空载 ${ms(s.idle)} · 负载 ${ms(s.loaded)}</p><p>测速载荷 ↓ ${measured(s.downBytes) ? format(s.downBytes) : '—'} ↑ ${measured(s.upBytes) ? format(s.upBytes) : '—'}</p>`
           )
         )
       : '<p>所选时段暂无测速记录</p>')

@@ -718,7 +718,7 @@ function dateDialog() {
     '按浏览器本地时间查询，最长 ' +
     spanLabel() +
     '。' +
-    (data?.first ? '最早记录为 ' + stamp(data.first, 'export') + '。' : '')
+    (data?.first ? '最早记录为 ' + stamp(data.first, 'display') + '。' : '')
   $('dates').showModal()
 }
 function readLocal(field) {
@@ -787,9 +787,9 @@ function exportDialog() {
   $('export-info').textContent =
     title(s, exportData) +
     '，' +
-    stamp(data.from, 'export') +
+    stamp(data.from, 'display') +
     ' 至 ' +
-    stamp(data.to, 'export') +
+    stamp(data.to, 'display') +
     '。流量按字节导出。' +
     (s.privacy ? '身份信息已隐藏。' : '')
   for (const b of $('download').querySelectorAll('[data-save]')) {
@@ -1098,8 +1098,32 @@ const actions = {
   },
   dates: dateDialog,
   about: () => {
-    help(displayData(s, data))
-    $('about').showModal()
+    const dialog = $('about')
+    const renderHelp = (info) => {
+      const base = displayData(s, data) || {}
+      const status = info?.status || {}
+      help({
+        ...base,
+        days: status.days ?? base.days,
+        relays: s.privacy ? [] : status.relays ?? base.relays,
+        ignoredRelays: status.ignoredRelays ?? base.ignoredRelays,
+        interval: info?.interval,
+        saveMinutes: info?.saveMinutes,
+        private: s.privacy
+      })
+    }
+    renderHelp(s.info)
+    dialog.showModal()
+    if (s.info) return
+    const request = new AbortController()
+    dialog.addEventListener('close', () => request.abort(), { once: true })
+    readAPI('system.status', {}, request.signal)
+      .then((info) => {
+        if (!request.signal.aborted && dialog.open) renderHelp(info)
+      })
+      .catch((err) => {
+        if (err.message === 'session') expireSession()
+      })
   },
   export: exportDialog,
   close: (b) => b.closest('dialog')?.close(),

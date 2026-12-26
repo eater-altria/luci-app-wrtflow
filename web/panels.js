@@ -550,9 +550,9 @@ export function help(d) {
     Number.isSafeInteger(value) && value > 0 ? ' ' + value + ' ' + unit : '未知'
   const summary = d?.first
     ? '首条记录 ' +
-      stamp(d.first, 'export') +
+      stamp(d.first, 'display') +
       '。最近保存 ' +
-      stamp(d.saved, 'export') +
+      stamp(d.saved, 'display') +
       '。已用 ' +
       format(d.diskBytes) +
       '，上限 ' +
@@ -568,7 +568,7 @@ export function help(d) {
       '终端统计',
       '按 MAC 地址统计选定的多个 LAN 接口上与本地网段以外通信的单播流量，默认排除局域网互传。多个转发端口可分别计量，重复的服务规则会去重。服务流量不能再加到外网总量中。代理、协议开销和硬件卸载都可能造成差异。'
     ],
-    ['转发计量', relaySummary(d)],
+    ['转发计量', d?.private ? '隐私模式已隐藏转发计量规则。' : relaySummary(d)],
     [
       '曲线和时段',
       '实时显示最近 10 分钟。采样间隔' +

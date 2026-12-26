@@ -36,6 +36,13 @@ async function open(t, route = 'overview', scheme = 'light', width = 1440) {
     if (u.pathname === '/session') return r.fulfill({ json: { version: 1, data: { writable: false } } })
     if (u.pathname === '/api') {
       const { method } = JSON.parse(new URLSearchParams(r.request().postData()).get('request'))
+      if (method === 'system.status')
+        return r.fulfill({
+          json: {
+            version: 1,
+            data: { interval: 7, saveMinutes: 19, status: { relays: ['private-backend'] } }
+          }
+        })
       if (method === 'traffic.services') {
         const services = [
           {
@@ -58,7 +65,14 @@ async function open(t, route = 'overview', scheme = 'light', width = 1440) {
       return r.fulfill({
         json: {
           version: 1,
-          data: { online: 12, events: [], issues: [], today: { down: 1048576, up: 0, covered: 10 } }
+          data: {
+            interval: 3,
+            saveMinutes: 17,
+            online: 12,
+            events: [],
+            issues: [],
+            today: { down: 1048576, up: 0, covered: 10 }
+          }
         }
       })
     }
@@ -122,10 +136,18 @@ test('partial failure, recovery, immediate and persisted preferences', async (t)
   const { p, recover } = await open(t)
   assert.ok(await p.isVisible('#plot-area svg'))
   assert.ok(await p.isVisible('#summary-error'))
+  await p.click('.sidebar [data-action=about]')
+  await p.waitForFunction(() => document.querySelector('#help')?.innerText.includes('采样间隔 7 秒'))
+  assert.match(await p.innerText('#help'), /保存间隔 19 分钟/)
+  await p.keyboard.press('Escape')
   await p.click('.sidebar [data-action=preferences]')
   await p.check('[data-option=privacy]')
   await p.click('#preferences .primary')
   assert.ok(await p.isVisible('#summary-error'))
+  await p.click('.sidebar [data-action=about]')
+  await p.waitForFunction(() => document.querySelector('#help')?.innerText.includes('采样间隔 7 秒'))
+  assert.doesNotMatch(await p.innerText('#help'), /private-backend/)
+  await p.keyboard.press('Escape')
   assert.equal(await p.locator('.event-marker').count(), 0)
   recover()
   await p.click('#summary-error button')
@@ -137,6 +159,11 @@ test('partial failure, recovery, immediate and persisted preferences', async (t)
   await p.check('[data-option=hour12]')
   await p.click('#preferences .primary')
   assert.equal(await p.innerText('[data-card=today] strong'), '1 MiB')
+  await p.click('.sidebar [data-action=about]')
+  assert.match(await p.innerText('#help'), /采样间隔 3 秒/)
+  assert.match(await p.innerText('#help'), /保存间隔 17 分钟/)
+  assert.match(await p.innerText('#help'), /08\/03\/2026 下午/)
+  await p.keyboard.press('Escape')
   await p.click('#navigation [data-view=interfaces]')
   await p.waitForSelector('#dashboard[aria-busy=false] #stats')
   assert.match(await p.innerText('#stats'), /iB/)

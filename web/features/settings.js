@@ -44,7 +44,7 @@ const schema = {
 }
 const lookup = (dict, key, fallback = '—') => (Object.hasOwn(dict, key) ? dict[key] : fallback)
 const bytes = (n) => (Number.isFinite(n) && n >= 0 ? format(n) : '—')
-const time = (n) => (Number.isFinite(n) && n > 0 ? stamp(n, 'export') : '—')
+const time = (n) => (Number.isFinite(n) && n > 0 ? stamp(n, 'display') : '—')
 const number = (n) => (Number.isFinite(n) ? n.toLocaleString('zh-CN') : '—')
 const heading = (glyph, text) => `<h2>${icon(glyph)}${text}</h2>`
 const facts = (items) =>

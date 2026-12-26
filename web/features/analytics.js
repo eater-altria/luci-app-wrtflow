@@ -196,7 +196,7 @@ const options = (o) =>
   Object.entries(o)
     .map(([k, v]) => `<option value="${k}">${v}</option>`)
     .join('')
-const range = (s) => stamp(s.from, 'export') + ' 至 ' + stamp(s.to, 'export')
+const range = (s) => stamp(s.from, 'display') + ' 至 ' + stamp(s.to, 'display')
 const pct = (n) => (Number.isFinite(n) ? percent(n / 100) : '—')
 function drawHeat(root, p, key) {
   const week = [...'一二三四五六日'].map((x) => '周' + x)
@@ -440,7 +440,8 @@ export function mount(root, ctx) {
     return load()
   }
   function measuredText(m) {
-    const direction = (k) => (m?.[k + 'At'] ? rate(m[k]) + '（' + stamp(m[k + 'At'], 'export') + '）' : '—')
+    const direction = (k) =>
+      m?.[k + 'At'] ? rate(m[k]) + '（' + stamp(m[k + 'At'], 'display') + '）' : '—'
     return m ? '实测峰值 ↓ ' + direction('down') + '　↑ ' + direction('up') : '无留存实测峰值'
   }
   function summary(fallback) {
@@ -563,8 +564,7 @@ export function mount(root, ctx) {
       lines,
       events: ctx.privacy ? [] : report.events,
       privacy: ctx.privacy,
-      canExport: () =>
-        !pending && !disposed && !ctx.signal.aborted && !ctx.privacy && currentHistory(),
+      canExport: () => !pending && !disposed && !ctx.signal.aborted && !ctx.privacy && currentHistory(),
       bits: ctx.bits,
       metric: el('.an-mode').value,
       onSelect: select
