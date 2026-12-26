@@ -268,3 +268,41 @@ func TestRecoveredBootCanAdvancePastCalendarCeiling(t *testing.T) {
 		}
 	}
 }
+
+func TestInterruptedBootAfterStartupWarning(t *testing.T) {
+	const id = "96b63f4b-88b2-4e56-bd24-ff1899cd44cf"
+	path := filepath.Join(t.TempDir(), "id")
+	if err := os.WriteFile(path, []byte(id), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, warnings := range []int{1, 18, 256, 257} {
+		dir := t.TempDir()
+		ss := &stateStore{dir: dir}
+		previous := Event{ID: 7258118400000002, At: t0, Kind: "system.start", Level: "info"}
+		if err := ss.write("events", []Event{previous}); err != nil {
+			t.Fatal(err)
+		}
+		digest := sha256.Sum256([]byte(id))
+		// A failed module may have emitted a warning before recordBoot.
+		// This process stopped after saving its receipt but before events.
+		after := previous.ID + 1<<16 + uint64(warnings)
+		if err := ss.write("boot", pendingReboot{digest[:], after}); err != nil {
+			t.Fatal(err)
+		}
+		for i := 0; i < 2; i++ {
+			r := isolatedRuntime()
+			r.state = &stateStore{dir: dir}
+			r.state.load(r)
+			r.seq += 1 << 16
+			recordBoot(r, path)
+			got := r.Events()
+			if warnings > 256 {
+				if len(got) != 1 || got[0] != previous {
+					t.Fatal("invalid cursor trusted", got)
+				}
+			} else if len(got) != 2 || got[0] != previous || got[1].Kind != "system.reboot" || got[1].ID <= after || !validEvents(got) {
+				t.Errorf("warnings=%d attempt=%d: %+v", warnings, i, got)
+			}
+		}
+	}
+}

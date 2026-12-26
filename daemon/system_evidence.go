@@ -84,9 +84,11 @@ func recordBoot(r *Runtime, path string) {
 		const maxBootCursor = 7258118400 * 1000000 // 2200-01-01 UTC
 		limit := uint64(maxBootCursor)
 		// A prior durable event can be right at the calendar boundary.
-		// The next process still reserves a cursor range above that event.
+		// Allow one cursor range and at most one event buffer of warnings
+		// from restoring private state and settings, which may already have
+		// been quarantined by the interrupted process.
 		if n := len(r.events); n > 0 {
-			limit = max(limit, r.events[n-1].ID+1<<16)
+			limit = max(limit, r.events[n-1].ID+1<<16+256)
 		}
 		if decodeArgs(raw, &p) == nil && len(p.Digest) == len(digest) && p.After > 0 && p.After <= limit && p.After < 1<<53-1<<41 {
 			// A clock correction can put the fresh wall-based cursor
