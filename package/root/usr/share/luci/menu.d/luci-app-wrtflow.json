@@ -7,11 +7,22 @@
       "module": "luci.controller.admin.wrtflow",
       "function": "dashboard"
     },
-    "depends": { "acl": ["luci-app-wrtflow"] }
+    "depends": {
+      "acl": [
+        "luci-app-wrtflow"
+      ]
+    }
   },
   "admin/status/wrtflow/settings": {
-    "action": { "type": "view", "path": "wrtflow/settings" },
-    "depends": { "acl": ["luci-app-wrtflow"] }
+    "action": {
+      "type": "view",
+      "path": "wrtflow/settings"
+    },
+    "depends": {
+      "acl": [
+        "luci-app-wrtflow"
+      ]
+    }
   },
   "admin/status/wrtflow/data": {
     "action": {
@@ -19,6 +30,71 @@
       "module": "luci.controller.admin.wrtflow",
       "function": "data"
     },
-    "depends": { "acl": ["luci-app-wrtflow"] }
+    "depends": {
+      "acl": [
+        "luci-app-wrtflow"
+      ]
+    }
+  },
+  "admin/status/wrtflow/api": {
+    "action": {
+      "type": "function",
+      "module": "luci.controller.admin.wrtflow",
+      "function": "api"
+    },
+    "depends": {
+      "acl": [
+        "luci-app-wrtflow"
+      ]
+    }
+  },
+  "admin/status/wrtflow/session": {
+    "action": {
+      "type": "function",
+      "module": "luci.controller.admin.wrtflow",
+      "function": "session"
+    },
+    "depends": {
+      "acl": [
+        "luci-app-wrtflow"
+      ]
+    }
+  },
+  "admin/status/wrtflow/manage": {
+    "action": {
+      "type": "function",
+      "module": "luci.controller.admin.wrtflow",
+      "function": "manage",
+      "post": true
+    },
+    "depends": {
+      "acl": [
+        "luci-app-wrtflow-config"
+      ]
+    }
+  },
+  "admin/status/wrtflow/events": {
+    "action": {
+      "type": "function",
+      "module": "luci.controller.admin.wrtflow",
+      "function": "events"
+    },
+    "depends": {
+      "acl": [
+        "luci-app-wrtflow"
+      ]
+    }
+  },
+  "admin/status/wrtflow/metrics": {
+    "action": {
+      "type": "function",
+      "module": "luci.controller.admin.wrtflow",
+      "function": "metrics"
+    },
+    "depends": {
+      "acl": [
+        "luci-app-wrtflow"
+      ]
+    }
   }
 }

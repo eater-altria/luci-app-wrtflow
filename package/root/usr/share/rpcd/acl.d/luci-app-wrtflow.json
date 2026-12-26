@@ -2,12 +2,32 @@
   "luci-app-wrtflow": {
     "description": "读取流量监测历史和设备列表",
     "read": {
-      "uci": ["wrtflow"]
+      "uci": [
+        "wrtflow"
+      ],
+      "ubus": {
+        "wrtflow": [
+          "read"
+        ]
+      }
     }
   },
   "luci-app-wrtflow-config": {
-    "description": "配置 WRTFlow 转发流量计量",
-    "read": { "uci": ["wrtflow"] },
-    "write": { "uci": ["wrtflow"] }
+    "description": "管理 WRTFlow 计量、设备、存储、告警及外部服务",
+    "read": {
+      "uci": [
+        "wrtflow"
+      ]
+    },
+    "write": {
+      "uci": [
+        "wrtflow"
+      ],
+      "ubus": {
+        "wrtflow": [
+          "manage"
+        ]
+      }
+    }
   }
 }

@@ -1,5 +1,6 @@
 #!/bin/sh
 [ -z "$IPKG_INSTROOT" ] || exit 0
 rm -f /tmp/luci-indexcache
+if [ -x /etc/init.d/rpcd ]; then /etc/init.d/rpcd reload || true; fi
 /etc/init.d/wrtflow enable
 /etc/init.d/wrtflow start
