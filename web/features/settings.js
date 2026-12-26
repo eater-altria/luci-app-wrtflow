@@ -331,18 +331,20 @@ export function mount(root, ctx) {
       feedback.textContent = '存储状态已变化，请重新选择操作。'
     }
   }
+  function currentResult(state) {
+    return job && Array.isArray(state?.jobs)
+      ? state.jobs.find((item) => item?.jobId === job.id && item.op === job.op)?.result
+      : undefined
+  }
   function checkJob() {
     if (!job) return
     clearTimeout(timer)
-    const match = Array.isArray(storage?.jobs)
-      ? storage.jobs.find((item) => item?.jobId === job.id && item.op === job.op)
-      : undefined
+    const result = currentResult(storage)
     const name = operations[job.op]
-    if (match?.result === 'ok' || match?.result === 'failed') {
-      feedback.textContent =
-        match.result === 'ok' ? name + '已完成。' : name + '失败，请检查存储状态和可用空间。'
+    if (result === 'ok' || result === 'failed') {
+      feedback.textContent = result === 'ok' ? name + '已完成。' : name + '失败，请检查存储状态和可用空间。'
       job = null
-    } else if ((storage && match?.result !== 'running') || Date.now() >= job.deadline) {
+    } else if ((storage && result !== 'running') || Date.now() >= job.deadline) {
       feedback.textContent = name + '结果未确认。请刷新状态并核对任务，避免重复提交。'
       job = null
     } else {
@@ -380,12 +382,21 @@ export function mount(root, ctx) {
         ? []
         : [ctx.read('system.status', {}), ...pending.map((f) => ctx.config(f.dataset.config))])
     ]
-    const [disk, sys, ...configs] = await Promise.allSettled(requests)
+    const [disk, initial, ...configs] = await Promise.allSettled(requests)
+    if (!alive() || ticket !== version) return
+    // A status read issued in parallel with the disk read can predate
+    // its successful checkpoint. Re-read only after observing that result.
+    const sys =
+      currentResult(disk.value) === 'ok'
+        ? (await Promise.allSettled([ctx.read('system.status', {})]))[0]
+        : initial
     if (!alive() || ticket !== version) return
     storage = disk.value
     if (sys) {
       system = sys.value
       $('[data-system]').innerHTML = systemHTML(system, ctx.privacy)
+    }
+    if (initial) {
       pending.forEach((form, i) => {
         if (dirty.has(form.dataset.config)) return
         const config = configs[i].value
@@ -399,8 +410,8 @@ export function mount(root, ctx) {
           state.textContent = '配置读取失败，请刷新重试。'
         }
       })
-      budget()
     }
+    if (sys) budget()
     checkJob()
     showStorage()
   }

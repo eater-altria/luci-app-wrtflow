@@ -277,17 +277,19 @@ test('settings in an offline browser', async (t) => {
     await page.evaluate(() => Object.assign(disk, { busy: true, lastResult: 'running' }))
     await update()
     assert.ok(await loc('[data-op=restore]').isDisabled())
-    await page.evaluate(() =>
+    await page.evaluate(() => {
+      sys.historyUsage.reservedFrames = 0
       Object.assign(disk, {
         busy: false,
         lastResult: 'ok',
         lastAt: 110,
         jobs: [{ ...disk.jobs[0], result: 'ok' }]
       })
-    )
+    })
     await page.waitForFunction(() =>
       document.querySelector('[data-feedback]').textContent.includes('已完成')
     )
+    assert.doesNotMatch(await page.innerText('[data-system]'), /帧等待持久化/)
   })
   await t.test('selection, cancellation, restore failure, confirmed deletion and maintenance', async () => {
     await page.selectOption('[data-backups]', '1')
