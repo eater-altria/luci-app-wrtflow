@@ -1,0 +1,496 @@
+import { esc, icon, format, stamp, duration } from '../lib.js'
+
+const profiles = { lite: '轻量', standard: '标准', advanced: '增强' }
+const operations = {
+  save: '保存历史',
+  backup: '立即备份',
+  scheduled: '定时备份',
+  restore: '恢复历史',
+  delete: '删除备份',
+  maintain: '清理历史'
+}
+const results = { ok: '完成', failed: '失败', running: '进行中' }
+const problems = {
+  damaged: '部分历史损坏，请检查介质并核对备份。',
+  pruned: '历史已按容量上限裁剪，实际保留时间可能缩短。',
+  unavailable: '存储不可用，请检查挂载、目录权限和剩余空间。'
+}
+const kinds = { manual: '手动', scheduled: '定时', local: '本地' }
+const links = [
+  ['devices', '终端管理', 'monitor-smartphone'],
+  ['analytics', '流量分析', 'chart-line'],
+  ['services', '网络服务', 'network'],
+  ['quality', '质量探测', 'activity'],
+  ['alerts', '告警规则', 'bell'],
+  ['integrations', '外部集成', 'cable'],
+  ['diagnostics', '网络诊断', 'cpu']
+]
+const schema = {
+  system: {
+    interval: ['采样间隔', '秒', 1, 15],
+    saveMinutes: ['保存间隔', '分钟', 1, 1440],
+    downMbps: ['下载带宽', 'Mbps', 0, 1e6, true],
+    upMbps: ['上传带宽', 'Mbps', 0, 1e6, true]
+  },
+  storage: {
+    days: ['保留天数', '天', 1, 36500],
+    limitMiB: ['历史容量', 'MiB', 1, 4096],
+    backupHours: ['备份间隔', '小时', 0, 8760],
+    backupCount: ['保留备份', '份', 1, 32]
+  }
+}
+const lookup = (dict, key, fallback = '—') => (Object.hasOwn(dict, key) ? dict[key] : fallback)
+const bytes = (n) => (Number.isFinite(n) && n >= 0 ? format(n) : '—')
+const time = (n) => (Number.isFinite(n) && n > 0 ? stamp(n, 'export') : '—')
+const number = (n) => (Number.isFinite(n) ? n.toLocaleString('zh-CN') : '—')
+const heading = (glyph, text) => `<h2>${icon(glyph)}${text}</h2>`
+const facts = (items) =>
+  `<dl>${items.map(([name, value]) => `<div><dt>${name}</dt><dd>${esc(value)}</dd></div>`).join('')}</dl>`
+function validDir(path) {
+  return (
+    path === '' ||
+    (/^\/(mnt|tmp|etc|usr\/lib)\//.test(path) &&
+      path.endsWith('/wrtflow') &&
+      !/[\\\0\r\n]/.test(path) &&
+      path
+        .slice(1)
+        .split('/')
+        .every((x) => x && x !== '.' && x !== '..'))
+  )
+}
+function fields(module) {
+  return (
+    '<div class="ws-fields">' +
+    Object.entries(schema[module])
+      .map(
+        ([id, [label, unit, min, max, decimal]]) =>
+          `<label>${label}<span><input type="number" required name="${id}" min="${min}" max="${max}" step="${decimal ? 'any' : 1}" inputmode="${decimal ? 'decimal' : 'numeric'}">${unit}</span></label>`
+      )
+      .join('') +
+    '</div>'
+  )
+}
+function configForm(module, title, glyph, content) {
+  return `<form class="panel" data-config="${module}">${heading(glyph, title)}
+    <fieldset disabled>${content}</fieldset>
+    <div class="ws-row"><span role="status">正在读取配置…</span>
+      <button type="submit" class="primary" disabled>保存${title}</button></div></form>`
+}
+const layout = `<div class="ws-top"><p data-access></p><button type="button" data-refresh>${icon('refresh-cw')}刷新状态</button></div>
+  <div class="ws-grid">
+    <section class="panel">${heading('cpu', '运行状态')}<div data-system>正在读取…</div></section>
+    <section class="panel">${heading('hard-drive', '历史空间')}<div data-storage>正在读取…</div></section>
+    ${configForm(
+      'system',
+      '运行配置',
+      'sliders-horizontal',
+      `
+      <label>资源档位<select required name="profile">${Object.entries(profiles)
+        .map(([k, v]) => `<option value="${k}">${v}</option>`)
+        .join('')}</select></label>
+      <div data-budget></div>
+      <p>预算限制历史精度和并发读取。内存紧张时，旧记录会先合并，必要时淘汰。堆预算不等于进程总内存。</p>
+      ${fields('system')}
+      <p>采样越密，短时峰值越清晰。保存越频繁，断电时可能丢失的数据越少，介质写入也越多。带宽填 0 时不计算该方向的利用率。</p>`
+    )}
+    ${configForm(
+      'storage',
+      '存储策略',
+      'database',
+      `
+      ${fields('storage')}
+      <p>先达到的时间或容量上限会缩短保留期。备份另占空间。备份间隔填 0 可停用定时备份。</p>
+      <label data-dir>备份目录<input name="backupDir" autocomplete="off" spellcheck="false" placeholder="留空使用历史目录"></label>
+      <label data-dir>备份挂载点（可选）<input name="backupMount" autocomplete="off" spellcheck="false" placeholder="例如 /mnt/nas" aria-describedby="ws-mount-help"></label>
+      <p id="ws-mount-help">使用 /mnt 下的目录时，留空要求备份目录的直接父目录已挂载。若备份到 /mnt/nas/archive/wrtflow，实际挂载点为 /mnt/nas，请填写 /mnt/nas。</p>
+      <p>备份目录留空或位于 /tmp、/etc、/usr/lib 下时，挂载点请留空。临时目录重启后可能丢失，建议将重要备份另存。</p>`
+    )}
+  </div>
+  <section class="panel ws-backups">
+    <div class="ws-row">${heading('clock-3', '备份与恢复')}<button data-op="backup" class="primary" disabled>${icon('database')}立即备份</button></div>
+    <p>仅备份历史数据，不包含配置和密码。恢复前请确认来源可信。</p>
+    <div data-last></div><p role="status" data-feedback></p>
+    <div class="ws-picker"><label>可用备份<select data-backups disabled></select></label>
+      <button data-op="restore" disabled>恢复所选备份</button><button data-op="delete" class="ws-danger" disabled>删除备份</button></div>
+    <p data-selection></p>
+    <div class="ws-row ws-clean"><p>按已保存的策略整理过期和超额历史。</p><button data-op="maintain" class="ws-danger" disabled>清理历史</button></div>
+  </section>
+  <section class="panel">${heading('settings', '更多设置')}
+    <a class="ws-uci" href="/cgi-bin/luci/admin/status/wrtflow/settings">${icon('arrow-up-left')}在 LuCI 设置历史路径与转发计量</a>
+    <div class="ws-links">${links.map(([view, label, glyph]) => `<button data-dest="${view}">${icon(glyph)}${label}${icon('chevron-right')}</button>`).join('')}</div>
+  </section>
+  <dialog aria-labelledby="ws-confirm-heading">
+    <h2 id="ws-confirm-heading"></h2><p data-warning></p><strong data-choice></strong>
+    <div class="dialog-actions"><button autofocus data-cancel>取消</button><button data-confirm class="ws-danger"></button></div>
+  </dialog>`
+
+function systemHTML(st, privacy) {
+  if (!st) return '<p class="ws-danger">运行状态暂不可用，请刷新重试。</p>'
+  const uptime = st.started > 0 && st.now >= st.started ? duration(st.now - st.started) : '—'
+  const clock = st.clockStable === true ? '时钟稳定' : st.clockStable === false ? '时钟未稳定' : '时钟未知'
+  const issues = Array.isArray(st.issues) ? st.issues : []
+  return (
+    `<div class="ws-highlight"><strong>${lookup(profiles, st.profile)}</strong><span>${clock}</span></div>` +
+    facts([
+      ['已运行', uptime],
+      ['最近采样', time(st.last)]
+    ]) +
+    (privacy && issues.length
+      ? `<p>有 ${issues.length} 项提示，隐私模式已隐藏详情。</p>`
+      : issues.map((i) => `<p class="ws-alert">${esc(i.message)} ${esc(i.advice)}</p>`).join(''))
+  )
+}
+function storageHTML(st, privacy) {
+  if (!st) return '<p class="ws-danger">无法读取存储状态，已暂停管理操作。请刷新重试。</p>'
+  const pct =
+    Number.isFinite(st.bytes) && st.bytes >= 0 && st.limit > 0 ? (100 * st.bytes) / st.limit : null
+  return `<div class="ws-highlight"><strong>${bytes(st.bytes)}</strong><span>上限 ${bytes(st.limit)}</span></div>
+    ${pct == null ? '' : `<progress aria-label="历史空间使用率" value="${Math.min(100, pct)}" max="100"></progress>`}
+    ${facts([
+      ['最早记录', time(st.earliest)],
+      ['预计保留', Number.isFinite(st.estimatedDays) ? number(st.estimatedDays) + ' 天' : '—'],
+      ['已写入', bytes(st.writtenBytes)],
+      ['最近保存', time(st.lastSave)]
+    ])}
+    <p>历史目录　${privacy ? '已隐藏' : esc(st.path || '—')}</p>
+    ${st.problem ? `<p class="ws-alert">${lookup(problems, st.problem, '存储异常，请检查目录和剩余空间。')}</p>` : ''}`
+}
+
+function jobResult(job, st) {
+  if (!st || st.busy || st.lastResult === 'running') {
+    if (st?.lastOp === job.op && st.lastResult === 'running') job.running = true
+    return ''
+  }
+  const fresh = st.lastOp === job.op && (job.running || st.lastAt > (job.before || 0))
+  if (fresh && st.lastResult === 'failed') return 'failed'
+  if (job.op === 'delete' && Array.isArray(st.backups) && !st.backups.some((b) => b.name === job.name))
+    return 'ok'
+  if (!fresh) return ''
+  if (st.lastResult === 'ok' && job.op !== 'delete') return 'ok'
+  return ''
+}
+
+export function mount(root, ctx) {
+  const page = document.createElement('div')
+  page.className = 'ws-settings'
+  page.innerHTML = layout
+  root.replaceChildren(page)
+  const $ = (selector) => page.querySelector(selector)
+  const forms = [...page.querySelectorAll('form')]
+  const picker = $('[data-backups]'),
+    dialog = $('dialog'),
+    feedback = $('[data-feedback]')
+  const loaded = new Set(),
+    dirty = new Set()
+  let system,
+    storage,
+    list = [],
+    selected,
+    choice,
+    job,
+    timer,
+    stopped = false,
+    writing = false,
+    version = 0,
+    privacy = ctx.privacy
+  const paths = [...page.querySelectorAll('[data-dir] input')]
+  let draftPaths
+  const alive = () => !stopped && !ctx.signal?.aborted
+  const allowed = () => alive() && ctx.writable && !writing && !job
+  const busy = () => !storage || storage.busy || storage.lastResult === 'running'
+  const option = () => list.find((b) => b.name === selected)
+  const label = (b) => [lookup(kinds, b.kind, '备份'), time(b.at), bytes(b.bytes), b.name].join(' · ')
+  const can = (op) =>
+    allowed() && !busy() && (!['restore', 'delete'].includes(op) || (!ctx.privacy && !!option()))
+  function controls() {
+    $('[data-access]').textContent = !ctx.writable
+      ? '当前会话只读。请使用具有管理权限的账户修改设置。'
+      : ctx.privacy
+        ? '隐私模式已隐藏路径与备份名称，存储策略和备份选择已锁定。'
+        : '以下设置作用于整台路由器，与图表时段无关。'
+    for (const form of forms) {
+      const key = form.dataset.config
+      const locked = !allowed() || !loaded.has(key) || (key === 'storage' && (ctx.privacy || busy()))
+      form.querySelector('fieldset').disabled = locked
+      form.querySelector('button').disabled = locked || !dirty.has(key)
+    }
+    picker.disabled = ctx.privacy || !list.length || writing || !!job
+    for (const btn of page.querySelectorAll('[data-op]')) btn.disabled = !can(btn.dataset.op)
+    $('[data-confirm]').disabled = !choice || !can(choice.op)
+    $('[data-refresh]').disabled = writing
+    for (const input of paths) input.closest('label').hidden = ctx.privacy
+  }
+  function budget() {
+    const b = system?.budgets?.[$('[name=profile]').value]
+    $('[data-budget]').innerHTML = b
+      ? facts([
+          ['堆预算', number(b.heapMiB) + ' MiB'],
+          ['并发读取', number(b.readers)],
+          ['读数上限', number(b.readings)],
+          ['帧数上限', number(b.frames)]
+        ])
+      : '<p>暂无资源预算</p>'
+  }
+  function populate(form, config) {
+    const key = form.dataset.config
+    for (const input of form.querySelectorAll('input,select')) {
+      input.value = paths.includes(input) && ctx.privacy ? '' : (config[input.name] ?? '')
+      input.setCustomValidity('')
+    }
+    loaded.add(key)
+    dirty.delete(key)
+    budget()
+  }
+  function selection() {
+    selected = list[Number(picker.value)]?.name
+    $('[data-selection]').textContent = ctx.privacy
+      ? '备份详情已隐藏'
+      : option()
+        ? '备份标识　' + option().name
+        : ''
+    controls()
+  }
+  function showStorage() {
+    $('[data-storage]').innerHTML = storageHTML(storage, ctx.privacy)
+    const st = storage
+    $('[data-last]').innerHTML = facts([
+      [
+        '最近任务',
+        st?.lastOp ? lookup(operations, st.lastOp) + ' · ' + lookup(results, st.lastResult) : '—'
+      ],
+      ['任务时间', time(st?.lastAt)],
+      ['下次备份', time(st?.nextBackup)],
+      ['当前状态', !st ? '—' : busy() ? '处理中' : st.busy === false ? '空闲' : '—']
+    ])
+    list =
+      !ctx.privacy && Array.isArray(st?.backups)
+        ? st.backups.filter((b) => typeof b?.name === 'string' && b.name).sort((a, b) => b.at - a.at)
+        : []
+    const options = list.length
+      ? list.map((b, i) => `<option value="${i}">${esc(label(b))}</option>`).join('')
+      : `<option>${ctx.privacy ? '已隐藏' : Array.isArray(st?.backups) ? '暂无备份' : '列表不可用'}</option>`
+    if (options !== picker._options) {
+      picker.innerHTML = options
+      picker._options = options
+      picker.selectedIndex = Math.max(
+        0,
+        list.findIndex((b) => b.name === selected)
+      )
+    }
+    selection()
+    if (
+      choice &&
+      (!can(choice.op) || (choice.name && (choice.name !== selected || choice.label !== label(option()))))
+    ) {
+      dialog.close()
+      choice = null
+      feedback.textContent = '存储状态已变化，请重新选择操作。'
+    }
+  }
+  function checkJob() {
+    if (!job) return
+    clearTimeout(timer)
+    const result = jobResult(job, storage)
+    const name = operations[job.op]
+    if (result) {
+      feedback.textContent = result === 'ok' ? name + '已完成。' : name + '失败，请检查存储状态和可用空间。'
+      job = null
+    } else if (Date.now() >= job.deadline) {
+      feedback.textContent = name + '结果尚未核实。请刷新状态并核对最近任务，避免重复提交。'
+      job = null
+    } else {
+      feedback.textContent =
+        name + '已提交，' + (storage ? '正在核对结果…' : '暂时无法读取状态，稍后重新核对。')
+      timer = setTimeout(() => refresh(true), 1500)
+    }
+  }
+  async function refresh(statusOnly = false, reload = false) {
+    if (!alive()) return
+    if (privacy !== ctx.privacy) {
+      privacy = ctx.privacy
+      dialog.close()
+      choice = null
+      $('[data-choice]').textContent = ''
+      if (privacy) {
+        draftPaths = dirty.has('storage') ? paths.map((input) => input.value) : undefined
+        for (const input of paths) input.value = ''
+      } else if (draftPaths) {
+        paths.forEach((input, i) => (input.value = draftPaths[i]))
+        draftPaths = undefined
+      } else loaded.delete('storage')
+      $('[data-system]').innerHTML = systemHTML(system, privacy)
+      showStorage()
+    }
+    controls()
+    if (writing) return
+    const ticket = ++version
+    const pending = forms.filter(
+      (f) => !loaded.has(f.dataset.config) || (reload && !dirty.has(f.dataset.config))
+    )
+    const requests = [
+      ctx.read('storage.status', {}),
+      ...(statusOnly
+        ? []
+        : [ctx.read('system.status', {}), ...pending.map((f) => ctx.config(f.dataset.config))])
+    ]
+    const [disk, sys, ...configs] = await Promise.allSettled(requests)
+    if (!alive() || ticket !== version) return
+    storage = disk.value
+    if (sys) {
+      system = sys.value
+      $('[data-system]').innerHTML = systemHTML(system, ctx.privacy)
+      pending.forEach((form, i) => {
+        if (dirty.has(form.dataset.config)) return
+        const config = configs[i].value
+        const state = form.querySelector('[role=status]')
+        if (config) {
+          populate(form, config)
+          state.textContent = ''
+        } else {
+          loaded.delete(form.dataset.config)
+          state.textContent = '配置读取失败，请刷新重试。'
+        }
+      })
+      budget()
+    }
+    checkJob()
+    showStorage()
+  }
+  for (const form of forms) {
+    const key = form.dataset.config
+    const state = form.querySelector('[role=status]')
+    form.oninput = (e) => {
+      e.target.setCustomValidity('')
+      if (e.target.name === 'backupDir') form.elements.namedItem('backupMount').setCustomValidity('')
+      dirty.add(key)
+      state.textContent = '尚未保存'
+      budget()
+      controls()
+    }
+    form.onsubmit = async (e) => {
+      e.preventDefault()
+      if (
+        !allowed() ||
+        !loaded.has(key) ||
+        !dirty.has(key) ||
+        (key === 'storage' && (ctx.privacy || busy()))
+      )
+        return
+      const payload = {}
+      for (const id of Object.keys(schema[key])) payload[id] = form.elements.namedItem(id).valueAsNumber
+      if (key === 'system') payload.profile = form.elements.namedItem('profile').value
+      else {
+        const dir = form.elements.namedItem('backupDir')
+        if (!validDir(dir.value)) {
+          dir.setCustomValidity('请输入以 /wrtflow 结尾的有效目录，或留空使用历史目录。')
+          dir.reportValidity()
+          return
+        }
+        const mount = form.elements.namedItem('backupMount')
+        if (mount.value && (!mount.value.startsWith('/mnt/') || !dir.value.startsWith(mount.value + '/'))) {
+          mount.setCustomValidity(
+            dir.value.startsWith('/mnt/')
+              ? '挂载点须为 /mnt 下覆盖备份目录的父路径。'
+              : '此备份目录无需指定挂载点，请留空。'
+          )
+          mount.reportValidity()
+          return
+        }
+        payload.backupDir = dir.value
+        payload.backupMount = mount.value
+      }
+      if (!form.reportValidity()) return
+      writing = true
+      version++
+      controls()
+      state.textContent = '正在保存…'
+      try {
+        const saved = await ctx.save(key, payload)
+        if (!alive()) return
+        if (key === 'storage') draftPaths = undefined
+        populate(form, saved)
+        state.textContent = '已保存'
+      } catch (err) {
+        if (alive())
+          state.textContent =
+            err?.message === 'forbidden' ? '没有写入权限。' : '保存未确认，请核对配置与目录权限。'
+      } finally {
+        writing = false
+        if (alive()) {
+          controls()
+          refresh()
+        }
+      }
+    }
+  }
+  async function run(op, name) {
+    if (!can(op) || (name && selected !== name)) return
+    writing = true
+    version++
+    controls()
+    const before = storage.lastAt
+    feedback.textContent = '正在提交…'
+    try {
+      const args = op === 'backup' ? {} : name ? { name, confirm: op } : { confirm: op }
+      const result = await ctx.write('storage.' + op, args)
+      if (!alive()) return
+      if (result?.accepted !== true) throw Error('unconfirmed')
+      job = { op, name, before, deadline: Date.now() + 45000 }
+      feedback.textContent = '任务已接收，等待存储服务确认。'
+    } catch (err) {
+      if (alive())
+        feedback.textContent =
+          err?.message === 'forbidden' ? '没有管理权限。' : '未能确认任务提交，请刷新状态后再决定是否重试。'
+    } finally {
+      writing = false
+      if (alive()) {
+        controls()
+        refresh()
+      }
+    }
+  }
+  picker.onchange = selection
+  $('[data-refresh]').onclick = () => refresh(false, true)
+  for (const link of page.querySelectorAll('[data-dest]')) link.onclick = () => ctx.go(link.dataset.dest)
+  for (const button of page.querySelectorAll('[data-op]'))
+    button.onclick = () => {
+      const op = button.dataset.op
+      if (!can(op)) return
+      if (op === 'backup') return run(op)
+      const name = op === 'maintain' ? null : selected
+      choice = { op, name, label: name ? label(option()) : '' }
+      $('#ws-confirm-heading').textContent = operations[op]
+      $('[data-choice]').textContent = choice.label
+      $('[data-warning]').textContent = {
+        restore:
+          '恢复期间暂停采集和保存。当前历史将由所选备份替换，配置不变。请先备份当前历史，并核对备份来源。',
+        delete: '将永久删除以下备份，无法撤销。当前历史不受影响。',
+        maintain: '将按已保存的天数和容量上限整理历史。过期及超额记录会被删除，无法撤销。'
+      }[op]
+      $('[data-confirm]').textContent = '确认' + operations[op]
+      controls()
+      dialog.showModal()
+    }
+  dialog.onclose = () => {
+    if (dialog.open) return
+    choice = null
+    $('[data-choice]').textContent = ''
+  }
+  $('[data-cancel]').onclick = () => dialog.close()
+  $('[data-confirm]').onclick = () => {
+    const action = choice
+    choice = null
+    dialog.close()
+    if (action) run(action.op, action.name)
+  }
+  const unsubscribe = ctx.refresh(() => refresh())
+  controls()
+  refresh()
+  return () => {
+    stopped = true
+    clearTimeout(timer)
+    if (typeof unsubscribe === 'function') unsubscribe()
+    dialog.close()
+    page.remove()
+  }
+}
