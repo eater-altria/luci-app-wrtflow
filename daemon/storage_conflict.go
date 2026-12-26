@@ -39,11 +39,15 @@ func partialFits(part, whole Frame) bool {
 }
 
 func damagedOverlap(group []segment, bad segment) error {
+	return auditDamagedOverlap(group, bad, readArchive)
+}
+
+func auditDamagedOverlap(group []segment, bad segment, read func(segment) (storedArchive, error)) error {
 	if len(group) < 2 || group[0].width != day || bad.width == day || bad.start/day != group[0].start/day {
 		return errDailyConflict
 	}
 	g := sourceGaps{bad: bad}
-	_, _, err := reconcileDay(group, readArchive, func(storedArchive, Frame, rowSources) error { return nil }, &g)
+	_, _, err := reconcileDay(group, read, func(storedArchive, Frame, rowSources) error { return nil }, &g)
 	if err != nil {
 		return err
 	}
@@ -99,8 +103,15 @@ func (s *Store) conflictInputs(m conflictMove) ([]segment, error) {
 	if bad.path == "" {
 		return nil, errDailyConflict
 	}
-	if _, st, e := inspectArchive(bad); st == nil || e == nil {
+	a, st, e := inspectArchive(bad)
+	if st == nil {
+		if e != nil {
+			return nil, e
+		}
 		return nil, errDailyConflict
+	}
+	if s.migration == nil && a.Version != 0 && a.Version != 2 {
+		return nil, errMigrationReceipt
 	}
 	for _, f := range files {
 		if f.start/day == m.Day/day {
@@ -125,7 +136,17 @@ func (s *Store) conflictInputs(m conflictMove) ([]segment, error) {
 			return nil, errMigrationReceipt
 		}
 	}
-	if err = damagedOverlap(group, bad); err != nil {
+	// This includes files already moved before a crash, which are no
+	// longer visible to the root inventory's version check. A committed
+	// migration may contain both versions in its independent copy.
+	read := func(f segment) (storedArchive, error) {
+		a, e := readArchive(f)
+		if e == nil && s.migration == nil && a.Version != 2 {
+			return storedArchive{}, errMigrationReceipt
+		}
+		return a, e
+	}
+	if err = auditDamagedOverlap(group, bad, read); err != nil {
 		return nil, err
 	}
 	return group, nil

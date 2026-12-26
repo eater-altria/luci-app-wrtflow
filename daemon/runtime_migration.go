@@ -367,11 +367,16 @@ func (d *diskWorker) prepareMigration() error {
 		// directory before allowing in-place compaction or quota eviction.
 		if pending == "" {
 			if _, e := os.Lstat(filepath.Join(s.dir, conflictIntent)); e == nil {
-				// An in-place transaction must never move a legacy source
-				// out of the rollback directory, even on a forged journal.
+				// The intent cannot authorize changes to a rollback source.
+				// Defer repeatable format damage to per-day classification.
+				// conflictInputs still requires every surviving member of
+				// the pending group to decode and match its exact identity.
 				for _, f := range files {
-					a, _, e := inspectArchive(f)
-					if e != nil || a.Version != 2 {
+					a, bad, e := inspectArchive(f)
+					if e != nil && bad == nil {
+						return e
+					}
+					if a.Version != 2 && !(bad != nil && a.Version == 0) {
 						return errMigrationReceipt
 					}
 				}
