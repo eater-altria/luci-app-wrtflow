@@ -54,7 +54,39 @@ type analyticsCell struct {
 
 func (c *analyticsCell) add(b Bytes, d int64) { c.Bytes.add(b); c.Covered += d }
 
+type analyticsMeasured struct {
+	Down   *float64 `json:"down,omitempty"`
+	Up     *float64 `json:"up,omitempty"`
+	DownAt int64    `json:"downAt,omitempty"`
+	UpAt   int64    `json:"upAt,omitempty"`
+}
+
+// Older histories have no peak index. Never present a frame mean as a sample.
+type analyticsPeakIndex interface {
+	peak(int64, int64, string) (float64, float64, int64, int64)
+}
+
+func analyticsMeasuredPeak(h *History, q analyticsRange, key string) *analyticsMeasured {
+	index, ok := any(h).(analyticsPeakIndex)
+	if !ok {
+		return nil
+	}
+	down, up, a, b := index.peak(q.From, q.To, key)
+	if a == 0 && b == 0 {
+		return nil
+	}
+	m := &analyticsMeasured{DownAt: a, UpAt: b}
+	if a != 0 {
+		m.Down = &down
+	}
+	if b != 0 {
+		m.Up = &up
+	}
+	return m
+}
+
 type analyticsSummary struct {
+	Measured *analyticsMeasured `json:"measured"`
 	analyticsRange
 	Covered    int64              `json:"covered"`
 	Resolution int64              `json:"resolution"`
@@ -76,9 +108,13 @@ type analyticsRow struct {
 	group       *analyticsRow
 }
 type analyticsLine struct {
-	Key    string      `json:"key"`
-	Name   string      `json:"name"`
-	Points [][5]uint64 `json:"points"`
+	Measured *analyticsMeasured `json:"measured"`
+	Peak     *analyticsTriple   `json:"peak"`
+	Merged   bool               `json:"merged,omitempty"`
+	frame    Bytes
+	Key      string      `json:"key"`
+	Name     string      `json:"name"`
+	Points   [][5]uint64 `json:"points"`
 }
 type analyticsReport struct {
 	Current    analyticsSummary          `json:"current"`
@@ -153,13 +189,16 @@ type analyticsStats struct {
 	peak        analyticsTriple
 }
 
+func (peak *analyticsTriple) include(b Bytes, d int64) {
+	rate := analyticsRate(b, float64(d))
+	peak.Down = max(peak.Down, rate.Down)
+	peak.Up = max(peak.Up, rate.Up)
+	peak.Total = max(peak.Total, rate.Total)
+}
 func (s *analyticsStats) observe(f Frame, b Bytes, a, z int64) {
 	d := f.End - f.Start
 	s.sum.add(b.part(a-f.Start, z-f.Start, d), z-a)
-	rate := analyticsRate(b, float64(d))
-	s.peak.Down = max(s.peak.Down, rate.Down)
-	s.peak.Up = max(s.peak.Up, rate.Up)
-	s.peak.Total = max(s.peak.Total, rate.Total)
+	s.peak.include(b, d)
 	for a < z {
 		start := a / quarter * quarter
 		if s.start != start {
@@ -428,6 +467,11 @@ func analyticsRead(ctx context.Context, r *Runtime, op string, raw json.RawMessa
 		lines[k] = line
 		p.Lines = append(p.Lines, line)
 	}
+	for raw, row := range owners {
+		if line := lines[row.Key]; line != nil && raw != row.Key {
+			line.Merged = true
+		}
+	}
 	var current, previous analyticsStats
 	var bill analyticsCell
 	var clients int64
@@ -473,6 +517,10 @@ func analyticsRead(ctx context.Context, r *Runtime, op string, raw json.RawMessa
 					continue
 				}
 				if line := lines[k]; line != nil {
+					line.frame.add(v.Bytes)
+					if line.Peak == nil {
+						line.Peak = new(analyticsTriple)
+					}
 					for x := a; x < z; {
 						pt := &line.Points[(x-q.From)/p.Step]
 						y := min(z, int64(pt[1]))
@@ -484,6 +532,18 @@ func analyticsRead(ctx context.Context, r *Runtime, op string, raw json.RawMessa
 						}
 						x = y
 					}
+				}
+			}
+			if a < z {
+				// Combine members before comparing with previous frames.
+				for _, line := range p.Lines {
+					if line.Peak == nil && f.Clients && strings.HasPrefix(line.Key, "d:") {
+						line.Peak = new(analyticsTriple)
+					}
+					if line.Peak != nil {
+						line.Peak.include(line.frame, d)
+					}
+					line.frame = Bytes{}
 				}
 			}
 			if f.Clients && a < z {
@@ -503,8 +563,20 @@ func analyticsRead(ctx context.Context, r *Runtime, op string, raw json.RawMessa
 	}
 	down, up := r.Bandwidth()
 	current.finish(&p.Current, down, up)
+	for _, line := range p.Lines {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if !line.Merged && line.Peak != nil {
+			line.Measured = analyticsMeasuredPeak(h, q.analyticsRange, line.Key)
+		}
+	}
+	p.Current.Measured = lines["wan"].Measured
 	if p.Previous != nil {
 		previous.finish(p.Previous, down, up)
+		if p.Previous.Covered > 0 {
+			p.Previous.Measured = analyticsMeasuredPeak(h, *q.Compare, "wan")
+		}
 	}
 	p.Billing.Covered = bill.Covered
 	if bill.Covered > 0 {

@@ -19,6 +19,15 @@ function comparison(from, to, mode) {
 function validReport(data) {
   const number = (n) => Number.isFinite(n) && n >= 0
   const triple = (v) => v == null || (number(v.down) && number(v.up) && number(v.total))
+  const measured = (m, range) =>
+    m == null ||
+    (typeof m === 'object' &&
+      ['down', 'up'].every((key) => {
+        const at = m[key + 'At']
+        return at == null
+          ? m[key] == null
+          : Number.isSafeInteger(at) && at >= range.from && at < range.to && number(m[key])
+      }))
   const cell = (c) => number(c.covered) && number(c.down) && number(c.up)
   const list = (v, limit, check) => Array.isArray(v) && v.length <= limit && v.every(check)
   const named = (r) => typeof r.key === 'string' && typeof r.name === 'string'
@@ -36,6 +45,7 @@ function validReport(data) {
         triple(s.bytes) &&
         triple(s.average) &&
         triple(s.peak) &&
+        measured(s.measured, s) &&
         triple(s.p95) &&
         triple(s.estimate)
     ) &&
@@ -58,6 +68,8 @@ function validReport(data) {
       7,
       (l) =>
         named(l) &&
+        triple(l.peak) &&
+        measured(l.measured, data.current) &&
         list(
           l.points,
           240,
@@ -157,7 +169,7 @@ export function mount(root, ctx) {
     serial = 0,
     disposed = false,
     active = {},
-    pending = false
+    pending = null
   const rate = (n) => (Number.isFinite(n) ? format(n, true, ctx.bits) : '—')
   const bytes = (n) => (Number.isFinite(n) ? format(n) : '—')
   const aliases = new Map()
@@ -178,7 +190,7 @@ export function mount(root, ctx) {
  <div class="an-flex" hidden><label>对比开始<input type="datetime-local" name="start"></label><label>对比结束<input type="datetime-local" name="end"></label></div></form>
  <p role="status"></p><div class="an-results" hidden>
  <article class="an-summary"></article>
- <article><div class="an-flex"><h2>流量趋势</h2><select aria-label="趋势指标" class="an-mode"><option value="speed">速率</option><option value="traffic">流量</option></select></div><p class="an-note"></p><div class="an-chart"></div></article>
+ <article><div class="an-flex"><h2>流量趋势</h2><select aria-label="趋势指标" class="an-mode"><option value="speed">速率</option><option value="traffic">流量</option></select></div><p class="an-note"></p><div class="an-chart"></div><div class="an-peaks"></div></article>
  <article><div class="an-flex"><h2>流量排行</h2><select class="an-tab" aria-label="排行对象">${options(tabs)}</select><select class="an-sort" aria-label="排行依据">${options(metrics)}</select></div>
  <p class="an-help"></p><div class="an-list"></div></article>
  <article><div class="an-flex"><h2>WAN 热力图</h2><select class="an-dir" aria-label="热力指标">${options({ total: '合计', down: '下载', up: '上传' })}</select></div>
@@ -217,13 +229,17 @@ export function mount(root, ctx) {
     active = { compare, billDay: +bill.value, step: +step.value, period: period.value }
     return load()
   }
+  function measuredText(m) {
+    const direction = (k) => (m?.[k + 'At'] ? rate(m[k]) + '（' + stamp(m[k + 'At'], 'export') + '）' : '—')
+    return m ? '实测峰值 ↓ ' + direction('down') + '　↑ ' + direction('up') : '无留存实测峰值'
+  }
   function summary() {
     const { current: c, previous: b, billing } = report
     const cards = [
       ['本期 WAN', c.bytes],
       ['对比期 WAN', b.bytes],
       ['平均速率', c.average, true],
-      ['峰值速率', c.peak, true],
+      ['源帧均速峰值', c.peak, true],
       ['95 分位', c.p95, true],
       ['本账期已用', billing.bytes],
       ['全期估算', billing.estimate]
@@ -249,7 +265,9 @@ export function mount(root, ctx) {
    })
    .join('')}</div>
  <p>平均带宽利用率　↓ ${pct(c.utilPct?.down)}　↑ ${pct(c.utilPct?.up)}。未设带宽时留空。</p>
- <p>峰值取源帧均速，最长帧 ${duration(c.resolution)}。95 分位按整刻钟计算，排除缺测和边缘窗口，有效 ${c.windows} 个，至少需 20 个。</p>
+ <p>本期 WAN · ${measuredText(c.measured)}</p>
+ <p>对比期 WAN · ${measuredText(b.measured)}</p>
+ <p>实测峰值按方向独立保存，旧档或截断区间可能缺失。最长源帧 ${duration(c.resolution)}。95 分位按整刻钟计算，排除缺测和边缘窗口，有效 ${c.windows} 个，至少需 20 个。</p>
  <p>账期 ${range(billing)} · 已采集 ${duration(billing.covered)}。覆盖满 24 小时且达到已过时间的 80% 才按均速估算，短月按月末结算。</p>`
   }
   function select(k) {
@@ -260,6 +278,25 @@ export function mount(root, ctx) {
     cleanup = null
     const area = el('.an-chart')
     area.replaceChildren()
+    const peaks = el('.an-peaks')
+    peaks.replaceChildren()
+    for (const line of report.lines) {
+      if (line.key === 'wan') continue
+      const row = document.createElement('p')
+      const source = line.merged ? '多 MAC 同帧聚合峰值' : '源帧均速峰值'
+      row.textContent =
+        label(line) +
+        ' · ' +
+        source +
+        ' ' +
+        rate(line.peak?.total) +
+        '　↓ ' +
+        rate(line.peak?.down) +
+        '　↑ ' +
+        rate(line.peak?.up) +
+        (line.merged ? '' : ' · ' + measuredText(line.measured))
+      peaks.append(row)
+    }
     el('.an-note').textContent = '每点 ' + duration(report.step) + ' · 在排行中最多叠加六条设备或接口曲线'
     if (!report.lines.some((l) => l.points.some((pt) => pt[4] > 0))) {
       area.textContent = '所选区间无采样'
@@ -309,21 +346,23 @@ export function mount(root, ctx) {
   const enableExport = (enabled) => exportButtons.forEach((button) => (button.disabled = !enabled))
   async function load() {
     const id = ++serial
-    pending = true
+    const { from, to } = ctx
+    pending = { from, to }
     enableExport(false)
     status.textContent = '正在读取流量…'
     try {
       const { period, ...args } = active
-      if (period !== 'custom') args.compare = comparison(ctx.from, ctx.to, period)
+      if (period !== 'custom') args.compare = comparison(from, to, period)
       const data = await ctx.read('analytics.report', {
         ...args,
-        from: ctx.from,
-        to: ctx.to,
+        from,
+        to,
         zone,
         keys: [...chosen]
       })
       if (disposed || ctx.signal.aborted || serial !== id) return
-      if (!validReport(data)) throw new Error('invalid_report')
+      if (!validReport(data) || data.current.from !== from || data.current.to !== to)
+        throw new Error('invalid_report')
       report = data
       if (ctx.privacy) for (const tab of Object.keys(tabs)) report[tab].forEach(label)
       el('.an-results').hidden = false
@@ -342,7 +381,7 @@ export function mount(root, ctx) {
       el('.an-results').hidden = true
       status.textContent = '读取失败。请检查区间和时区，点击应用重试。'
     } finally {
-      if (serial === id) pending = false
+      if (serial === id) pending = null
     }
   }
   form.onsubmit = (e) => {
@@ -381,7 +420,7 @@ export function mount(root, ctx) {
       download(d.export, report)
   }
   ctx.refresh(() => {
-    if (!disposed && !pending) return load()
+    if (!disposed && (!pending || pending.from !== ctx.from || pending.to !== ctx.to)) return load()
   })
   readForm()
   return () => {
