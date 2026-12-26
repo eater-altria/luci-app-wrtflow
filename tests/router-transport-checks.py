@@ -9,6 +9,17 @@ t = runpy.run_path(str(Path(__file__).with_name('router-transport.py')))
 
 
 class Controls(unittest.TestCase):
+    def test_package_options(self):
+        for workload in (False, True):
+            defaults = t['options'](workload, [])
+            self.assertEqual(defaults.current, t['ROOT'] / 'dist/luci-app-wrtflow-2.0.0-r1.aarch64_generic.apk')
+            self.assertEqual(defaults.ram, 256)
+            self.assertFalse(defaults.inject)
+            explicit = t['options'](workload, ['--current', 'local.apk', '--ram', '256', '--inject'])
+            self.assertEqual(explicit.current, Path('local.apk'))
+            self.assertEqual(explicit.ram, 256)
+            self.assertTrue(explicit.inject)
+
     def test_keys_alone_are_not_a_report(self):
         rows = [{'key': f'd:02:20:26:00:{i//256:02x}:{i%256:02x}'} for i in range(500)]
         for method in ('history.dashboard', 'devices.list', 'analytics.report'):
@@ -36,7 +47,33 @@ class Controls(unittest.TestCase):
                 data['devices'].append(dict(key=key, name=names[i-1], covered=3600,
                                             sharePct=100*(down+7200)/62700,
                                             bytes=dict(down=down, up=7200)))
-        self.assertEqual(t['validate'](data, 'analytics.report', 6, args), 6)
+        history = {key: (100, 3700, 3500-100*i, 7200) for i, key in enumerate(args['keys'])}
+        self.assertEqual(t['validate'](data, 'analytics.report', 6, args, history), 6)
+        swapped = deepcopy(data)
+        a, b = swapped['devices'][:2]
+        for field in ('bytes', 'covered', 'sharePct'):
+            a[field], b[field] = b[field], a[field]
+        a, b = swapped['lines'][1:3]
+        a['points'], b['points'] = b['points'], a['points']
+        with self.assertRaisesRegex(ValueError, 'dashboard device mismatch'):
+            t['validate'](swapped, 'analytics.report', 6, args, history)
+        with self.assertRaisesRegex(ValueError, 'missing dashboard'):
+            t['validate'](data, 'analytics.report', 6, args)
+
+        # The seventh measured device has bytes but no selected curve.
+        partial = deepcopy(data)
+        extra = 'd:02:20:26:00:00:06'
+        partial['devices'].append(dict(key=extra, name='智能音箱', covered=3600,
+                                       bytes=dict(down=2900, up=7200)))
+        reference = {**history, extra: (100, 3700, 2900, 7200)}
+        for i, row in enumerate(partial['devices']):
+            row['sharePct'] = 100*(10700-100*i)/72800
+        self.assertEqual(t['validate'](partial, 'analytics.report', 7, args, reference), 7)
+        empty = dict(partial, lines=partial['lines'][:1])
+        self.assertEqual(t['validate'](empty, 'analytics.report', 7, dict(args, keys=[]), reference), 7)
+        partial['devices'][0]['sharePct'] = 100*10700/62700
+        with self.assertRaisesRegex(ValueError, 'share'):
+            t['validate'](partial, 'analytics.report', 7, args, reference)
         for swap in (False, True):
             wrong = deepcopy(data)
             first, second = wrong['devices'][:2]
@@ -45,14 +82,29 @@ class Controls(unittest.TestCase):
             else:
                 first['sharePct'] = 100
             with self.subTest(swap=swap), self.assertRaisesRegex(ValueError, 'share'):
-                t['validate'](wrong, 'analytics.report', 6, args)
+                t['validate'](wrong, 'analytics.report', 6, args, history)
         removed = data['lines'].pop()
         with self.assertRaisesRegex(ValueError, 'selected lines'):
-            t['validate'](data, 'analytics.report', 6, args)
+            t['validate'](data, 'analytics.report', 6, args, history)
         removed['points'] = data['lines'][-1]['points']
         data['lines'].append(removed)
         with self.assertRaisesRegex(ValueError, 'curve'):
-            t['validate'](data, 'analytics.report', 6, args)
+            t['validate'](data, 'analytics.report', 6, args, history)
+
+    def test_ubus_cursor(self):
+        for cursor in (False, 0, [], {}, 'z'*48, 'A'*48, 'a'*47, 'a'*49, 'a'*47+'\n'):
+            guest = Mock()
+            guest.rpc.side_effect = [[0, dict(response='1', next=cursor)], [0, dict(response='2')]]
+            with self.subTest(cursor=cursor):
+                with self.assertRaises(ValueError):
+                    t['receive'](guest, '/ubus/', {}, {})
+                guest.rpc.assert_called_once()
+        for last in ({}, {'next': None}, {'next': ''}):
+            guest = Mock()
+            cursor = '0a9f'*12
+            guest.rpc.side_effect = [[0, dict(response='1', next=cursor)], [0, dict(response='2', **last)]]
+            self.assertEqual(t['receive'](guest, '/ubus/', {}, {}), b'12')
+            guest.rpc.assert_called_with('wrtflow', 'read', {'cursor': cursor})
 
     def test_device_names(self):
         names = ['家庭存储', '书房电脑', '客厅电视', '游戏主机', '平板电脑', '影音服务器',

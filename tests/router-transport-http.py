@@ -3,7 +3,6 @@ from concurrent.futures import ThreadPoolExecutor
 import http.client
 from pathlib import Path
 import runpy
-import tempfile
 import threading
 import time
 
@@ -58,14 +57,4 @@ def probe(g):
 
 
 if __name__ == '__main__':
-    if not __debug__:
-        raise SystemExit('Assertions required')
-    t['life']['firmware'](False)
-    binary = t['build'](True)
-    with tempfile.TemporaryDirectory(dir=t['CACHE']) as tmp:
-        guest = t['life']['Guest'](Path(tmp), 128, t['CACHE'] / 'upgrade4.apk', None)
-        try:
-            t['prepare'](guest, binary, True)
-            probe(guest)
-        finally:
-            guest.stop()
+    t['main'](probe, fixtures=())

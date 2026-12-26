@@ -1,11 +1,10 @@
-"""Observe actual rpcd stdin in a disposable 256 MiB guest. Never log session IDs."""
+"""Observe actual rpcd stdin in a disposable guest. Never log session IDs."""
 import copy
 import hashlib
 import json
 from pathlib import Path
 import runpy
 import shlex
-import tempfile
 
 t = runpy.run_path(str(Path(__file__).with_name('router-transport.py')))
 compact, emit = t['compact'], t['emit']
@@ -26,10 +25,10 @@ if [ "$1" = call ]; then
   body=$(cat)
   sid=$(printf %s "$body" | jsonfilter -e @.ubus_rpc_session)
   printf %s "$sid" | sha256sum >>/tmp/wf-transport/seen
-  printf %s "$body" | /usr/sbin/wrtflow rpcd "$@"
+  printf %s "$body" | /tmp/wf-transport/original "$@"
   exit $?
 fi
-exec /usr/sbin/wrtflow rpcd "$@"
+exec /tmp/wf-transport/original "$@"
 """
     g.shell("printf %b " + shlex.quote(wrapper.replace('\n', '\\n')) +
             " >/usr/libexec/rpcd/wrtflow")
@@ -97,14 +96,4 @@ def probe(g):
 
 
 if __name__ == '__main__':
-    if not __debug__:
-        raise SystemExit('Assertions required')
-    t['life']['firmware'](False)
-    binary = t['build'](True)
-    with tempfile.TemporaryDirectory(dir=t['CACHE']) as tmp:
-        guest = t['life']['Guest'](Path(tmp), 256, t['CACHE'] / 'upgrade4.apk', None)
-        try:
-            t['prepare'](guest, binary, True)
-            probe(guest)
-        finally:
-            guest.stop()
+    t['main'](probe, fixtures=('sizer',))

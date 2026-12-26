@@ -8,6 +8,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import runpy
 import shlex
 import subprocess
@@ -27,30 +28,31 @@ def compact(obj):
     return json.dumps(obj, separators=(',', ':'))
 
 
-def build(inject):
-    binary = CACHE / 'preview'
+def build(inject, fixtures):
     env = dict(os.environ, GOOS='linux', GOARCH='arm64', CGO_ENABLED='0',
                GOPROXY='off', GOTOOLCHAIN='local')
     if inject:
         subprocess.run(['go', 'build', '-ldflags=-s -w', '-o', str(CACHE / 'wrtflow'),
                         './daemon'], cwd=ROOT, check=True, env=env, timeout=180)
-    subprocess.run(['go', 'build', '-ldflags=-s -w', '-o', str(CACHE / 'sizer'),
-                    'tests/router-transport-size.go'], cwd=ROOT, check=True, env=env, timeout=180)
-    subprocess.run(['go', 'test', '-c', '-tags', 'wrtflow_preview', '-ldflags=-s -w',
-                    '-o', str(binary)], cwd=ROOT / 'daemon', check=True,
-                   env=env, timeout=180)
-    return binary
+    if 'sizer' in fixtures:
+        subprocess.run(['go', 'build', '-ldflags=-s -w', '-o', str(CACHE / 'sizer'),
+                        'tests/router-transport-size.go'], cwd=ROOT, check=True, env=env, timeout=180)
+    if 'preview' in fixtures:
+        subprocess.run(['go', 'test', '-c', '-tags', 'wrtflow_preview', '-ldflags=-s -w',
+                        '-o', str(CACHE / 'preview')], cwd=ROOT / 'daemon', check=True,
+                       env=env, timeout=180)
 
 
-def prepare(g, binary, inject):
+def prepare(g, fixtures, inject):
     controller = 'usr/share/ucode/luci/controller/admin/wrtflow.uc'
     with tarfile.open(g.tmp / 'inputs.tar', 'a') as tar:
         if inject:
             tar.add(CACHE / 'wrtflow', arcname='wrtflow.test')
             tar.add(ROOT / 'package/root' / controller, arcname='wrtflow.uc')
-        tar.add(ROOT / 'tests/router-transport-memory.sh', arcname='watch.sh')
-        tar.add(binary, arcname='preview')
-        tar.add(CACHE / 'sizer', arcname='sizer')
+        if 'preview' in fixtures:
+            tar.add(ROOT / 'tests/router-transport-memory.sh', arcname='watch.sh')
+        for name in fixtures:
+            tar.add(CACHE / name, arcname=name)
     g.boot()
     g.install()
     g.shell('/etc/init.d/wrtflow stop && rm /tmp/new.apk')
@@ -59,9 +61,10 @@ def prepare(g, binary, inject):
         g.shell('mv /tmp/wrtflow.test /usr/sbin/wrtflow && chmod 755 /usr/sbin/wrtflow && '
                 f'mv /tmp/wrtflow.uc /{controller} && /etc/init.d/rpcd restart && /etc/init.d/uhttpd restart')
         time.sleep(2)
-        g.shell('ubus -v list wrtflow | grep cursor')
-        emit(injected=True)
-    g.shell('mv /tmp/preview /tmp/sizer /root/ && chmod 700 /root/preview /root/sizer && mkdir -p /var/run/wrtflow')
+    g.shell('ubus -v list wrtflow | grep cursor')
+    for name in fixtures:
+        g.shell(f'mv /tmp/{name} /root/ && chmod 700 /root/{name}')
+    g.shell('mkdir -p /var/run/wrtflow')
     g.shell('ubus -v list wrtflow | grep read && ! apk info -e ucode-mod-socket')
     g.authorize()
 
@@ -155,7 +158,7 @@ def fixture_name(index):
     return f'家庭终端 {index+1:03d}'
 
 
-def validate(data, method, count, args):
+def validate(data, method, count, args, history=None):
     rows = data['rows' if method == 'history.dashboard' else 'devices']
     devices = {r['key']: r for r in rows if r['key'].startswith('d:')}
     expected = [f'd:02:20:26:00:{i//256:02x}:{i%256:02x}' for i in range(count)]
@@ -200,6 +203,11 @@ def validate(data, method, count, args):
             ranked = sum(row[direction] for row in devices.values())
             if abs(family-ranked) > 2*(count+2):
                 raise ValueError(('device/family mismatch', direction, family, ranked))
+        if history is not None:
+            reference = {key: (start, end, *volume(row)) for key, row in devices.items()}
+            if history and history != reference:
+                raise ValueError('dashboard paths disagree')
+            history.update(reference)
     else:
         # Shares use all measured devices, not WAN bytes or only selected lines.
         denominator = sum(amounts.values())
@@ -208,6 +216,12 @@ def validate(data, method, count, args):
             if type(share) not in (int, float) or not math.isclose(
                     share, 100*amount/denominator, rel_tol=1e-10, abs_tol=1e-12):
                 raise ValueError('wrong device share ' + key)
+        # Check attribution independently of the report's own summaries and lines.
+        if not history or history.keys() != devices.keys():
+            raise ValueError('missing dashboard device reference')
+        for key, row in devices.items():
+            if history[key] != (start, end, *volume(row['bytes'])):
+                raise ValueError('dashboard device mismatch ' + key)
         current = data['current']
         if (current['from'], current['to'], data['zone']) != (start, end, args['zone']):
             raise ValueError('wrong analytics window')
@@ -243,11 +257,12 @@ def receive(g, path, fields, row):
             if len(json.dumps(part, ensure_ascii=False, separators=(',', ':')).encode()) >= 800*1024:
                 raise ValueError('oversized ubus envelope')
             parts.append(raw)
-            if not part.get('next'):
+            cursor = part.get('next')
+            if cursor is None or cursor == '':
                 break
-            if len(parts) == 7 or not isinstance(part['next'], str) or len(part['next']) != 48:
+            if len(parts) == 7 or not isinstance(cursor, str) or not re.fullmatch('[a-f0-9]{48}', cursor):
                 raise ValueError('invalid ubus continuation')
-            fields = {'cursor': part['next']}
+            fields = {'cursor': cursor}
         row['parts'] = len(parts)
         body = b''.join(parts)
     else:
@@ -259,7 +274,7 @@ def receive(g, path, fields, row):
     return body
 
 
-def measure(g, ram, count, method, args, case):
+def measure(g, ram, count, method, args, case, history):
     request = compact(dict(version=1, method=method, args=args))
     fields = {'request': request}
     raw = g.shell('echo ' + shlex.quote(request) + ' | wrtflow api >/tmp/raw && '
@@ -280,7 +295,7 @@ def measure(g, ram, count, method, args, case):
             if path != '/data':
                 assert doc['version'] == 1
                 doc = doc['data']
-            row['verified'] = validate(doc, method, count, args)
+            row['verified'] = validate(doc, method, count, args, history)
             assert row.get('http', 200) == 200 and row.get('ubus', 0) == 0
         except (OSError, http.client.HTTPException, AssertionError, ValueError, TypeError,
                 KeyError, IndexError) as exc:
@@ -398,8 +413,7 @@ def live_service(g, ram):
     g.stopped()
 
 
-def exercise(g, ram, binary, budget, counts, workload_only, inject):
-    prepare(g, binary, inject)
+def exercise(g, ram, budget, counts, workload_only):
     live_service(g, ram)
     ok = True
     for n in counts:
@@ -407,7 +421,11 @@ def exercise(g, ram, binary, budget, counts, workload_only, inject):
         folder = start(g, n, budget)
         initial = memory(g)
         g.shell(f'cd {folder} || exit 1; sh /tmp/watch.sh </dev/null >>mem.log 2>watch.err & echo $! >watch.pid')
-        now = int(g.shell('date +%s'))
+        # End at an already published sample. A wall-clock endpoint may gain
+        # another frame between the dashboard and the analytics requests.
+        status = compact(dict(version=1, method='system.status', args={}))
+        now = int(g.shell('echo ' + shlex.quote(status) + " | wrtflow api | jsonfilter -e '@.data.last'"))
+        history = {}
         period = {'from': now-3600, 'to': now, 'zone': 'UTC'}
         for method, args, case in [
             ('history.dashboard', {'from': now-3600, 'to': now, 'target': 'wan'}, 'hour'),
@@ -415,7 +433,7 @@ def exercise(g, ram, binary, budget, counts, workload_only, inject):
             ('analytics.report', dict(period, keys=[]), 'hour'),
             ('analytics.report', dict(period, keys=[f'd:02:20:26:00:00:{i:02x}' for i in range(6)]), 'six')
         ]:
-            ok &= measure(g, ram, n, method, args, case)
+            ok &= measure(g, ram, n, method, args, case, history)
             g.shell(f"awk '/MemAvailable/{{print $2}}' /proc/meminfo >>{folder}/mem.log")
         if n == 500:
             args = {'from': now-3600, 'to': now, 'target': 'wan'}
@@ -436,40 +454,52 @@ def exercise(g, ram, binary, budget, counts, workload_only, inject):
     return ok
 
 
-def main():
-    if not __debug__:
-        raise SystemExit('Assertions required')
+DEFAULT_APK = ROOT / 'dist/luci-app-wrtflow-2.0.0-r1.aarch64_generic.apk'
+
+
+def options(workload, argv=None):
     parser = argparse.ArgumentParser()
-    parser.add_argument('--current', type=Path, default=CACHE / 'upgrade4.apk')
-    parser.add_argument('--ram', type=int, choices=(128, 256))
-    parser.add_argument('--budget', type=int, choices=(24, 52))
-    parser.add_argument('--count', type=int, choices=(10, 80, 200, 500))
-    parser.add_argument('--workload-only', action='store_true',
-                        help='Run the business requests without the independent size control')
+    parser.add_argument('--current', type=Path, default=DEFAULT_APK, help=f'ARM64 APK (default: {DEFAULT_APK})')
+    parser.add_argument('--ram', type=int, choices=(128, 256), default=256, help='Guest MiB (default: 256)')
     parser.add_argument('--inject', action='store_true',
                         help='Replace only the guest CLI/plugin and controller from this checkout')
-    args = parser.parse_args()
+    if workload:
+        parser.add_argument('--budget', type=int, choices=(24, 52))
+        parser.add_argument('--count', type=int, choices=(10, 80, 200, 500))
+        parser.add_argument('--workload-only', action='store_true',
+                            help='Run the business requests without the independent size control')
+    return parser.parse_args(argv)
+
+
+def main(probe=None, fixtures=('preview', 'sizer')):
+    if not __debug__:
+        raise SystemExit('Assertions required')
+    args = options(probe is None)
+    if not args.current.is_file():
+        raise SystemExit(f'Missing ARM64 APK: {args.current} (use --current FILE)')
     life['firmware'](False)
-    binary = build(args.inject)
-    emit(apk=hashlib.sha256(args.current.read_bytes()).hexdigest(),
-         preview=hashlib.sha256(binary.read_bytes()).hexdigest())
-    ok = True
-    for ram in ([args.ram] if args.ram else [128, 256]):
-        with tempfile.TemporaryDirectory(dir=CACHE) as tmp:
-            g = life['Guest'](Path(tmp), ram, args.current, None)
-            try:
-                budget = args.budget or (24 if ram == 128 else 52)
-                counts = [args.count] if args.count else [10, 80, 200, 500]
-                ok &= exercise(g, ram, binary, budget, counts, args.workload_only, args.inject)
-            except Exception:
-                if g.qemu and g.qemu.poll() is None:
-                    emit(ram=ram, services=g.shell('pidof uhttpd rpcd wrtflow; logread -e wrtflow | tail -5; logread -e uhttpd | tail -4', check=False))
-                    emit(ram=ram, diagnostics=g.shell('dmesg | grep -Ei "oom|killed process" | tail -6; free', check=False))
-                raise
-            finally:
-                g.stop()
-    if not ok:
-        raise SystemExit('Transport verification failed')
+    build(args.inject, fixtures)
+    ram = args.ram
+    emit(ram=ram, apk=hashlib.sha256(args.current.read_bytes()).hexdigest(), injected=args.inject,
+         **{name: hashlib.sha256((CACHE / name).read_bytes()).hexdigest() for name in fixtures})
+    with tempfile.TemporaryDirectory(dir=CACHE) as tmp:
+        g = life['Guest'](Path(tmp), ram, args.current, None)
+        try:
+            prepare(g, fixtures, args.inject)
+            if probe is not None:
+                probe(g)
+                return
+            budget = args.budget or (24 if ram == 128 else 52)
+            counts = [args.count] if args.count else [10, 80, 200, 500]
+            if not exercise(g, ram, budget, counts, args.workload_only):
+                raise SystemExit('Transport verification failed')
+        except Exception:
+            if g.qemu and g.qemu.poll() is None:
+                emit(ram=ram, services=g.shell('pidof uhttpd rpcd wrtflow; logread -e wrtflow | tail -5; logread -e uhttpd | tail -4', check=False))
+                emit(ram=ram, diagnostics=g.shell('dmesg | grep -Ei "oom|killed process" | tail -6; free', check=False))
+            raise
+        finally:
+            g.stop()
 
 
 if __name__ == '__main__':

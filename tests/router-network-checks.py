@@ -52,15 +52,29 @@ class Controls(unittest.TestCase):
         good.update(last=11, covered=10, total=dict(down=35498, up=10922))
         good['rows'][0].update(good['total'])
 
-        def check(after):
+        def check(after, hits=1):
             router, client = Mock(), Mock()
-            router.command.side_effect = ['flowtable flow add @', '', 'counter packets 1']
+            router.command.side_effect = ['flowtable flow add @', '', f'counter packets {hits}']
             client.command.return_value = '64 replies'
             with patch.dict(fn.__globals__, time=Mock(), diagnostics=Mock(),
                             history=Mock(side_effect=[base, after])):
                 fn(dict(router=router, client=client))
 
         check(good)  # No client coverage is guaranteed with offload.
+        threshold = deepcopy(good)
+        threshold['total'].update(down=34560, up=9984)
+        threshold['rows'][0].update(threshold['total'])
+        for hits in (1, 63):
+            check(threshold, hits)
+        for hits in (0, 64):
+            with self.subTest(hits=hits), self.assertRaisesRegex(RuntimeError, 'bypass not observed'):
+                check(threshold, hits)
+        for direction in ('up', 'down'):
+            missing = deepcopy(threshold)
+            missing['rows'][0][direction] -= 1
+            missing['rows'][1][direction] += 1
+            with self.subTest(direction=direction), self.assertRaisesRegex(RuntimeError, 'incomplete WAN'):
+                check(missing)
         for key, value in [('from', 2), ('last', 6), ('covered', 5), ('covered', 9),
                            ('total', base['total'])]:
             reason = 'unexpected WAN change' if key == 'total' else 'missing fresh coverage'

@@ -2,17 +2,32 @@
 
 ## 复现
 
-在 `8c0b836` 的独立归档根目录加入 J17 改动。将已校验的 ImmortalWrt 25.12.2 armsr/armv8 generic 内核和 ext4 根镜像压缩包按原名放进本地 `.work/vm/`。脚本复用 `tests/router-lifecycle.py` 的 SHA-256 清单，在启动前重新校验两个文件。测试全程离线，依赖本机 Go、Python 3 和 qemu-system-aarch64。本次使用 Go 1.26.12、Python 3.9.6、QEMU 10.2.2 和 macOS ARM64 HVF。
+在 `9956789` 的独立归档中加入 J20 改动。宿主检查只需 Python 3。三个客机入口共用 `tests/router-lifecycle.py` 的镜像校验与启动方式。将已校验的 ImmortalWrt 25.12.2 armsr/armv8 generic 内核和 ext4 根镜像压缩包按原名放进本地 `.work/vm/`，备好 QEMU 和本机 Go 工具链。没有远程目标和下载选项。禁止使用 Python 优化模式。
 
 ```sh
 export GOMAXPROCS=2 GOCACHE="$PWD/.work/go-cache"
 python3 tests/router-transport-checks.py
-python3 tests/router-transport.py --inject --ram 256 --current .work/vm/upgrade4.apk
 ```
 
-可用 `--ram 128` 或 `--ram 256` 单独运行，`--count 500` 只生成一组业务数据。两档按顺序启动，每台客机使用独立临时系统盘，输入盘只读，两个用户态网络均设置 `restrict=on`，仅通过动态分配的宿主回环端口访问客机 HTTP。退出时关闭客机并删除临时盘。未提供远程目标或下载选项。禁止使用 Python 优化模式。
+三个入口默认各启动一台 256 MiB 客机，使用仓库根目录的 `dist/luci-app-wrtflow-2.0.0-r1.aarch64_generic.apk`。均支持 `--current FILE` 指定其他位置的同版本 ARM64 包和 `--ram 256`。每次运行使用临时系统盘和只读输入盘，两个用户态网络均设置 `restrict=on`，仅通过动态分配的宿主回环端口访问客机 HTTP。退出时关闭客机并删除临时盘。以下客机命令应分别运行。
 
-本次安装的中间包为 `luci-app-wrtflow 2.0.0-r1 aarch64_generic`，`upgrade4.apk` 的 SHA-256 为 `35679321f8e7661e001664454bc06ac239393a6a632dc1af4557bd1bf6e6aa55`。使用 `--inject` 时，脚本只在临时客机内替换该包的 wrtflow 二进制与 LuCI 控制器，重启客机 rpcd 和 uhttpd 并检查 read 签名。验证集成包时去掉 `--inject`，用 `--current` 指定含分块实现的 APK。测试先核实 procd 服务运行，再停止服务并检查进程及套接字已清理。每档数据单独运行从归档交叉编译的 `TestBrowserFixture`，仅在客机内将私有读写套接字链接至安装包约定路径。
+```sh
+python3 tests/router-transport.py
+python3 tests/router-transport-sessions.py
+python3 tests/router-transport-http.py --ram 256
+```
+
+默认保留安装包的守护程序和 LuCI 控制器。仅显式指定 `--inject` 时才从当前源码编译替换程序、复制控制器并重启客机 rpcd 和 uhttpd。启动日志记录内存、APK 的 SHA-256 和注入状态。三条路径均检查 read 与 cursor 签名及缺少 socket 扩展的回退环境。
+
+主测试先核实 procd 服务及真实采样、保存与重启，再停止服务，确认进程与套接字已清理，接入 `TestBrowserFixture` 和定长夹具。`--count 500` 可只运行一组业务数据。会话测试只另编定长夹具，在客机内暂时包装 rpcd 入口，将调用转交给原包的入口脚本，比对会话摘要后恢复入口。HTTP 对照默认不编译任何程序。
+
+## J20 宿主复核
+
+每组业务先读取夹具 `system.status.last`，以已发布的采样终点固定一小时窗口。按键保存仪表盘各设备的起止时间、下载和上传字节，三条仪表盘路径须一致。空选择和六设备分析均与这份记录逐台核对，缺少参照时失败。该校验可识别单个接口内成套错配，无法识别两个接口同时出现的相同归属错误。
+
+七台设备仅选六台时，第七台的非零字节仍计入占比分母。续读的 `next` 仅在字段缺失、值为 null 或空字符串时结束，其余值必须是 48 位小写十六进制字符串，格式错误时不得发起下一次调用。
+
+在宿主私有 Unix 套接字读取四档 Go 合成数据，16 份正常响应通过，原有 48 份变异响应与新增 4 份成套互换响应均被拒绝。三个入口的默认及显式注入路径使用模拟客机检查输入盘内容。本轮未启动虚拟机，以下历史记录均保留原基准与测试条件。
 
 ## 证据口径
 
@@ -47,11 +62,11 @@ ImmortalWrt 25.12.2 上，LuCI 控制器在客机内直接执行 `ubus.call` 时
 
 如果首包或续读输出返回错误，插件重新获取目录锁，仅撤销本次未交付的新游标。写入期间不持有锁。插件通过复制的输出描述符写入带游标的分块，使管道关闭时能收到写入错误并执行清理。异常退出、清理失败或写入后下游丢弃响应仍依靠原有过期机制。
 
-在 `e192b84` 归档依次加入 J14 和 J15 交付文件，沿用前述镜像与中间包。以下客机检查仅启动一台 256 MiB 虚拟机。
+J15 历史记录使用 `e192b84` 归档和 J14、J15 交付文件，向中间包 `upgrade4.apk` 注入当时的程序与控制器。该包 SHA-256 为 `35679321f8e7661e001664454bc06ac239393a6a632dc1af4557bd1bf6e6aa55`。当前脚本复核同类注入场景时需明确指定中间包。
 
 ```sh
 go test -race ./daemon -run RPCChunk
-python3 tests/router-transport-sessions.py
+python3 tests/router-transport-sessions.py --current .work/vm/upgrade4.apk --inject
 ```
 
 修复前，三次 2 MiB 响应首包写入失败后占满三个配额。两次独立登录分别读取 1 MiB，客机 rpcd 收到的八次 LuCI 调用均未带会话。测试临时包装客机插件入口，只记录会话摘要用于比对，随后恢复原入口。
@@ -81,7 +96,7 @@ python3 tests/router-transport-sessions.py
 
 ### 双 HTTP 连接对照未通过
 
-单独运行 `python3 tests/router-transport-http.py`，使用相同镜像和中间包，注入当前程序与控制器，启动一台 128 MiB 客机。通过同一宿主回环转发端口进行四轮并发读取，每轮先同时请求仪表盘和系统状态，再同时请求两份客机内的静态文件，最后串行复查。若任一并发请求失败，脚本以非零状态退出。
+J14 当时使用中间包，注入 `202e230` 程序与控制器，在 128 MiB 客机运行 HTTP 对照。当前脚本默认使用安装包本身与 256 MiB 客机。通过同一宿主回环转发端口进行四轮并发读取，每轮先同时请求仪表盘和系统状态，再同时请求两份客机内的静态文件，最后串行复查。若任一并发请求失败，脚本以非零状态退出。
 
 本次 LuCI 和静态文件各 8 次请求，各失败 4 次。LuCI 发生两次连接重置和两次断管，静态文件发生四次连接重置。随后三次串行读取均成功，守护程序 PID 不变，未见 OOM。静态路径不经过 WRTFlow，仍可复现该故障，现有证据不能区分转发、客机网络栈与 HTTP 服务等因素。前述命令行与 LuCI 混合读取、双命令行读取的成功不代表双 HTTP 连接通过。
 
@@ -123,11 +138,10 @@ python3 tests/router-transport-sessions.py
 
 现有证据将失败范围缩小到 Unix socket 直接读取之后的转发路径，不能确定是哪一个进程或哪项内部限制导致。未测试安装 ucode socket 扩展的路径。`daemon/api.go` 的 2 MiB 上限不足以保证缺少该扩展时可完整传输。建议为 rpcd 路径按封装后的实际大小预留余量，大集合分页或分块，超限时明确返回错误，并核实后续小请求仍然可用。未改动产品代码。
 
-只复验业务或单独比较内存预算可运行以下命令。
+旧版注入试验的业务模式可用以下参数指定中间包。下方的 128 MiB 结果仅保留为历史记录。
 
 ```sh
-python3 tests/router-transport.py --inject --workload-only
-python3 tests/router-transport.py --inject --ram 128 --budget 52 --count 200 --workload-only
+python3 tests/router-transport.py --current .work/vm/upgrade4.apk --inject --ram 256 --workload-only
 ```
 
 在 128 MiB 客机单独用 52 MiB 软预算运行 200 台时，直接查询仪表盘得到 52319 字节，随后认证 ubus、LuCI `/api` 和 `/data` 均返回 `unavailable`。后两者 HTTP 状态仍为 200。内核报告 `Killed process 3843 (preview)`，匿名 RSS 为 39424 KiB。早期未设软预算时，200 台夹具在就绪前即被终止，匿名 RSS 为 43008 KiB。两次都属于夹具内存不足，不能用来判定传输上限。合成历史集中构造与生产长期采样的内存曲线不同，建议单独评估小内存设备的缺省档位。
