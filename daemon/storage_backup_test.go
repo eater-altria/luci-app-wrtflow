@@ -1,0 +1,122 @@
+package main
+
+import (
+	"crypto/sha256"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestStorageBackup(t *testing.T) {
+	s, h := tmpStore(t), sampleHistory()
+	h.add(testFrame(t0))
+	if err := s.save(h, h.last(), false); err != nil {
+		t.Fatal(err)
+	}
+	path, err := s.backup("", h.last())
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.add(testFrame(t0 + hour))
+	now := h.last()
+	if err = s.save(h, now, false); err != nil {
+		t.Fatal(err)
+	}
+	for _, v := range []string{s.dir + "/../" + filepath.Base(path), filepath.Join(s.dir, "x"), path + "/."} {
+		if _, err = s.restore(v, now); err == nil {
+			t.Fatal("unsafe restore", v)
+		}
+	}
+	bad := filepath.Join(s.dir, "wrtflow-1-1.wfb")
+	for _, data := range [][]byte{raw[:len(raw)-1], append([]byte(nil), raw...)} {
+		if len(data) == len(raw) {
+			copy(data[8:], "../outside")
+			sum := sha256.Sum256(data[:len(data)-32])
+			copy(data[len(data)-32:], sum[:])
+		}
+		if err = os.WriteFile(bad, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err = s.restore(bad, now); err == nil {
+			t.Fatal("accepted corruption")
+		}
+		if files, _ := s.files(); len(files) != 2 {
+			t.Fatal(files)
+		}
+	}
+	restored, err := s.restore(path, now)
+	if err != nil || restored.last() != t0+5 {
+		t.Fatal(err)
+	}
+	backups, _ := filepath.Glob(filepath.Join(s.dir, "wrtflow-*.wfb"))
+	rollback := ""
+	for _, b := range backups {
+		if strings.Contains(b, "wrtflow-1788483605-") {
+			rollback = b
+		}
+	}
+	if rollback == "" {
+		t.Fatal(backups)
+	}
+	bytes, err := os.ReadFile(rollback)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(filepath.Join(s.dir, journal), bytes, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.save(restored, now, false); err == nil {
+		t.Fatal("pending journal overwritten")
+	}
+	fresh := newHistory(90)
+	if err = s.load(fresh, now); err != nil || fresh.last() != now {
+		t.Fatal(err, fresh.last())
+	}
+	if _, err = os.Stat(filepath.Join(s.dir, journal)); !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+}
+
+func TestStorageExternalBackup(t *testing.T) {
+	root, err := os.MkdirTemp("/tmp", "wrtflow-f01-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(root)
+	dest := filepath.Join(root, "wrtflow")
+	s, h := tmpStore(t), sampleHistory()
+	h.add(testFrame(t0))
+	if err = s.save(h, h.last(), false); err != nil {
+		t.Fatal(err)
+	}
+	path, err := s.backup(dest, h.last())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st, err := os.Stat(path); err != nil || st.Mode().Perm() != 0600 {
+		t.Fatal(st, err)
+	}
+	if _, err = s.restore(path, h.last()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.backup(root+"/../wrtflow", h.last()); err == nil {
+		t.Fatal("accepted traversal")
+	}
+	if err = os.Rename(dest, dest+"-old"); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.Symlink(dest+"-old", dest); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.restore(path, h.last()); err == nil {
+		t.Fatal("accepted linked directory")
+	}
+	if _, err = s.backup(dest, h.last()); err == nil {
+		t.Fatal("wrote through linked directory")
+	}
+}
