@@ -243,3 +243,76 @@ func TestQualityGapsAndBound(t *testing.T) {
 		t.Fatal(len(b), e)
 	}
 }
+
+func TestQualityConfirmedIncidentAfterUnknown(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		gap, count int64
+		dual       bool
+	}{
+		{"single", 10, 1, false}, {"boundary", 60, 1, false}, {"expired", 61, 0, false}, {"backup online", 10, 0, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newRuntime(nil, nil)
+			m := newQuality()
+			sample := func(at int64, state int) {
+				r.now = func() time.Time { return time.Unix(at, 0) }
+				w := []WANState{{Name: "wan", Known: state >= 0, Up: state > 0}}
+				if tc.dual {
+					w = append(w, WANState{Name: "backup", Known: true, Up: true})
+				}
+				s := Sample{Valid: true, Telemetry: Telemetry{WANs: w}}
+				s.End = at
+				m.Sample(r, s)
+			}
+			sample(1000, 1)
+			sample(1005, -1)
+			start := 1000 + tc.gap
+			for i, state := range []int{0, 0, -1, 1, 1} {
+				sample(start+int64(i)*5, state)
+			}
+			raw, err := json.Marshal(m.Snapshot())
+			m = newQuality()
+			if err != nil || m.Restore(raw) != nil {
+				t.Fatal("restore")
+			}
+			read := func(from int64) qualityDay {
+				v, err := m.Read(context.Background(), r, "summary", []byte(fmt.Sprintf(`{"from":%d,"to":1100}`, from)))
+				if err != nil {
+					t.Fatal(err)
+				}
+				return v.(map[string]any)["days"].([]qualityDay)[0]
+			}
+			d := read(1000)
+			if d.Count != tc.count || read(start).Count != tc.count || read(start+1).Count != 0 {
+				t.Errorf("unexpected incident count: %+v", d)
+			}
+			covered, offline := int64(20), int64(10)
+			if tc.dual {
+				covered, offline = tc.gap+20, 0
+			}
+			if d.Covered != covered || d.Offline != offline || d.Longest != offline {
+				t.Fatal(d)
+			}
+		})
+	}
+}
+
+func TestQualityStaggeredOutage(t *testing.T) {
+	r := newRuntime(nil, nil)
+	m := newQuality()
+	for i, pair := range [][2]int{{1, 0}, {0, -1}, {0, 0}, {0, -1}, {0, 0}, {1, 0}} {
+		var s Sample
+		s.Valid = true
+		s.End = 1000 + int64(i*5)
+		r.now = func() time.Time { return time.Unix(s.End, 0) }
+		for j, state := range pair {
+			s.Telemetry.WANs = append(s.Telemetry.WANs, WANState{Name: []string{"wan", "wan2"}[j], Known: state >= 0, Up: state > 0})
+		}
+		m.Sample(r, s)
+	}
+	spans := m.Snapshot().(qualityHistory).Spans
+	if len(spans) != 3 || spans[1] != (qualitySpan{Start: 1010, End: 1015, Down: true, Incident: true}) || spans[2] != (qualitySpan{Start: 1020, End: 1025, Down: true}) {
+		t.Fatalf("one outage split by a second coverage gap: %+v", spans)
+	}
+}

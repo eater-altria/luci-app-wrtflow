@@ -376,7 +376,9 @@ function payload(form) {
       id: x.id.value,
       kind: x.kind.value,
       url: x.url.value.trim(),
-      ...(x.kind.value === 'http' && x.url.value.trim() !== '********' ? { secret: x.url.value.trim() } : {}),
+      ...(x.kind.value === 'http' && x.url.value.trim() !== '********'
+        ? { secret: x.url.value.trim() }
+        : {}),
       domain: x.domain.disabled ? '' : x.domain.value.trim(),
       proxy: { url: x.proxy.disabled ? '' : x.proxy.value.trim() }
     }
@@ -453,6 +455,7 @@ export async function mount(root, ctx) {
   let mode,
     generation = 0,
     seq = 0,
+    summaryVersion,
     running = null,
     updateButton = () => {}
   const access = () => (ctx.privacy ? 'private' : ctx.writable ? 'write' : 'read')
@@ -485,12 +488,16 @@ export async function mount(root, ctx) {
     const versionOf = (config) => ctx.revision?.('quality', config)
     let version = versionOf(c)
     const conflict = () => {
+      const first = reload.hidden
       reload.hidden = false
       note.textContent =
         '配置版本缺失、已在其他会话更新或服务已重启。草稿仍保留，请重新读取设置后再保存或测速。'
-      ctx.toast(note.textContent)
+      if (first) ctx.toast(note.textContent)
     }
     const sync = () => {
+      // Either initial read may finish first. Older servers omit the revision.
+      const mismatch = summaryVersion !== undefined && summaryVersion !== version
+      if (valid() && !form.inert && (!reload.hidden || mismatch)) conflict()
       form.querySelector('[type=submit]').disabled = busy || !reload.hidden || !valid()
       run.disabled =
         !valid() || busy || form.inert || !reload.hidden || running !== false || c.speed?.enabled !== true
@@ -513,8 +520,9 @@ export async function mount(root, ctx) {
           return
         }
         c = next
+        // Supersede any summary requested before this save.
+        summaryVersion = undefined
         editor(form, c)
-        sync()
         reload.hidden = true
         note.textContent = c.enabled ? '设置已保存，探测已启用。' : '设置已保存，主动探测已关闭。'
         ctx.toast('设置已保存')
@@ -542,7 +550,14 @@ export async function mount(root, ctx) {
       }
     }
     run.onclick = async () => {
-      if (!valid() || busy || form.inert || !reload.hidden || running !== false || c.speed?.enabled !== true)
+      if (
+        !valid() ||
+        busy ||
+        form.inert ||
+        !reload.hidden ||
+        running !== false ||
+        c.speed?.enabled !== true
+      )
         return
       busy = true
       sync()
@@ -574,6 +589,7 @@ export async function mount(root, ctx) {
     if (mode !== access()) {
       stop()
       data = null
+      summaryVersion = undefined
       state.key = null
       state.ids = []
       mode = access()
@@ -587,6 +603,7 @@ export async function mount(root, ctx) {
     try {
       const d = await ctx.read('quality.summary', { from: ctx.from, to: ctx.to, zone: ctx.zone })
       if (ctx.signal.aborted || ticket !== seq) return
+      summaryVersion = d.revision
       data = d
       draw()
       status.textContent = ''
@@ -613,9 +630,11 @@ export async function mount(root, ctx) {
         stop()
       }
       updateButton()
-    } catch {
+    } catch (err) {
       if (ticket === seq && !ctx.signal.aborted) {
-        status.textContent = '读取失败，请刷新重试'
+        const changed = (err?.code || err?.message) === 'config_changed'
+        if (changed) summaryVersion = null
+        status.textContent = changed ? '质量配置已变化，请重新读取。' : '读取失败，请刷新重试'
         output.replaceChildren()
         if (budget) poll()
         else if (manual) {

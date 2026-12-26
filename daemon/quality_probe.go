@@ -272,6 +272,9 @@ func (q *qualityState) analysis(now int64) (map[string]float64, []string) {
 			m["wanDown"] = 1
 			issues = append(issues, "wan:telemetry")
 		}
+	}
+	// An unknown link state does not erase confirmed events in the rolling window.
+	if q.at > 0 || len(q.Redials) > 0 {
 		m["redials"] = 0
 		for _, e := range q.Redials {
 			if e.At > now-3600 && e.At <= now {

@@ -102,7 +102,7 @@ func TestQualityVLANReconfirmation(t *testing.T) {
 				}
 				spans := []qualitySpan{{Start: t0, End: now}}
 				if !dual {
-					spans = []qualitySpan{{Start: t0, End: t0 + step}, {Start: downAt, End: downAt + 2*step, Down: true}, {Start: upAt, End: now}}
+					spans = []qualitySpan{{Start: t0, End: t0 + step}, {Start: downAt, End: downAt + 2*step, Down: true, Incident: true}, {Start: upAt, End: now}}
 				}
 				if !slices.Equal(h.Spans, spans) {
 					t.Errorf("coverage=%+v want=%+v", h.Spans, spans)

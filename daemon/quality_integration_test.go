@@ -129,3 +129,40 @@ func TestQualityDelayedAlertExpiry(t *testing.T) {
 		})
 	}
 }
+
+func TestQualityRedialAlertAcrossUnknown(t *testing.T) {
+	r := newRuntime(nil, nil)
+	a := r.modules["alerts"]
+	rule, err := a.Validate([]byte(`{"rules":[{"id":"twice","name":"redials","target":"wan","level":"critical","count":2,"enabled":true,"conditions":[{"metric":"quality.redials","threshold":1}]}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.Apply(r, rule)
+	now := int64(10000)
+	r.now = func() time.Time { return time.Unix(now, 0) }
+	for _, tc := range []struct {
+		at              int64
+		state           int
+		redials, active float64
+	}{
+		{10000, 0, 0, 0},
+		{10005, 1, 1, 0},
+		{10010, -1, 1, 1},
+		{13604, -1, 1, 1},
+		{13605, -1, 0, 0},
+	} {
+		now = tc.at
+		state := tc.state
+		s := Sample{Valid: true, Telemetry: Telemetry{WANs: []WANState{{Name: "wan", Known: state >= 0, Up: state > 0}}}}
+		s.End = now
+		r.modules["quality"].Sample(r, s)
+		a.Sample(r, s)
+		sig := r.Signals()
+		if _, known := sig["quality.wanDown"]; known != (state >= 0) {
+			t.Errorf("wan at %d: %v", now, sig)
+		}
+		if n, ok := sig["quality.redials"]; !ok || n != tc.redials || sig["alerts.active"] != tc.active {
+			t.Errorf("at %d: %v", now, sig)
+		}
+	}
+}

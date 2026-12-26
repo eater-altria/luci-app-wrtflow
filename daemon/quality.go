@@ -120,13 +120,15 @@ const qualityTransitionTTL = 60
 
 type qualityWANBaseline struct {
 	WANState
-	at int64
+	at       int64
+	onlineAt int64 // Last up observation since the last confirmed aggregate outage.
 }
 
 type qualityState struct {
 	sync.Mutex
 	qualityHistory
 	prev                        map[string]qualityWANBaseline
+	incident                    bool // The observation at q.at began a confirmed outage.
 	at                          int64
 	wan                         string
 	cfg                         qualityConfig
@@ -254,6 +256,7 @@ func (q *qualityState) restore(raw json.RawMessage) error {
 	q.lastSpeed = last
 	q.prev = nil
 	q.wan = ""
+	q.incident = false
 	q.at = 0
 	return nil
 }
@@ -314,12 +317,12 @@ func (q *qualityState) sample(r *Runtime, s Sample) {
 		if n > 0 && q.Spans[n-1].End == q.at && q.Spans[n-1].Down == down {
 			q.Spans[n-1].End = now
 		} else if n == 0 || q.Spans[n-1].End <= q.at {
-			q.Spans = qualityTail(q.Spans, qualitySpan{q.at, now, down, down && n > 0 && q.Spans[n-1].End == q.at}, 4096)
+			q.Spans = qualityTail(q.Spans, qualitySpan{q.at, now, down, q.incident}, 4096)
 		}
 	}
 	next := map[string]qualityWANBaseline{}
 	unknown := len(s.Telemetry.WANs) == 0
-	up := false
+	up, recentlyOnline := false, false
 	for i, w := range s.Telemetry.WANs {
 		if !s.Valid || i >= 64 {
 			unknown = true
@@ -336,7 +339,7 @@ func (q *qualityState) sample(r *Runtime, s Sample) {
 			if ok && now-old.at <= qualityTransitionTTL {
 				// Preserve only the transition evidence. An old uptime must
 				// not turn an unknown -> up observation into another redial.
-				next[w.Name] = qualityWANBaseline{WANState: WANState{Up: old.Up}, at: old.at}
+				next[w.Name] = qualityWANBaseline{WANState: WANState{Up: old.Up}, at: old.at, onlineAt: old.onlineAt}
 			}
 			continue
 		}
@@ -391,7 +394,25 @@ func (q *qualityState) sample(r *Runtime, s Sample) {
 				emit("wan.ip", *p)
 			}
 		}
-		next[w.Name] = qualityWANBaseline{WANState: w, at: now}
+		// A second WAN may remain unknown after this one goes down.
+		// Keep evidence only for the same selected interface, without
+		// extending the deadline or creating coverage during the gap.
+		var onlineAt int64
+		if ok && old.onlineAt > 0 && now-old.onlineAt <= qualityTransitionTTL {
+			onlineAt = old.onlineAt
+			recentlyOnline = true
+		}
+		if w.Up {
+			onlineAt = now
+		}
+		next[w.Name] = qualityWANBaseline{WANState: w, at: now, onlineAt: onlineAt}
+	}
+	q.incident = continuous && !up && !unknown && (q.wan == "up" || recentlyOnline)
+	if !up && !unknown {
+		for name, baseline := range next {
+			baseline.onlineAt = 0
+			next[name] = baseline
+		}
 	}
 	q.prev = next
 	q.at = now

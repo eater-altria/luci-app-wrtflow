@@ -27,6 +27,85 @@ try {
   })
   await page.addScriptTag({ content: hostBundle.outputFiles[0].text })
   await page.setViewportSize({ width: 320, height: 800 })
+  const conflicts = {}
+  for (const scenario of ['refresh', 'config_changed', 'summary-first', 'config-first']) {
+    const result = await page.evaluate(async (scenario) => {
+      const root = document.querySelector('main')
+      let revision = 'old',
+        refresh,
+        writes = 0,
+        release
+      const wait = new Promise((resolve) => {
+        release = resolve
+      })
+      const summary = { days: [], probes: [], issues: [], changes: [], speeds: [] }
+      const ctx = {
+        signal: new AbortController().signal,
+        writable: true,
+        toast() {},
+        revision: (_, c) => c.version,
+        config: async () => {
+          const version = revision
+          if (scenario === 'summary-first') await wait
+          return { version, interval: 60, targets: [], speed: { enabled: true } }
+        },
+        read: async () => {
+          if (scenario === 'config-first') await wait
+          if (scenario === 'config_changed' && revision === 'other') throw new Error('config_changed')
+          return { ...summary, revision: scenario.endsWith('-first') ? 'new' : revision }
+        },
+        refresh(fn) {
+          refresh = fn
+        },
+        write: async () => writes++,
+        save: async () => writes++
+      }
+      const pending = quality.mount(root, ctx)
+      const settle = () => new Promise((resolve) => setTimeout(resolve, 0))
+      await settle()
+      release()
+      await pending
+      const admin = root.querySelector('.wq-admin')
+      const form = admin.querySelector('form')
+      form.elements.interval.value = '77'
+      if (!scenario.endsWith('-first')) {
+        revision = 'other'
+        refresh()
+        await settle()
+      }
+      const run = admin.firstElementChild,
+        reload = admin.lastElementChild
+      const locked =
+        run.disabled &&
+        form.querySelector('[type=submit]').disabled &&
+        !reload.hidden &&
+        admin.innerText.includes('其他会话') &&
+        form.elements.interval.value === '77'
+      revision = 'old'
+      refresh()
+      await settle()
+      const sticky = !reload.hidden && run.disabled && form.querySelector('[type=submit]').disabled
+      if (locked) {
+        run.click()
+        form.dispatchEvent(new Event('submit', { cancelable: true }))
+      }
+      revision = 'new'
+      reload.click()
+      await settle()
+      const restored =
+        !admin.firstElementChild.disabled &&
+        admin.lastElementChild.hidden &&
+        admin.querySelector('form').elements.interval.value === '60'
+      return { locked, sticky, restored, writes }
+    }, scenario)
+    conflicts[scenario] = result
+  }
+  assert.deepEqual(
+    conflicts,
+    Object.fromEntries(
+      Object.keys(conflicts).map((key) => [key, { locked: true, sticky: true, restored: true, writes: 0 }])
+    )
+  )
   const dynamic = await page.evaluate(async () => {
     const root = document.querySelector('main')
     let writes = 0,
