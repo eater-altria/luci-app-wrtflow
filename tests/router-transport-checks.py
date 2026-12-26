@@ -23,9 +23,10 @@ class Controls(unittest.TestCase):
             t['verify_snapshot'](guest, 1788481234)
 
     def test_package_options(self):
+        revision = (t['ROOT'] / 'package/VERSION').read_text().strip()
         for workload in (False, True):
             defaults = t['options'](workload, [])
-            self.assertEqual(defaults.current, t['ROOT'] / 'dist/luci-app-wrtflow-2.0.0-r2.aarch64_generic.apk')
+            self.assertEqual(defaults.current, t['ROOT'] / f'dist/luci-app-wrtflow-{revision}.aarch64_generic.apk')
             self.assertEqual(defaults.ram, 256)
             self.assertFalse(defaults.inject)
             explicit = t['options'](workload, ['--current', 'local.apk', '--ram', '256', '--inject'])

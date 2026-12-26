@@ -9,6 +9,7 @@ import zlib
 
 ROOT = Path(__file__).resolve().parents[1]
 inputs = runpy.run_path(str(ROOT / 'tools/router-inputs.py'))
+CURRENT = (ROOT / 'package/VERSION').read_text().strip()
 LEGACY = Path(os.environ.get('PREVIOUS_DIR') or ROOT / '.work/legacy')
 
 
@@ -36,11 +37,11 @@ class RouterInputs(unittest.TestCase):
             for arch, other in [('aarch64_generic', 'x86_64'), ('x86_64', 'aarch64_generic')]:
                 opposite = (LEGACY / old(other)).read_bytes()
                 stage(previous, other, opposite)
-                current = (ROOT / f'dist/luci-app-wrtflow-2.0.0-r2.{arch}.apk').read_bytes()
+                current = (ROOT / f'dist/luci-app-wrtflow-{CURRENT}.{arch}.apk').read_bytes()
                 valid = (LEGACY / old(arch)).read_bytes()
-                self.assertTrue(inputs['package_identity'](current, arch, '2.0.0-r2'))
-                self.assertFalse(inputs['package_identity'](current, other, '2.0.0-r2'))
-                self.assertFalse(inputs['package_identity'](valid, arch, '2.0.0-r2'))
+                self.assertTrue(inputs['package_identity'](current, arch, CURRENT))
+                self.assertFalse(inputs['package_identity'](current, other, CURRENT))
+                self.assertFalse(inputs['package_identity'](valid, arch, CURRENT))
                 raw = zlib.decompress(valid[4:], -15)
                 self.assertTrue(inputs['package_identity'](repack(raw), arch, '1.1.0-r3'))
                 # Keep all identity strings intact but break the root reference.

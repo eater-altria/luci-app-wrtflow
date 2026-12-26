@@ -13,6 +13,8 @@ import zlib
 from unittest.mock import Mock, patch
 
 minor = runpy.run_path(str(Path(__file__).with_name('router-minor.py')))
+CURRENT = (Path(__file__).resolve().parents[1] / 'package/VERSION').read_text().strip()
+PREVIOUS = [v for v in ('2.0.0-r1', '2.0.0-r2') if v != CURRENT]
 
 
 def snapshots(fault):
@@ -81,7 +83,20 @@ class Minor(unittest.TestCase):
                 minor['verify_snapshot'](g, [hashlib.sha256(b).hexdigest() for b in files], 22, 42)
 
     def test_online_chain(self):
-        self.online_chain()
+        self.assertEqual(minor['CURRENT'], CURRENT)
+        for previous in PREVIOUS:
+            with self.subTest(previous=previous):
+                self.online_chain(previous)
+
+    def test_r2_rollback(self):
+        with self.assertRaisesRegex(SystemExit, 'distinct pinned'):
+            minor['packages'](SimpleNamespace(previous_version=CURRENT))
+        if CURRENT == '2.0.0-r2':
+            return
+        for fault, message in [('rollback since', 'since'), ('initial common', 'commonWAN'),
+                               ('rollback common', 'commonWAN')]:
+            with self.subTest(fault=fault), self.assertRaisesRegex(AssertionError, message):
+                self.online_chain('2.0.0-r2', fault)
 
     def test_rollback_controls(self):
         for fault, message in [('no repeat', 'continuous'), ('stale', 'continuous'),
@@ -98,10 +113,11 @@ class Minor(unittest.TestCase):
                                ('restart uci', 'UCI changed'), ('restart history', 'bytes changed'),
                                ('old address', 'address'), ('policy', 'interval'),
                                ('uci', 'UCI changed'), ('history', 'bytes changed')]:
-            with self.subTest(fault=fault), patch('time.sleep'), self.assertRaisesRegex(AssertionError, message):
-                self.online_chain(fault)
+            for previous in PREVIOUS:
+                with self.subTest(fault=fault, previous=previous), patch('time.sleep'), self.assertRaisesRegex(AssertionError, message):
+                    self.online_chain(previous, fault)
 
-    def online_chain(self, fault=None):
+    def online_chain(self, previous, fault=None):
         g = Mock()
         g.install.return_value = 10
         g.json.return_value = dict(first=10, last=20, covered=10, total={'down': 1, 'up': 0})
@@ -137,6 +153,8 @@ class Minor(unittest.TestCase):
                         addr['since'] = 23 if fault == 'changed since' else 22
                 if len(windows) == 3 and fault != 'old address':
                     addr['at'] = 42
+                    if previous == '2.0.0-r2' and fault != 'rollback since':
+                        addr['since'] = 22
                     if fault == 'owner':
                         addr['key'] = 'd:02:34:00:00:00:02'
                 if fault == 'future' and (len(windows) == 3 or len(windows) == 2 and lease):
@@ -157,8 +175,10 @@ class Minor(unittest.TestCase):
             if method == 'traffic.diagnostics':
                 wan = dict(seconds=10, down=2+len(windows), up=0)
                 data = dict(difference=dict(seconds=10), meters={'wan': wan})
-                if len(windows) == 1:
+                if len(windows) == 1 or previous == '2.0.0-r2':
                     data['commonWAN'] = wan
+                if (fault, len(windows)) in [('initial common', 0), ('rollback common', 2)]:
+                    del data['commonWAN']
                 return data
 
         g.api.side_effect = api
@@ -204,9 +224,9 @@ class Minor(unittest.TestCase):
         g.shell.side_effect = shell
         swap = Mock(side_effect=[11, 12, 13])
         with patch.dict(minor['exercise'].__globals__, replace=swap):
-            minor['exercise'](g)
+            minor['exercise'](g, previous)
         self.assertEqual([c.args[1:] for c in swap.call_args_list],
-                         [('2.0.0-r1', 10), ('2.0.0-r2', 11), ('2.0.0-r1', 14)])
+                         [(previous, 10), (CURRENT, 11), (previous, 14)])
         self.assertTrue(restarted)
         g.shell.assert_any_call('test ! -e /proc/12')
         self.assertEqual(g.authorize.call_count, 4)
@@ -253,7 +273,7 @@ class Minor(unittest.TestCase):
                 minor['verify_snapshot'](g, [hashlib.sha256(b).hexdigest() for b in (base, bad)], 22, 42)
         g = Mock()
         g.shell.side_effect = RuntimeError('private console output')
-        with self.assertRaisesRegex(AssertionError, '^invalid r2 device snapshot$') as error:
+        with self.assertRaisesRegex(AssertionError, '^invalid current device snapshot$') as error:
             minor['verify_snapshot'](g, ['a', 'b'], 22, 42)
         self.assertTrue(error.exception.__suppress_context__)
 
@@ -362,25 +382,37 @@ class Minor(unittest.TestCase):
                 self.assertFalse(identity(bad, 'x86_64', minor['V1']))
 
     def test_digests_and_media(self):
+        for previous in PREVIOUS:
+            for arch in ('aarch64_generic', 'x86_64'):
+                with self.subTest(previous=previous, arch=arch):
+                    self.digests_and_media(previous, arch)
+
+    def digests_and_media(self, previous, arch):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
             for folder in ('dist', 'build', '.work/checks'):
                 (root / folder).mkdir(parents=True)
-            args = SimpleNamespace(arch='x86_64', previous=root/'r1.apk', legacy=root/'old.apk',
+            args = SimpleNamespace(arch=arch, previous_version=previous,
+                                   previous=root/minor['MEDIA'][previous], legacy=root/'old.apk',
                                    current=root/'new.apk')
             inputs = minor['inputs']
-            names = [f'dist/luci-app-wrtflow-2.0.0-r2.{a}.apk' for a in inputs['RELEASE']]
+            names = [f'dist/luci-app-wrtflow-{CURRENT}.{a}.apk' for a in inputs['RELEASE']]
             names.append('build/wrtflow')
             for name in names:
                 (root/name).write_bytes(name.encode())
             manifest = root/'.work/checks/current.sha256'
             manifest.write_text(''.join(f"{inputs['digest'](root/n)}  {n}\n" for n in names))
-            args.current.write_bytes((root/names[1]).read_bytes())
-            args.previous.write_bytes(b'r1')
+            args.current.write_bytes((root/f'dist/luci-app-wrtflow-{CURRENT}.{arch}.apk').read_bytes())
+            args.previous.write_bytes(previous.encode())
             args.legacy.write_bytes(b'legacy')
             args.legacy.with_suffix('.apk.sha256').write_text(inputs['digest'](args.legacy)+'  old.apk\n')
+            args.previous.with_suffix('.apk.sha256').write_text(
+                inputs['digest'](args.previous) + '  ' + args.previous.name + '\n')
+            with patch.dict(inputs, ROOT=root, package_identity=lambda *_: True), self.assertRaisesRegex(
+                    SystemExit, 'Unverified ' + previous):
+                minor['packages'](args)
             with patch.dict(inputs, ROOT=root, package_identity=lambda *_: True), patch.dict(
-                    minor['R1_SHA'], {args.arch: inputs['digest'](args.previous)}):
+                    minor['RELEASES'][previous], {args.arch: inputs['digest'](args.previous)}):
                 expected = minor['packages'](args)
                 for path in (args.previous, args.current, args.legacy, manifest, root/'build/wrtflow'):
                     saved = path.read_bytes()
@@ -391,7 +423,8 @@ class Minor(unittest.TestCase):
             media = root/'inputs.tar'
             for corrupt in (None, *expected):
                 with tarfile.open(media, 'w') as out:
-                    for version, name in minor['MEDIA'].items():
+                    for version in expected:
+                        name = minor['MEDIA'][version]
                         out.add(manifest if version == corrupt else root/name, arcname=name)
                 if corrupt is None:
                     minor['verify_media'](media, expected)
@@ -405,7 +438,7 @@ class Minor(unittest.TestCase):
                     minor['verify_guest'](g, version)
 
     def test_replacement(self):
-        for version in ('2.0.0-r1', '2.0.0-r2'):
+        for version in PREVIOUS + [CURRENT]:
             for arch in ('aarch64_generic', 'x86_64'):
                 g = Mock(arch=arch)
                 g.running.side_effect = [11, 12]
@@ -415,14 +448,14 @@ class Minor(unittest.TestCase):
                 self.assertEqual(minor['replace'](g, version, 11), 12)
                 self.assertIn('--no-network', g.shell.call_args_list[1].args[0])
                 g.shell.assert_called_with('test ! -e /proc/11')
-        for package, pid in [('2.0.0-r1 x86_64', 12), ('2.0.0-r2 aarch64_generic', 12),
-                             ('2.0.0-r2 x86_64', 11)]:
+        for package, pid in [('2.0.0-r1 x86_64', 12), (CURRENT + ' aarch64_generic', 12),
+                             (CURRENT + ' x86_64', 11)]:
             g = Mock(arch='x86_64')
             g.running.side_effect = [11, pid]
-            g.expected = {minor['R2']: 'a'*64}
+            g.expected = {CURRENT: 'a'*64}
             g.shell.side_effect = ['a'*64 + '  /tmp/new.apk', '', 'luci-app-wrtflow-' + package, '']
             with self.assertRaises(AssertionError):
-                minor['replace'](g, '2.0.0-r2', 11)
+                minor['replace'](g, CURRENT, 11)
 
 
 if __name__ == '__main__':

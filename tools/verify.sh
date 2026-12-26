@@ -68,13 +68,19 @@ routers() {
         --previous "$previous/luci-app-wrtflow-1.1.0-r3.x86_64.apk"
 }
 
-minor() {
+minor_pair() {
     for arch in aarch64_generic x86_64; do
         python3 tests/router-minor.py --arch "$arch" --ram 256 \
             --legacy "${PREVIOUS_DIR:-.work/legacy}/luci-app-wrtflow-1.1.0-r3.$arch.apk" \
-            --previous "${R1_DIR:-dist}/luci-app-wrtflow-2.0.0-r1.$arch.apk" \
-            --current "dist/luci-app-wrtflow-2.0.0-r2.$arch.apk"
+            --previous-version "$1" --previous "$2/luci-app-wrtflow-$1.$arch.apk" \
+            --current "dist/luci-app-wrtflow-$revision.$arch.apk"
     done
+}
+
+minor() {
+    revision="$(cat package/VERSION)"
+    minor_pair 2.0.0-r1 "${R1_DIR:-dist}"
+    if [ -n "${R2_DIR:-}" ]; then minor_pair 2.0.0-r2 "$R2_DIR"; fi
 }
 
 ha() {
@@ -102,7 +108,7 @@ case "${1:-host}" in
     bench) benchmarks ;;
     all)
         backend; browser; packages; routers
-        if [ -n "${R1_DIR:-}" ]; then minor; fi
+        if [ -n "${R1_DIR:-}${R2_DIR:-}" ]; then minor; fi
         if [ -n "${HA_PYTHON:-}" ]; then ha; fi
         benchmarks ;;
     *) echo "Usage: $0 [host|backend|browser|package|legacy|router|minor|ha|bench|all]" >&2; exit 2 ;;
