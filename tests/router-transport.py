@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Measure synthetic history over the installed guest RPC stack, offline."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import http.client
 import json
@@ -31,12 +32,12 @@ def build(inject):
                GOPROXY='off', GOTOOLCHAIN='local')
     if inject:
         subprocess.run(['go', 'build', '-ldflags=-s -w', '-o', str(CACHE / 'wrtflow'),
-                        './daemon'], cwd=ROOT, check=True, env=env)
+                        './daemon'], cwd=ROOT, check=True, env=env, timeout=180)
     subprocess.run(['go', 'build', '-ldflags=-s -w', '-o', str(CACHE / 'sizer'),
-                    'tests/router-transport-size.go'], cwd=ROOT, check=True, env=env)
+                    'tests/router-transport-size.go'], cwd=ROOT, check=True, env=env, timeout=180)
     subprocess.run(['go', 'test', '-c', '-tags', 'wrtflow_preview', '-ldflags=-s -w',
                     '-o', str(binary)], cwd=ROOT / 'daemon', check=True,
-                   env=env)
+                   env=env, timeout=180)
     return binary
 
 
@@ -46,6 +47,7 @@ def prepare(g, binary, inject):
         if inject:
             tar.add(CACHE / 'wrtflow', arcname='wrtflow.test')
             tar.add(ROOT / 'package/root' / controller, arcname='wrtflow.uc')
+        tar.add(ROOT / 'tests/router-transport-memory.sh', arcname='watch.sh')
         tar.add(binary, arcname='preview')
         tar.add(CACHE / 'sizer', arcname='sizer')
     g.boot()
@@ -87,18 +89,119 @@ def finish(g, folder):
 
 def memory(g):
     lines = g.shell("for n in preview rpcd ubusd uhttpd; do for p in $(pidof $n); do "
-                    "awk -v n=$n '/VmHWM/{print n,$2}' /proc/$p/status; done; done; "
+                    "awk -v n=$n -v p=$p '/VmHWM/{print n,p,$2}' /proc/$p/status; done; done; "
                     "awk '/MemAvailable/{print $1,$2}' /proc/meminfo")
-    return {n: int(kb) for n, kb in (line.split() for line in lines.splitlines())}
+    peaks = {name: {} for name in ('preview', 'rpcd', 'ubusd', 'uhttpd')}
+    available = None
+    for line in lines.splitlines():
+        name, *fields = line.split()
+        if name == 'MemAvailable:':
+            available = int(fields[0])
+        else:
+            pid, peak = fields
+            peaks[name][int(pid)] = int(peak)
+    if not available or not all(peaks.values()) or any(
+            peak <= 0 for group in peaks.values() for peak in group.values()):
+        raise RuntimeError(('missing process or memory evidence', lines))
+    return peaks, available
 
 
-def validate(data, method, count):
+def check_memory(g, folder, ram, count, budget, initial):
+    before, start_free = initial
+    after, end_free = memory(g)
+    stats = g.shell(f"cd {folder} && kill -0 $(cat watch.pid) && touch stop-watch && "
+                    "test ! -s watch.err && "
+                    "awk 'NR==1||$1<low{low=$1} END{print NR,low}' mem.log")
+    samples, minimum = map(int, stats.split())
+    minimum = min(start_free, minimum, end_free)
+    oom = g.shell("dmesg | grep -Ei 'oom-kill|out of memory|killed process' | tail -4")
+    emit(ram=ram, count=count, budgetMiB=budget, samples=samples, minimumKiB=minimum,
+         freeKiB=[start_free, end_free], peakKiB=after, oom=oom)
+    if samples < 6 or minimum < 1024 or oom:
+        raise RuntimeError(('insufficient sampling, memory or OOM', samples, minimum, oom))
+    for name, peaks in before.items():
+        if after[name].keys() != peaks.keys() or any(after[name][p] < v for p, v in peaks.items()):
+            raise RuntimeError(('process changed', name, peaks, after[name]))
+
+
+def volume(row):
+    values = row['down'], row['up']
+    if not all(type(v) is int and v > 0 for v in values) or row.get('total', sum(values)) != sum(values):
+        raise ValueError(('invalid byte totals', values))
+    return values
+
+
+def curve(points, start, end, size, covered):
+    cursor = start
+    sums = [0, 0, 0]
+    for a, b, down, up, seconds in points:
+        if not (a == cursor < b <= end and 0 <= seconds <= b-a and min(down, up) >= 0):
+            raise ValueError(('invalid point', a, b, seconds))
+        cursor = b
+        for i, value in enumerate((down, up, seconds)):
+            sums[i] += value
+    if cursor != end or sums != [*size, covered] or not 3500 <= covered <= end-start:
+        raise ValueError(('curve disagrees with totals', start, end, cursor, sums, size, covered))
+
+
+def validate(data, method, count, args):
     rows = data['rows' if method == 'history.dashboard' else 'devices']
-    keys = [r['key'] for r in rows if r['key'].startswith('d:')]
-    expected = {f'd:02:20:26:00:{i//256:02x}:{i%256:02x}' for i in range(count)}
-    if len(keys) != count or set(keys) != expected:
-        raise ValueError(f'keys={len(keys)} expected={count}')
-    return len(keys)
+    devices = {r['key']: r for r in rows if r['key'].startswith('d:')}
+    expected = [f'd:02:20:26:00:{i//256:02x}:{i%256:02x}' for i in range(count)]
+    if (set(devices) != set(expected) or len({r['key'] for r in rows}) != len(rows)
+            or (method != 'history.dashboard' and len(rows) != count)):
+        raise ValueError(f'keys={len(devices)} expected={count}')
+    for i, key in enumerate(expected):
+        row = devices[key]
+        if not row['name'].strip():
+            raise ValueError('missing name ' + key)
+        if method == 'devices.list':
+            ips = {a['ip'] for a in row['addresses'] if a['key'] == key}
+            if (row['members'] != [key] or row['state'] != 'online' or not row['fresh'] or
+                    not 0 < row['first'] <= row['last'] or not 0 < row['online'] <= row['known'] or
+                    ips != {f'192.0.{2+i//240}.{2+i%240}', f'2001:db8::{i+1:x}'}):
+                raise ValueError('bad device ' + key)
+        elif method == 'history.dashboard':
+            if row['role'] != 'device' or row['mac'] != key[2:]:
+                raise ValueError('bad ranking ' + key)
+            volume(row)
+        elif not 3500 <= row['covered'] <= 3600 or not 0 < row['sharePct'] <= 100:
+            raise ValueError('bad analysis ' + key)
+        else:
+            volume(row['bytes'])
+    if method == 'devices.list':
+        if not devices[expected[0]]['profile']['pinned'] or devices[expected[0]]['group'] != '影音':
+            raise ValueError('fixture profile missing')
+        return count
+
+    start, end = args['from'], args['to']
+    if method == 'history.dashboard':
+        by_key = {r['key']: r for r in rows}
+        if (data['from'], data['to'], data['target']) != (start, end, 'wan'):
+            raise ValueError('wrong dashboard window')
+        if volume(data['total']) != volume(by_key['i:ppp-demo']) or not 3500 <= data['clientSeconds'] <= 3600:
+            raise ValueError('WAN interface or client coverage missing')
+        curve(data['series'], start, min(end, data['last']), volume(data['total']), data['covered'])
+        for direction in ('down', 'up'):
+            # Edge frames are prorated independently for each key.
+            family = sum(by_key[k][direction] for k in ('ipv4', 'ipv6'))
+            ranked = sum(row[direction] for row in devices.values())
+            if abs(family-ranked) > 2*(count+2):
+                raise ValueError(('device/family mismatch', direction, family, ranked))
+    else:
+        current = data['current']
+        if (current['from'], current['to'], data['zone']) != (start, end, args['zone']):
+            raise ValueError('wrong analytics window')
+        lines = {line['key']: line for line in data['lines']}
+        if len(lines) != len(data['lines']) or set(lines) != {'wan', *args['keys']}:
+            raise ValueError('missing or duplicate selected lines')
+        for key, line in lines.items():
+            summary = current if key == 'wan' else devices[key]
+            curve(line['points'], start, end, volume(summary['bytes']), summary['covered'])
+        for direction in ('down','up'):
+            if abs(current['average'][direction]*current['covered']-current['bytes'][direction]) > 1:
+                raise ValueError('wrong analytics average')
+    return count
 
 
 def receive(g, path, fields, row):
@@ -120,7 +223,8 @@ def receive(g, path, fields, row):
         body = b''.join(parts)
     else:
         code, _, body = (g.request('/api', fields) if path == '/api'
-                         else g.request('/data?from=-3600&to=0&target=wan'))
+                         else g.request('/data?from={from}&to={to}&target=wan'.format(
+                             **json.loads(fields['request'])['args'])))
         row['http'] = code
     row['bytes'] = len(body)
     return body
@@ -147,7 +251,7 @@ def measure(g, ram, count, method, args, case):
             if path != '/data':
                 assert doc['version'] == 1
                 doc = doc['data']
-            row['verified'] = validate(doc, method, count)
+            row['verified'] = validate(doc, method, count, args)
             assert row.get('http', 200) == 200 and row.get('ubus', 0) == 0
         except (OSError, http.client.HTTPException, AssertionError, ValueError, TypeError,
                 KeyError, IndexError) as exc:
@@ -214,22 +318,89 @@ def control(g, ram):
     return True
 
 
+def live_service(g, ram):
+    """Sample and persist traffic in the real service before installing any synthetic sockets."""
+    g.shell('/etc/init.d/wrtflow start')
+    original = g.running()
+    first = g.api('system.status')['last']
+    deadline = time.monotonic()+40
+    with ThreadPoolExecutor(2) as pool:
+        while time.monotonic() < deadline:
+            a = pool.submit(g.query, -300)
+            b = pool.submit(g.api, 'system.status')
+            report, status = a.result(), b.result()
+            emit(ram=ram, liveLast=status['last'], covered=report['covered'])
+            if (report['covered'] >= 10 and status['last'] >= first+10 and
+                    report['last'] >= first+10):
+                break
+            time.sleep(2)
+        else:
+            raise RuntimeError('no sustained live WAN coverage')
+    assert g.running() == original
+    end = report['to']
+    window = {'from': end-300, 'to': end, 'target': 'wan'}
+    saved = g.api('history.dashboard', window)
+    job = g.api('storage.backup', write=True)
+    assert job['accepted'] and job['jobId']
+    for _ in range(30):
+        state = g.api('storage.status')
+        match = next((item for item in state['jobs'] or [] if item['jobId'] == job['jobId']), None)
+        if match and match['result'] != 'running':
+            break
+        time.sleep(.5)
+    assert (match and match['op'] == 'backup' and match['result'] == 'ok' and
+            state['bytes'] > 0 and state['lastSave'] >= end and state['backups']), 'backup did not persist'
+    assert g.running() == original
+    g.shell('/etc/init.d/wrtflow stop')
+    g.stopped()
+    g.shell('/etc/init.d/wrtflow start')
+    restarted = g.running()
+    assert restarted != original
+    for _ in range(20):
+        loaded = g.api('history.dashboard', window)
+        if loaded['covered'] >= saved['covered']:
+            break
+        time.sleep(.5)
+    assert (loaded['covered'] == saved['covered'] >= 10 and loaded['total'] == saved['total'] and
+            g.api('storage.status')['lastSave'] >= state['lastSave']), 'history changed on restart'
+    emit(ram=ram, live=True, pids=[original, restarted], covered=saved['covered'], saved=state['bytes'],
+         total=saved['total'])
+    g.shell('/etc/init.d/wrtflow stop')
+    g.stopped()
+
+
 def exercise(g, ram, binary, budget, counts, workload_only, inject):
     prepare(g, binary, inject)
+    live_service(g, ram)
     ok = True
     for n in counts:
         emit(ram=ram, count=n, budgetMiB=budget)
         folder = start(g, n, budget)
+        initial = memory(g)
+        g.shell(f'cd {folder} || exit 1; sh /tmp/watch.sh </dev/null >>mem.log 2>watch.err & echo $! >watch.pid')
         now = int(g.shell('date +%s'))
         period = {'from': now-3600, 'to': now, 'zone': 'UTC'}
         for method, args, case in [
-            ('history.dashboard', {'from': -3600, 'to': 0, 'target': 'wan'}, 'hour'),
+            ('history.dashboard', {'from': now-3600, 'to': now, 'target': 'wan'}, 'hour'),
             ('devices.list', {}, 'list'),
             ('analytics.report', dict(period, keys=[]), 'hour'),
             ('analytics.report', dict(period, keys=[f'd:02:20:26:00:00:{i:02x}' for i in range(6)]), 'six')
         ]:
             ok &= measure(g, ram, n, method, args, case)
-        emit(ram=ram, count=n, kib=memory(g))
+            g.shell(f"awk '/MemAvailable/{{print $2}}' /proc/meminfo >>{folder}/mem.log")
+        if n == 500:
+            args = {'from': now-3600, 'to': now, 'target': 'wan'}
+            # Start both reads in the guest, independently of host forwarding.
+            queries = [compact(dict(version=1, method=method, args=params))
+                       for method, params in [('history.dashboard', args), ('devices.list', {})]]
+            cmd = 'echo ' + shlex.quote(queries[0]) + ' | wrtflow api >a.json & p=$!; '
+            cmd += 'echo ' + shlex.quote(queries[1]) + ' | wrtflow api >b.json && wait $p'
+            g.shell(f'cd {folder} || exit 1; ' + cmd)
+            for name, field in [('a','rows'), ('b','devices')]:
+                entries = g.shell(f"jsonfilter -i {folder}/{name}.json -e '@.data.{field}[*].key' | grep -c '^d:'")
+                assert int(entries) == n, (field, entries)
+            emit(ram=ram, count=n, concurrent=2)
+        check_memory(g, folder, ram, n, budget, initial)
         finish(g, folder)
     if not workload_only:
         ok &= control(g, ram)
@@ -263,6 +434,7 @@ def main():
                 ok &= exercise(g, ram, binary, budget, counts, args.workload_only, args.inject)
             except Exception:
                 if g.qemu and g.qemu.poll() is None:
+                    emit(ram=ram, services=g.shell('pidof uhttpd rpcd wrtflow; logread -e wrtflow | tail -5; logread -e uhttpd | tail -4', check=False))
                     emit(ram=ram, diagnostics=g.shell('dmesg | grep -Ei "oom|killed process" | tail -6; free', check=False))
                 raise
             finally:

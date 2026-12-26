@@ -2,10 +2,11 @@
 
 ## 复现
 
-在 `93ff894` 的独立归档根目录加入本次改动。将已校验的 ImmortalWrt 25.12.2 armsr/armv8 generic 内核和 ext4 根镜像压缩包按原名放进本地 `.work/vm/`。脚本复用 `tests/router-lifecycle.py` 的 SHA-256 清单，在启动前重新校验两个文件。测试全程离线，依赖本机 Go、Python 3 和 qemu-system-aarch64。本次使用 Go 1.26.12、Python 3.9.6、QEMU 10.2.2 和 macOS ARM64 HVF。
+在 `202e230` 的独立归档根目录加入 J14 改动。将已校验的 ImmortalWrt 25.12.2 armsr/armv8 generic 内核和 ext4 根镜像压缩包按原名放进本地 `.work/vm/`。脚本复用 `tests/router-lifecycle.py` 的 SHA-256 清单，在启动前重新校验两个文件。测试全程离线，依赖本机 Go、Python 3 和 qemu-system-aarch64。本次使用 Go 1.26.12、Python 3.9.6、QEMU 10.2.2 和 macOS ARM64 HVF。
 
 ```sh
 export GOMAXPROCS=2 GOCACHE="$PWD/.work/go-cache"
+python3 tests/router-transport-checks.py
 python3 tests/router-transport.py --inject --current .work/vm/upgrade4.apk
 ```
 
@@ -18,7 +19,8 @@ python3 tests/router-transport.py --inject --current .work/vm/upgrade4.apk
 - 设备、35 天历史和后续 5 秒采样来自 `daemon/browser_fixture_test.go` 的合成计数。历史压缩、设备归组、报表计算、Go API、Unix socket、rpcd、ubus、uhttpd 与 LuCI 会话实际运行。没有接入真实设备或 nft 流量。
 - 客机缺少 `ucode-mod-socket`。通过已登录会话分别请求 `/ubus/` 的 `wrtflow.read` 和 LuCI `/api`，仪表盘另外请求 LuCI `/data`。每档共 9 次，校验状态、JSON 和所有预期设备键，拒绝缺项、重复或多余设备。小时仪表盘目标为 WAN，分析报表使用 UTC 最近一小时，分别选择空列表和前六个设备。
 - 日志中 `rawBytes` 是客机另一次 `wrtflow api` 请求的 JSON 字节数，扣除结尾换行。`bytes` 为 LuCI HTTP 正文字节数或解包后的 ubus response 字节数，不含 JSON-RPC 外壳。各请求独立取样，跨采样边界数字可能变化。`ms` 为单次宿主观测耗时，不代表吞吐或分位数。
-- `kib` 中 preview 是本档进程的 VmHWM，rpcd、ubusd、uhttpd 是常驻进程截至取样时的 VmHWM，MemAvailable 是当时的可用内存。各峰值不能相加，未覆盖所有瞬时子进程。128 和 256 MiB 默认分别设置 `GOMEMLIMIT=24MiB` 和 `52MiB`，可用 `--budget 52` 覆盖。夹具仍使用 standard 配置。软预算会影响历史读数上限和报表分辨率，不能视作完整 lite 档，也不能将跨档响应差异直接归因于传输。
+- 在每组请求前后，按 PID 读取 preview、rpcd、ubusd 与 uhttpd 的 VmHWM。缺进程、PID 集合改变、峰值回退或内核出现 OOM 记录均失败。日志的 `peakKiB` 保留每个 PID 的峰值。各峰值不能相加，未覆盖所有瞬时子进程。客机内每秒读取一次 MemAvailable，最多 180 秒，每组方法结束再取一次，至少要求 6 个样本。`freeKiB` 记录前后读数，`minimumKiB` 取全程观测最小值。1024 KiB 是本测试设定的失败门槛，不能当作设备安全余量，短于采样周期的低谷可能漏检。
+- 128 和 256 MiB 客机默认分别设置夹具 `GOMEMLIMIT=24MiB` 和 `52MiB`，可用 `--budget 52` 覆盖。Go 软目标不限制进程 RSS。夹具仍使用 standard 配置。软预算会影响历史读数上限和报表分辨率，不能视作完整 lite 档，也不能将跨档响应差异直接归因于传输。
 - 最后一档业务退出后，`tests/router-transport-size.go` 在客机私有 Unix socket 上生成已知长度的 ASCII JSON。先核对客机直接读取字节数，再对 LuCI 和认证 ubus 解包结果逐字节比对。首次失败即停止该客机的定长对照并返回非零。该对照仅测传输，不计入业务请求。结构化 JSON 的转义和封装开销不同，不能据此推导任意响应的精确字节上限。
 
 ## 只读分块协议
@@ -28,6 +30,33 @@ python3 tests/router-transport.py --inject --current .work/vm/upgrade4.apk
 每块最多 320 KiB，切分时退至 UTF-8 边界。插件关闭外层 HTML 转义，合法 JSON 作为 JSON 字符串再次编码时最长约为两倍，加上游标仍小于 800 KiB。最多 7 块，共 2 MiB。原生结构化 ubus 输出还存在逐元素的 blobmsg 开销，因此超过 48 KiB 时返回 `response_limit`，读取较大集合请用 request。管理操作没有续读入口，字符串响应超过单块上限也返回 `response_limit`，不可自动重试，须先核实执行状态。
 
 插件只缓存首次查询尚未发送的原始字节。每个游标包含 128 位独立随机量，文件名由游标和 rpcd 提供的会话标识共同摘要生成。目录锁串行保护配额检查、过期回收和单次消费，成功续读时改名或删除。同一运行目录最多保留 3 个未完成快照，每个文件权限为 0600。令牌自首次写入起 20 秒失效，续读不延长有效期。放弃读取的文件在过期后再次访问或下一次新建快照时清理，空闲时可能留在运行目录中。没有新增监听端口。
+
+## J14 实测与复核
+
+`tests/router-transport-checks.py` 无需客机。它会拒绝只含设备键的响应、缺失或错配的独立曲线、错误覆盖与合计、进程缺失或重启、过低可用内存和 OOM 记录。
+
+每档内存先运行一次真实守护程序，客机命令行查询与 LuCI 状态读取并发进行。要求采样和 WAN 覆盖推进至少 10 秒，按 jobId 核对备份成功与持久化状态，经 procd 停止并重新启动后确认 PID 改变，固定时间窗的字节数、覆盖与保存时间符合预期。两次实测保存均为 4096 字节，重启前后对应窗口均覆盖 10 秒，下载 0、上传 556 字节。这是隔离客机的短时采样与重启检查，未模拟 500 台实际终端持续采集。
+
+之后才接入合成数据。每组固定绝对小时窗口，设备清单核对名称、双栈地址、成员、在线状态与首台设备档案。仪表盘检查排行、覆盖、WAN 与接口合计、曲线连续性及双向字节和。分族与终端合计允许边界帧独立取整，每方向容差为 2 × (设备数 + 2) 字节。分析报告检查 UTC 区间、占比、覆盖、平均值，以及 WAN 和所选设备各自的独立曲线与汇总。500 台时还并发启动两个客机命令行查询，分别核对仪表盘与设备清单返回 500 个设备键。
+
+本次用中间包注入 `202e230` 程序与控制器。两档内存各通过 36 次业务读取和 24 次逐字节对照，监测期间未见 OOM 或必要进程重启。下表取自合成业务阶段，单位为 KiB。
+
+| 客机 MiB | 设备数 | preview 峰值 | 最低可用内存 |
+|---:|---:|---:|---:|
+| 128 | 10 | 16972 | 27520 |
+| 128 | 80 | 25616 | 14436 |
+| 128 | 200 | 27844 | 4212 |
+| 128 | 500 | 26192 | 4548 |
+| 256 | 10 | 17916 | 126232 |
+| 256 | 80 | 34064 | 112072 |
+| 256 | 200 | 47672 | 96224 |
+| 256 | 500 | 47224 | 93688 |
+
+### 双 HTTP 连接对照未通过
+
+单独运行 `python3 tests/router-transport-http.py`，使用相同镜像和中间包，注入当前程序与控制器，启动一台 128 MiB 客机。通过同一宿主回环转发端口进行四轮并发读取，每轮先同时请求仪表盘和系统状态，再同时请求两份客机内的静态文件，最后串行复查。若任一并发请求失败，脚本以非零状态退出。
+
+本次 LuCI 和静态文件各 8 次请求，各失败 4 次。LuCI 发生两次连接重置和两次断管，静态文件发生四次连接重置。随后三次串行读取均成功，守护程序 PID 不变，未见 OOM。静态路径不经过 WRTFlow，仍可复现该故障，现有证据不能区分转发、客机网络栈与 HTTP 服务等因素。前述命令行与 LuCI 混合读取、双命令行读取的成功不代表双 HTTP 连接通过。
 
 ## J12 注入实测
 
