@@ -85,7 +85,7 @@ type alertJob struct {
 
 func (a *alertEngine) enqueue(kind, msg string) bool {
 	select {
-	case a.queue <- alertJob{a.generation, kind, msg}:
+	case a.queue <- alertJob{a.delivery, kind, msg}:
 		return true
 	default:
 		a.Dropped++
@@ -116,61 +116,84 @@ func (a *alertEngine) deliver(ctx context.Context, r *Runtime, senders map[strin
 		}
 		timer.Stop()
 		a.Lock()
-		channels, gen := a.cfg.Channels, a.generation
-		a.Unlock()
-		for _, ch := range channels {
-			if !ch.Enabled {
-				continue
-			}
-			var lines []string
-			size := 0
-			for _, j := range batch {
-				if j.gen == gen && (j.kind == "" || j.kind == ch.Kind) {
-					if size+len(j.msg) > 3600 {
-						lines = append(lines, "更多告警请查看 WRTFlow")
-						break
-					}
-					lines = append(lines, j.msg)
-					size += len(j.msg) + 1
-				}
-			}
-			if len(lines) == 0 {
-				continue
-			}
-			for attempt := 0; attempt < 2; attempt++ {
-				a.Lock()
-				current := gen == a.generation
-				a.Unlock()
-				if !current {
-					break
-				}
-				call, cancel := context.WithTimeout(ctx, 8*time.Second)
-				ok, retry := senders[ch.Kind](call, ch, strings.Join(lines, "\n"))
-				cancel()
-				if ctx.Err() != nil {
-					return
-				}
-				if !ok && retry && attempt == 0 {
-					select {
-					case <-ctx.Done():
-						return
-					case <-time.After(time.Second):
-					}
-					continue
-				}
-				a.Lock()
-				if ok {
-					a.Sent++
-				} else {
-					a.Failed++
-				}
-				a.publish(r)
-				a.Unlock()
-				break
+		gen := a.delivery
+		current := batch[:0]
+		for _, job := range batch {
+			if job.gen == gen {
+				current = append(current, job)
+			} else {
+				a.Dropped++
 			}
 		}
+		channels := a.cfg.Channels
+		sending, cancel := context.WithCancel(ctx)
+		a.stopBatch = cancel
+		a.Unlock()
+		completed := a.sendBatch(sending, r, senders, channels, current)
+		cancel()
+		a.Lock()
+		if !completed {
+			a.Dropped += uint64(len(current))
+		}
+		a.stopBatch = nil
+		a.Unlock()
 	}
 }
+
+// Apply cancels this context before replacing delivery destinations.
+func (a *alertEngine) sendBatch(ctx context.Context, r *Runtime, senders map[string]alertSender, channels []alertChannel, batch []alertJob) bool {
+	for _, ch := range channels {
+		if !ch.Enabled {
+			continue
+		}
+		var lines []string
+		size := 0
+		for _, j := range batch {
+			if j.kind != "" && j.kind != ch.Kind {
+				continue
+			}
+			if size+len(j.msg) > 3600 {
+				lines = append(lines, "更多告警请查看 WRTFlow")
+				break
+			}
+			lines = append(lines, j.msg)
+			size += len(j.msg) + 1
+		}
+		if len(lines) == 0 {
+			continue
+		}
+		for attempt := 0; attempt < 2; attempt++ {
+			if ctx.Err() != nil {
+				return false
+			}
+			call, cancel := context.WithTimeout(ctx, 8*time.Second)
+			ok, retry := senders[ch.Kind](call, ch, strings.Join(lines, "\n"))
+			cancel()
+			if ctx.Err() != nil {
+				return false
+			}
+			if !ok && retry && attempt == 0 {
+				select {
+				case <-ctx.Done():
+					return false
+				case <-time.After(time.Second):
+				}
+				continue
+			}
+			a.Lock()
+			if ok {
+				a.Sent++
+			} else {
+				a.Failed++
+			}
+			a.publish(r)
+			a.Unlock()
+			break
+		}
+	}
+	return true
+}
+
 func alertRequest(ctx context.Context, c alertChannel, msg string) *http.Request {
 	endpoint := c.URL
 	body := map[string]string{"message": msg}

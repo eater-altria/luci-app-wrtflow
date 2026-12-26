@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"math/big"
 	"time"
 )
 
@@ -96,13 +97,47 @@ type alertEval struct {
 	cache   map[alertSpan]alertBin
 }
 
-func (e *alertEval) bin(key string, start, end int64) alertBin {
-	span := alertSpan{key, start, end}
-	if v, ok := e.cache[span]; ok {
-		return v
+// Each interval walks the history once, regardless of the number of targets.
+func (e *alertEval) aggregate(rules []alertRule) {
+	t := e.t.Unix()
+	windows := map[[2]int64]map[string]bool{}
+	for _, q := range rules {
+		if _, ok := e.meters[q.Target]; !ok {
+			e.meters[q.Target] = alertMembers(q.Target, e.devices)
+		}
+		add := func(lo, hi int64) {
+			w := [2]int64{lo, hi}
+			if windows[w] == nil {
+				windows[w] = map[string]bool{}
+			}
+			windows[w][q.Target] = true
+		}
+		for _, c := range q.Conditions {
+			switch c.Metric {
+			case "bytes":
+				add(alertStart(e.t, c.Window), t)
+			case "deviation":
+				add(t-7200, t-3600)
+				add(t-3600, t)
+			}
+		}
 	}
-	var v alertBin
-	if e.h != nil {
+	for w, targets := range windows {
+		e.aggregateWindow(targets, w[0], w[1])
+	}
+}
+func (e *alertEval) aggregateWindow(targets map[string]bool, start, end int64) {
+	byKey := map[string][]*alertBin{}
+	bins := map[string]*alertBin{}
+	for target := range targets {
+		v := new(alertBin)
+		bins[target] = v
+		for k := range e.meters[target].keys {
+			byKey[k] = append(byKey[k], v)
+		}
+	}
+	var coverage int64
+	if e.h != nil && len(byKey) > 0 {
 		for _, tier := range e.h.tiers {
 			for i := len(tier) - 1; i >= 0; i-- {
 				f := tier[i]
@@ -110,16 +145,57 @@ func (e *alertEval) bin(key string, start, end int64) alertBin {
 					break
 				}
 				if i%128 == 0 && e.ctx.Err() != nil {
-					return alertBin{}
+					return
 				}
-				b, n := e.meters[key].sum(f, start, end)
-				v.b.add(b)
-				v.seconds += n
+				lo, hi := max(start, f.Start), min(end, f.End)
+				if lo >= hi {
+					continue
+				}
+				if f.Clients {
+					coverage += hi - lo
+				}
+				for _, v := range f.Values {
+					dest := byKey[v.Key]
+					if len(dest) == 0 || !f.Clients && v.Key != "wan" {
+						continue
+					}
+					b := v.Bytes.part(lo-f.Start, hi-f.Start, f.End-f.Start)
+					for _, bin := range dest {
+						bin.b.add(b)
+						if v.Key == "wan" {
+							bin.seconds += hi - lo
+						}
+					}
+				}
 			}
 		}
 	}
-	e.cache[span] = v
-	return v
+	for target, bin := range bins {
+		m := e.meters[target]
+		if !m.wan && len(m.keys) > 0 {
+			bin.seconds = coverage
+		}
+		e.cache[alertSpan{target, start, end}] = *bin
+	}
+}
+func (e *alertEval) bin(key string, start, end int64) alertBin {
+	span := alertSpan{key, start, end}
+	if _, ok := e.cache[span]; !ok {
+		e.aggregateWindow(map[string]bool{key: true}, start, end)
+	}
+	return e.cache[span]
+}
+
+// Keep integer byte and coverage products exact until the final percentage.
+func alertWeighted(b Bytes, dir string, seconds int64) *big.Int {
+	n := new(big.Int)
+	if dir != "up" {
+		n.SetUint64(b.Down)
+	}
+	if dir != "down" {
+		n.Add(n, new(big.Int).SetUint64(b.Up))
+	}
+	return n.Mul(n, big.NewInt(seconds))
 }
 func (e *alertEval) value(key string, c alertCondition) (float64, bool) {
 	m, ok := e.meters[key]
@@ -133,7 +209,7 @@ func (e *alertEval) value(key string, c alertCondition) (float64, bool) {
 		return float64(m.offline), m.offline >= 0
 	case "rate":
 		s := e.sample
-		if !s.Valid || s.Seconds <= 0 || t-s.End > 30 {
+		if !s.Valid || s.Seconds <= 0 || s.End > t || t-s.End > 30 {
 			return 0, false
 		}
 		b, n := m.sum(s.Frame, s.Start, s.End)
@@ -143,11 +219,14 @@ func (e *alertEval) value(key string, c alertCondition) (float64, bool) {
 		return alertAmount(v.b, c.Direction), v.seconds > 0
 	case "deviation":
 		v, p := e.bin(key, t-3600, t), e.bin(key, t-7200, t-3600)
-		base := alertAmount(p.b, c.Direction)
-		if v.seconds < 3240 || p.seconds < 3240 || base == 0 {
+		base := alertWeighted(p.b, c.Direction, v.seconds)
+		if v.seconds < 3240 || p.seconds < 3240 || base.Sign() == 0 {
 			return 0, false
 		}
-		return 100 * (alertAmount(v.b, c.Direction)*float64(p.seconds)/(base*float64(v.seconds)) - 1), true
+		delta := alertWeighted(v.b, c.Direction, p.seconds)
+		delta.Sub(delta, base).Mul(delta, big.NewInt(100))
+		pct, _ := new(big.Rat).SetFrac(delta, base).Float64()
+		return pct, true
 	default:
 		v, ok := e.signals[c.Metric]
 		return v, ok
@@ -200,6 +279,18 @@ func (a *alertEngine) step(r *Runtime, q alertRule, t int64, yes, known bool) {
 	}
 	a.States[q.ID] = s
 }
+
+// Check both before expensive aggregation and at commit, since a parallel
+// evaluation may have consumed this observation while we were unlocked.
+func (s alertState) duplicate(slow bool, t int64, sample Sample) bool {
+	if t < s.Seen {
+		return false
+	}
+	if slow {
+		return s.Seen > 0 && t-s.Seen < 60
+	}
+	return sample.Valid && sample.End > 0 && sample.End <= t && s.SampleEnd >= sample.End
+}
 func (a *alertEngine) evaluate(ctx context.Context, r *Runtime, s Sample, slow bool) {
 	a.Lock()
 	cfg, gen := a.cfg, a.generation
@@ -210,6 +301,9 @@ func (a *alertEngine) evaluate(ctx context.Context, r *Runtime, s Sample, slow b
 			continue
 		}
 		if q.slow == slow {
+			if a.States[q.ID].duplicate(slow, t, s) {
+				continue
+			}
 			rules = append(rules, q)
 		} else if !slow && (t >= a.next || t+60 < a.next) {
 			a.next = t + 60
@@ -226,6 +320,7 @@ func (a *alertEngine) evaluate(ctx context.Context, r *Runtime, s Sample, slow b
 	e := alertEval{ctx: ctx, t: time.Unix(t, 0).In(cfg.loc), signals: r.Signals(), devices: r.Devices(), sample: s, meters: map[string]alertMeter{}, cache: map[alertSpan]alertBin{}}
 	if slow {
 		e.h = r.History()
+		e.aggregate(rules)
 	}
 	for _, q := range rules {
 		yes, known := e.match(q)
@@ -234,7 +329,16 @@ func (a *alertEngine) evaluate(ctx context.Context, r *Runtime, s Sample, slow b
 			a.Unlock()
 			return
 		}
-		wasActive := a.States[q.ID].Active
+		state := a.States[q.ID]
+		if state.duplicate(slow, t, s) {
+			a.Unlock()
+			continue
+		}
+		if !slow && s.Valid && s.End > 0 && s.End <= t {
+			state.SampleEnd = s.End
+			a.States[q.ID] = state
+		}
+		wasActive := state.Active
 		a.step(r, q, t, yes, known)
 		if wasActive != a.States[q.ID].Active {
 			a.publish(r)

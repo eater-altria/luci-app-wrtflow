@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"regexp"
 	"slices"
 	"strings"
@@ -125,13 +126,15 @@ func validateAlerts(raw json.RawMessage) (any, error) {
 func alertLevel(v string) bool { return v == "warning" || v == "info" || v == "critical" }
 
 type alertState struct {
-	Active bool  `json:"active"`
-	Ack    bool  `json:"ack"`
-	Since  int64 `json:"since"`
-	Hits   int   `json:"hits"`
-	Last   int64 `json:"last"`
-	Mute   int64 `json:"mute"`
-	Seen   int64 `json:"seen"`
+	Active    bool  `json:"active"`
+	Ack       bool  `json:"ack"`
+	Since     int64 `json:"since"`
+	Hits      int   `json:"hits"`
+	Last      int64 `json:"last"`
+	Mute      int64 `json:"mute"`
+	Seen      int64 `json:"seen"`
+	SampleEnd int64 `json:"sampleEnd,omitempty"`
+	Opened    bool  `json:"opened,omitempty"`
 }
 type alertEntry struct {
 	At         int64  `json:"at"`
@@ -141,6 +144,7 @@ type alertEntry struct {
 	Kind       string `json:"kind"`
 	Message    string `json:"message"`
 	Suppressed bool   `json:"suppressed"`
+	Dropped    bool   `json:"dropped,omitempty"`
 }
 type alertSnapshot struct {
 	States  map[string]alertState `json:"states"`
@@ -156,6 +160,8 @@ type alertEngine struct {
 	runtime    *Runtime
 	cfg        alertConfig
 	generation uint64
+	delivery   uint64
+	stopBatch  context.CancelFunc
 	next       int64
 	work       chan struct{}
 	queue      chan alertJob
@@ -168,10 +174,46 @@ func init() {
 		return Module{Validate: validateAlerts, Apply: a.apply, Sample: a.sample, Event: a.event, Read: a.read, Write: a.write, Run: a.run, Snapshot: a.snapshot, Restore: a.restore}
 	})
 }
+
+// Configuration arrays may be reordered or padded with disabled channels
+// by the editor. Only a change to an enabled destination invalidates jobs.
+func sameAlertDestinations(a, b []alertChannel) bool {
+	for _, ch := range a {
+		if ch.Enabled && !slices.Contains(b, ch) {
+			return false
+		}
+	}
+	for _, ch := range b {
+		if ch.Enabled && !slices.Contains(a, ch) {
+			return false
+		}
+	}
+	return true
+}
 func (a *alertEngine) apply(r *Runtime, v any) {
 	a.Lock()
 	defer a.Unlock()
 	c := v.(alertConfig)
+	sameChannels := sameAlertDestinations(a.cfg.Channels, c.Channels)
+	if a.generation != 0 && sameChannels && a.cfg.Zone == c.Zone && a.cfg.Quiet == c.Quiet && reflect.DeepEqual(a.cfg.Rules, c.Rules) {
+		a.cfg = c
+		return
+	}
+	if !sameChannels {
+		a.delivery++
+		if a.stopBatch != nil {
+			a.stopBatch()
+		}
+	drain:
+		for {
+			select {
+			case <-a.queue:
+				a.Dropped++
+			default:
+				break drain
+			}
+		}
+	}
 	states := map[string]alertState{}
 	for _, q := range c.Rules {
 		if !q.Enabled {
@@ -180,7 +222,12 @@ func (a *alertEngine) apply(r *Runtime, v any) {
 		if a.generation == 0 || slices.ContainsFunc(a.cfg.Rules, func(old alertRule) bool {
 			return old.ID == q.ID && old.Target == q.Target && old.Any == q.Any && old.Count == q.Count && old.Duration == q.Duration && slices.Equal(old.Conditions, q.Conditions)
 		}) {
-			states[q.ID] = a.States[q.ID]
+			state := a.States[q.ID]
+			if !sameChannels && a.generation != 0 {
+				state.Opened = false
+				state.Last = 0
+			}
+			states[q.ID] = state
 		} else {
 			states[q.ID] = alertState{}
 		}
@@ -221,7 +268,7 @@ func (a *alertEngine) restore(raw json.RawMessage) error {
 	}
 	v.Active = 0
 	for id, s := range v.States {
-		if !alertID.MatchString(id) || s.Hits < 0 || s.Hits > 720 || s.Mute < 0 || s.Last < 0 || s.Seen < 0 || s.Since < 0 || s.Ack && !s.Active {
+		if !alertID.MatchString(id) || s.Hits < 0 || s.Hits > 720 || s.SampleEnd < 0 || s.Opened && !s.Active || s.Mute < 0 || s.Last < 0 || s.Seen < 0 || s.Since < 0 || s.Ack && !s.Active {
 			return errInvalid
 		}
 		if s.Active {
@@ -339,26 +386,30 @@ func (c alertConfig) quiet(t int64) bool {
 }
 func (a *alertEngine) record(r *Runtime, q alertRule, key string, t int64, s *alertState, recovery bool) {
 	kind, label := "open", "触发"
-	muted := s.Mute > t || a.cfg.quiet(t)
+	muted := s.Mute > t || a.cfg.quiet(t) || !slices.ContainsFunc(a.cfg.Channels, func(c alertChannel) bool { return c.Enabled })
 	if recovery {
 		kind, label = "recover", "恢复"
-		muted = muted || s.Last < s.Since
+		muted = muted || !s.Opened
 	} else {
-		muted = muted || s.Last > 0 && t-s.Last < q.Cooldown
-		if !muted {
+		muted = muted || s.Last > 0 && t >= s.Last && t-s.Last < q.Cooldown
+	}
+	s.Opened = false
+	msg := fmt.Sprintf("%s · %s", q.Name, label)
+	e := alertEntry{At: t, ID: q.ID, Key: key, Level: q.Level, Kind: kind, Message: msg, Suppressed: muted}
+	if !muted {
+		if !a.enqueue("", q.Level+" · "+msg+" · "+key) {
+			e.Dropped = true
+			e.Suppressed = true
+		} else if !recovery {
 			s.Last = t
+			s.Opened = !q.pulse
 		}
 	}
-	msg := fmt.Sprintf("%s · %s", q.Name, label)
-	e := alertEntry{t, q.ID, key, q.Level, kind, msg, muted}
 	if len(a.Alerts) >= 256 {
 		a.Alerts = a.Alerts[1:]
 	}
 	a.Alerts = append(a.Alerts, e)
 	r.Emit("alert."+kind, key, msg, q.Level)
-	if !muted && slices.ContainsFunc(a.cfg.Channels, func(c alertChannel) bool { return c.Enabled }) {
-		a.enqueue("", q.Level+" · "+msg+" · "+key)
-	}
 }
 func (a *alertEngine) event(r *Runtime, e Event) {
 	if e.Kind != "device.new" && e.Kind != "wan.ip" {
