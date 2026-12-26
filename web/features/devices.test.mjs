@@ -462,6 +462,68 @@ test('devices shell integration', async (t) => {
         await page.keyboard.press('Space')
       }
     })
+    await t.test('merged chart supports keyboard, touch, missing bins and a short last bin', async () => {
+      const touch = await browser.newPage({
+        offline: true,
+        hasTouch: true,
+        isMobile: true,
+        timezoneId: 'UTC',
+        viewport: { width: 320, height: 760 }
+      })
+      try {
+        await touch.setContent(
+          '<meta name="viewport" content="width=device-width,initial-scale=1"><main class="container"></main>'
+        )
+        for (const path of ['web/style.css', 'web/features/devices.css']) await touch.addStyleTag({ path })
+        await touch.addScriptTag({ content: src })
+        await touch.evaluate(
+          (d) => {
+            const series = (window.curveValues = Array(49).fill(20))
+            series[0] = 0
+            series[1] = null
+            series[48] = 77
+            ui.mount(document.querySelector('main'), {
+              target: d.key,
+              from: 100,
+              to: 197,
+              refresh: (f) => {
+                window.poll = f
+              },
+              read: async () => ({ device: d, series, periods: { selected: {} } })
+            })
+          },
+          await page.evaluate(() => device)
+        )
+        const slider = touch.getByRole('slider')
+        assert.equal(await slider.count(), 1)
+        const output = touch.locator('figure output')
+        await slider.press('Home')
+        assert.match(await output.innerText(), /00:01:40.*00:01:42.*0 B\/s/s)
+        await slider.press('ArrowRight')
+        assert.match(await output.innerText(), /00:01:42.*00:01:44.*无采样/s)
+        assert.match(await slider.getAttribute('aria-valuetext'), /无采样/)
+        await touch.evaluate(() => poll())
+        assert.ok(await slider.evaluate((el) => document.activeElement === el && el.value === '1'))
+        await slider.press('End')
+        assert.match(await output.innerText(), /00:03:16.*00:03:17.*77 B\/s/s)
+        await touch.locator('.dv-bars').tap()
+        assert.equal(await slider.inputValue(), '24')
+        await slider.press('Home')
+        const box = await slider.boundingBox()
+        await touch.touchscreen.tap(box.x + box.width / 2, box.y + box.height / 2)
+        assert.equal(await slider.inputValue(), '24')
+        assert.match(await output.innerText(), /20 B\/s/)
+        assert.equal(await touch.evaluate(() => document.documentElement.scrollWidth), 320)
+        await touch.evaluate(async () => {
+          curveValues.fill(null)
+          await poll()
+        })
+        assert.equal(await slider.count(), 0)
+        assert.match(await touch.innerText('.dv-content'), /无合并速率数据/)
+      } finally {
+        await touch.close()
+      }
+    })
     const shell = process.env.WRTFLOW_WEB || 'web'
     if (existsSync(shell + '/host.js')) {
       await t.test('host lifecycle and application device mapping', async () => {
