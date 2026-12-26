@@ -21,14 +21,15 @@ async function open(
   width = 1440,
   { clock = now, events, recent } = {}
 ) {
-  const p = await browser.newPage({
+  const context = await browser.newContext({
     viewport: { width, height: 720 },
     colorScheme: scheme,
     timezoneId: 'America/New_York',
     locale: 'zh-CN',
     reducedMotion: 'reduce'
   })
-  t.after(() => p.close())
+  t.after(() => context.close())
+  const p = await context.newPage()
   p.setDefaultTimeout(3000)
   if (clock !== now) await p.clock.setFixedTime(new Date(clock * 1000))
   let fail = !recent
@@ -36,7 +37,7 @@ async function open(
   const errors = []
   p.on('pageerror', (e) => errors.push(e.message))
   t.after(() => assert.deepEqual(errors, []))
-  await p.route('**/*', async (r) => {
+  await context.route('**/*', async (r) => {
     const u = new URL(r.request().url())
     if (u.origin !== 'http://localhost') return r.abort()
     if (u.pathname === '/') return r.fulfill({ contentType: 'text/html', body: html })
@@ -396,4 +397,87 @@ test('full history and recent event windows remain independent', async (t) => {
   assert.equal(rows.length, 32)
   assert.match(rows[0], /recent-31$/)
   assert.match(rows.at(-1), /recent-0$/)
+})
+
+async function pausedTabs(t, scheme) {
+  const { p } = await open(t, 'overview', scheme, 320)
+  await p.click('#pause')
+  const b = await p.context().newPage()
+  b.setDefaultTimeout(3000)
+  await b.setViewportSize({ width: 1280, height: 800 })
+  await b.goto('http://localhost/#overview')
+  await b.waitForSelector('#dashboard[aria-busy=false]')
+  await b.click('#pause')
+  await b.click('.sidebar [data-action=preferences]')
+  return { p, b }
+}
+
+for (const [dialog, opener, note, focus] of [
+  ['about', '.mobile-info', '#help', '#help a'],
+  ['dates', '#calendar', '#date-note', '#from'],
+  ['download', '.export', '#export-info', '[data-save=svg]']
+])
+  for (const scheme of ['light', 'dark'])
+    test('paused tabs sync open ' + dialog + ' in ' + scheme, async (t) => {
+      const { p, b } = await pausedTabs(t, scheme)
+      const unit = await p.textContent('#unit')
+      await p.click(opener)
+      if (dialog === 'about')
+        await p.waitForFunction(() => document.querySelector('#help').innerText.includes('采样间隔 7 秒'))
+      if (dialog === 'dates') {
+        await p.fill('#from', '2026-03-08T02:10:13')
+        await p.click('#date-form [type=submit]')
+        assert.ok(await p.isVisible('#invalid'))
+      }
+      await p.focus(focus)
+      const requests = []
+      p.on('request', (r) => requests.push(new URL(r.url()).pathname))
+      await b.selectOption('[data-option=dateOrder]', 'dmy')
+      await b.check('[data-option=binary]')
+      await b.check('[data-option=bits]')
+      await b.check('[data-option=hour12]')
+      await p.waitForFunction(() => document.querySelector('#period').textContent.includes('下午'))
+      assert.ok(await p.isVisible('#' + dialog))
+      assert.match(
+        await p.innerText(note),
+        dialog === 'download'
+          ? /08\/03\/2026 下午02:27:42 至 08\/03\/2026 下午02:37:42/
+          : /07\/01\/2026 下午01:37:42/
+      )
+      assert.ok(await p.locator(focus).evaluate((el) => el === document.activeElement))
+      assert.ok(
+        await p
+          .locator('#' + dialog)
+          .evaluate((el) => el.scrollWidth <= el.clientWidth && document.body.scrollWidth <= innerWidth)
+      )
+      assert.deepEqual(requests, [])
+      if (dialog === 'dates') {
+        assert.equal(await p.inputValue('#from'), '2026-03-08T02:10:13')
+        assert.equal(await p.inputValue('#to'), '2026-03-08T14:37:42')
+        assert.ok(await p.isVisible('#invalid'))
+      } else if (dialog === 'about') {
+        assert.match(await p.innerText(note), /采样间隔 7 秒/)
+        assert.match(await p.innerText(note), /保存间隔 19 分钟/)
+        assert.match(await p.innerText(note), /MiB/)
+      } else {
+        assert.notEqual(await p.textContent('#unit'), unit)
+        const [file] = await Promise.all([p.waitForEvent('download'), p.click(focus)])
+        const svg = await readFile(await file.path(), 'utf8')
+        assert.ok(svg.includes('流量趋势 · ' + unit))
+      }
+    })
+
+test('privacy revokes open export but keeps an already masked snapshot on clock changes', async (t) => {
+  const { p, b } = await pausedTabs(t, 'dark')
+  await p.click('.export')
+  await b.check('[data-option=privacy]')
+  await p.waitForSelector('#download', { state: 'hidden' })
+  assert.equal(await p.textContent('#export-info'), '')
+  await p.click('.export')
+  await b.check('[data-option=hour12]')
+  await p.waitForFunction(() => document.querySelector('#period').textContent.includes('下午'))
+  assert.ok(await p.isVisible('#download'))
+  assert.match(await p.innerText('#export-info'), /下午.*身份信息已隐藏/)
+  await b.uncheck('[data-option=privacy]')
+  await p.waitForSelector('#download', { state: 'hidden' })
 })

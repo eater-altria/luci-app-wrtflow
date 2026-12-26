@@ -87,7 +87,7 @@ function expireSession() {
   })
   host.dispose()
   extension.dispose()
-  data = historyEvents = exportData = exportSvg = null
+  data = historyEvents = exportData = exportSvg = helpSnapshot = null
   renderChart(null, s)
   for (const dialog of document.querySelectorAll('dialog')) dialog.close()
   for (const id of ['feature', 'detail', 'notice', 'toast', 'dashboard', 'skeleton']) {
@@ -725,12 +725,15 @@ function dateDialog() {
   const now = currentTime()
   const [a, b] = (s.paused && s.bounds) || datesFor(s.range, now, s.custom)
   fillDates(a < 0 ? now + a : a, b || now)
+  renderDateNote()
+  $('dates').showModal()
+}
+function renderDateNote() {
   $('date-note').textContent =
     '按浏览器本地时间查询，最长 ' +
     spanLabel() +
     '。' +
     (data?.first ? '最早记录为 ' + stamp(data.first, 'display') + '。' : '')
-  $('dates').showModal()
 }
 function readLocal(field) {
   const original = Number(field.dataset.seconds)
@@ -796,19 +799,23 @@ function canExport() {
   )
 }
 
+function renderExportInfo() {
+  $('export-info').textContent =
+    title(s, exportData) +
+    '，' +
+    stamp(exportData.from, 'display') +
+    ' 至 ' +
+    stamp(exportData.to, 'display') +
+    '。流量按字节导出。' +
+    (s.privacy ? '身份信息已隐藏。' : '')
+}
+
 function exportDialog() {
   if (!canExport()) return
   exportVersion = confirmedVersion
   exportSvg = exportPlot()
   exportData = displayData(s, data)
-  $('export-info').textContent =
-    title(s, exportData) +
-    '，' +
-    stamp(data.from, 'display') +
-    ' 至 ' +
-    stamp(data.to, 'display') +
-    '。流量按字节导出。' +
-    (s.privacy ? '身份信息已隐藏。' : '')
+  renderExportInfo()
   for (const b of $('download').querySelectorAll('[data-save]')) {
     b.disabled =
       b.dataset.save === 'svg'
@@ -963,6 +970,35 @@ function displayControls() {
       .join('')
   $('settings-options').querySelector('[data-option=dateOrder]').value = s.dateOrder
 }
+let helpSnapshot = null
+$('about').addEventListener('close', () => {
+  if (!$('about').open) helpSnapshot = null
+})
+
+function setHelp(info) {
+  const base = data || {}
+  const status = info?.status || {}
+  helpSnapshot = {
+    first: base.first,
+    saved: base.saved,
+    diskBytes: base.diskBytes,
+    diskLimit: base.diskLimit,
+    days: status.days ?? base.days,
+    relays: s.privacy ? [] : (status.relays ?? base.relays),
+    ignoredRelays: status.ignoredRelays ?? base.ignoredRelays,
+    interval: info?.interval,
+    saveMinutes: info?.saveMinutes,
+    private: s.privacy
+  }
+  renderHelp()
+}
+
+function renderHelp() {
+  const focused = $('help').contains(document.activeElement)
+  help(helpSnapshot)
+  if (focused) $('help').querySelector('a')?.focus({ preventScroll: true })
+}
+
 function refreshDisplay(previousPrivacy = s.privacy) {
   applyDisplay(s)
   if (previousPrivacy !== s.privacy) {
@@ -977,9 +1013,13 @@ function refreshDisplay(previousPrivacy = s.privacy) {
   if (s.privacy) {
     s.filter = $('search').value = ''
     $('toast').hidden = true
-    for (const id of ['events', 'download', 'about']) $(id).close()
-    exportData = exportSvg = null
-    for (const id of ['event-list', 'export-info', 'help', 'toast']) $(id).replaceChildren()
+    $('events').close()
+    for (const id of ['event-list', 'toast']) $(id).replaceChildren()
+    if (!previousPrivacy) {
+      $('about').close()
+      helpSnapshot = null
+      $('help').replaceChildren()
+    }
     // Hidden plots have zero width, so a resize-based redraw cannot clear them.
     renderChart(null, s)
     if (s.external) {
@@ -994,6 +1034,10 @@ function refreshDisplay(previousPrivacy = s.privacy) {
       $('overview-cards')._html = null
     }
   }
+  // Reformat open dialogs without resetting edits or taking a new export snapshot.
+  if ($('dates').open) renderDateNote()
+  if ($('about').open && helpSnapshot) renderHelp()
+  if ($('download').open && exportData) renderExportInfo()
   render()
   if (s.external) load(false)
   else if (s.view === 'devices' && data?.target === s.target && modules[s.view]) {
@@ -1116,27 +1160,14 @@ const actions = {
   dates: dateDialog,
   about: () => {
     const dialog = $('about')
-    const renderHelp = (info) => {
-      const base = displayData(s, data) || {}
-      const status = info?.status || {}
-      help({
-        ...base,
-        days: status.days ?? base.days,
-        relays: s.privacy ? [] : status.relays ?? base.relays,
-        ignoredRelays: status.ignoredRelays ?? base.ignoredRelays,
-        interval: info?.interval,
-        saveMinutes: info?.saveMinutes,
-        private: s.privacy
-      })
-    }
-    renderHelp(s.info)
+    setHelp(s.info)
     dialog.showModal()
     if (s.info) return
     const request = new AbortController()
     dialog.addEventListener('close', () => request.abort(), { once: true })
     readAPI('system.status', {}, request.signal)
       .then((info) => {
-        if (!request.signal.aborted && dialog.open) renderHelp(info)
+        if (!request.signal.aborted && dialog.open) setHelp(info)
       })
       .catch((err) => {
         if (err.message === 'session') expireSession()
