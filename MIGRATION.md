@@ -30,28 +30,59 @@ fi
 
 1. 记录原版本、服务是否自启、是否正在运行、时区、历史和备份路径。保留一段已结束且仍在保留期内的记录，记下起止 Unix 秒、上下行字节和覆盖秒数。选择同一个 WAN 或设备口径，便于之后对账。
 2. 已运行 2.x 时，在 **系统设置 → 备份与恢复** 点 **立即备份**，等对应任务成功，记录文件名、时间和大小。另存可信副本。若当前服务已经故障，不要为此反复启动，先保全现场。
-3. 通过 SSH 检查路径和服务。未设置 `history` 时采用默认值。若历史位于外接盘，先按第 5 节核对实际挂载。
+3. 通过 SSH 检查路径和服务。先从已核实的部署记录或原配置确认历史根目录，外接盘还要按第 5 节核对实际卷。将下面的 `EXPECTED` 改为该绝对路径。只有确认 `main` 节没有 `history` 项且原实例确实使用默认目录，才可按缺省值填写 `/usr/lib/wrtflow`。无法独立确认时停止操作。
+
+下方查询中，停用的服务或未配置的可选项（如 `mount`）可能没有输出。下面的函数仅在当前 Shell 有效。第 2、6 节都要用到，重新登录后需重新核实并执行此段。函数先检查 UCI 节类型和完整输出，再区分缺省与读取失败。任一检查失败时不要继续，也不要手工给 `H` 赋默认值。
+
+```sh
+EXPECTED='替换为已核实的历史根目录'
+checked_history() (
+    set -eu
+    kind="$(uci -q get wrtflow.main)"
+    test "$kind" = monitor
+    section="$(uci -q show wrtflow.main)"
+    count="$(printf '%s\n' "$section" | awk '
+        NR == 1 && $0 != "wrtflow.main=monitor" {exit 1}
+        /^wrtflow[.]main[.]history=/ {n++}
+        END {print n+0}')"
+    case "$count" in
+        1) path="$(uci -q get wrtflow.main.history)" ;;
+        0) path="/usr/lib/wrtflow" ;;
+        *) exit 1 ;;
+    esac
+    case "$path" in
+        /mnt/*/wrtflow|/mnt/wrtflow|/usr/lib/*/wrtflow|/usr/lib/wrtflow|/etc/*/wrtflow|/etc/wrtflow|/tmp/*/wrtflow|/tmp/wrtflow) ;;
+        *) exit 1 ;;
+    esac
+    test "$path" = "$EXPECTED"
+    test "$(cd "$path" && pwd -P)" = "$path"
+    printf '%s\n' "$path"
+)
+```
 
 ```sh
 /etc/init.d/wrtflow enabled && echo enabled
 /etc/init.d/wrtflow status
 uci -q get wrtflow.main.wan
 uci -q get wrtflow.main.lan
-H="$(uci -q get wrtflow.main.history || echo /usr/lib/wrtflow)"
-printf 'history=%s\n' "$H"
 uci -q get wrtflow.main.mount
-ls -la "$H"
-df -h /etc "$H"
+(
+    set -eu
+    H="$(checked_history)"
+    printf 'history=%s\n' "$H"
+    ls -la "$H"
+    df -h /etc "$H"
+)
 ```
 
 4. 等待正在进行的任务结束，执行 `/etc/init.d/wrtflow stop`。用 `/etc/init.d/wrtflow running` 和 `pidof wrtflow` 确认守护进程已经退出。不要强杀或在停机完成前拔盘。检查停机日志，最后一次保存失败时，内存中新采集的数据可能尚未落盘。
-5. 在独立、已挂载且仅管理员可读的介质上创建一个新快照。以下示例假定 `/mnt/rescue` 是独立挂载点，且不在历史目录内。先人工核对卷身份。沿用上面的 `H`，确认它是预期的绝对路径且没有符号链接。若目录意外为空或不存在，先排查挂载，不要创建空目录替代原卷。
+5. 在独立、已挂载且仅管理员可读的介质上创建一个新快照。以下示例假定 `/mnt/rescue` 是独立挂载点，且不在历史目录内。先人工核对卷身份。下方命令会在停机后重新核对路径。若目录意外为空或不存在，先排查挂载，不要创建空目录替代原卷。
 
 ```sh
 (
     set -eu
     umask 077
-    test -n "$H"
+    H="$(checked_history)"
     test -d "$H"
     test "$(cd "$H" && pwd -P)" = "$H"
     if pidof wrtflow >/dev/null; then exit 1; fi
@@ -76,7 +107,9 @@ df -h /etc "$H"
 
 ## 3. 首次安装或原位覆盖
 
-已有安装时保留原包和数据，直接安装新包。升级脚本会停止服务，在已启用自启时重新启动。若要先核对配置再启动，记录原启用状态，在第 2 节停机后执行 `/etc/init.d/wrtflow disable`。首次安装脚本会启用并启动服务。
+覆盖升级时保留原包和数据，不先卸载。升级前脚本尝试停止服务，升级后脚本刷新 LuCI 缓存、尝试重新加载 rpcd，再检查自启状态，已启用时即启动服务。为在首次启动前核对配置，记下原自启状态，在第 2 节确认停机后执行 `/etc/init.d/wrtflow disable`，核实已禁用。
+
+**首次安装脚本会主动启用并启动服务。** 预先禁用无法阻止这一分支。若有残留配置、旧数据或挂载尚未就绪，先解决这些问题。无法确认走覆盖升级分支或无法安全立即启动时，不要在运行中的系统上执行安装。
 
 **APK 固件**。下面的 `--allow-untrusted` 仅用于已核验且来源可信的未签名本地包。已受信任的签名包可去掉该选项。预演出现意外删除或依赖变更时不要继续。
 
@@ -117,7 +150,7 @@ df -h /etc "$H"
 )
 ```
 
-检查 `/etc/config/wrtflow`，对照可能生成的 `wrtflow.apk-new` 或 `wrtflow-opkg`，手工合并所需字段。保留原有网络名、转发规则和历史路径。若此前临时禁用了自启，按原设置执行 `/etc/init.d/wrtflow enable`。需要运行且尚未启动时执行 `/etc/init.d/wrtflow start`。原本停用的实例可继续停用。
+检查 `/etc/config/wrtflow`，对照可能生成的 `wrtflow.apk-new` 或 `wrtflow-opkg`，手工合并所需字段。保留原有网络名、转发规则和历史路径。先核实历史路径、挂载和实际运行状态。需要运行且尚未启动时执行 `/etc/init.d/wrtflow start`，通过第 7 节验证后再按原设置执行 `/etc/init.d/wrtflow enable`。原本停用的实例可继续停用。
 
 ## 4. 确认旧数据迁移到了哪里
 
@@ -143,7 +176,7 @@ df -h /etc "$H"
 - 专用目录应位于 `/mnt/`、`/usr/lib/`、`/etc/` 或 `/tmp/` 下，以 `/wrtflow` 结尾，不使用符号链接或路径回退。`/tmp` 不适合持久历史。
 - `/mnt/data/wrtflow` 的直接父目录已挂载时，挂载点可留空。若 `/mnt/data/archive` 是普通子目录，历史为 `/mnt/data/archive/wrtflow`，挂载点填 `/mnt/data`。存在嵌套挂载时使用实际覆盖目标的最深挂载点。非 `/mnt/` 路径留空。
 - 仅更换备份位置时，在 **系统设置 → 存储策略** 设置备份目录和备份挂载点。留空则跟随活动历史目录。手动与定时目录分别校验，定时文件位于目标下的 `scheduled/wrtflow/`。确认一次手动备份成功，再检查计划任务。
-- 历史根目录由 LuCI **采集与历史目录** 或 UCI 管理。默认逻辑网络为 `wan`、`lan`。初始 `days=3650`、`limit=16`，容量单位 MiB。保存应用内存储策略后，天数和容量以持久化模块配置为准。
+- 历史根目录由 LuCI **采集与历史目录** 或 UCI 管理。以下为 2.x 设置，降级前请按第 8 节检查旧版限制。默认逻辑网络为 `wan`、`lan`。初始 `days=3650`、`limit=16`，容量单位 MiB。保存应用内存储策略后，天数和容量以持久化模块配置为准。
 
 **换路径不会搬运数据。** 已迁移的凭证与原路径绑定。建议在旧实例先把 WFB1 备份放到新旧实例均可访问的独立备份目录，再完成第 2 节快照。停止服务，确认新历史目录专用、为空且没有旧迁移记录，按实际路径修改以下示例。
 
@@ -164,16 +197,31 @@ df -h /etc "$H"
 
 仅适用于 `migration.recoveryRequired=1`、事件 `system.migration` 提示旧凭证无法确认空目录成因的实例。旧版可能已经正常清空，也可能遗失分段。凭证不足时服务会保护现场。**没有可信备份、原卷身份不明或已有未完成事务时，停止操作。** 不要编辑凭证的代次或空目录标记，不要从旧根目录直接回填。
 
-1. 完成第 2 节停机和独立快照。确认系统时间、实际挂载、历史配额和空间。检查原路径、`origin.json`、`.migration-id` 与本机私有状态均来自同一套安装。若已存在恢复日志，先查明事务，不执行下面的发布步骤。可用以下只读命令定位路径对应的私有凭证。若 UCI 无法正常读取，先修复配置，不能凭默认值推断实际路径。
+1. 完成第 2 节停机和独立快照。确认系统时间、实际挂载、历史配额和空间。检查原路径、`origin.json`、`.migration-id` 与本机私有状态均来自同一套安装。若已存在恢复日志，先查明事务，不执行下面的发布步骤。重新执行第 2 节的 `EXPECTED` 和 `checked_history` 定义。下例沿用第 2 节的独立挂载点 `/mnt/rescue`，如有不同须同时修改挂载检查和路径。将下方 `D` 替换为本次停机快照目录，核对卷身份和独立保存的校验记录。保留同一 Shell，发布前会再次核验。需要有 `cmp` 命令，缺少时停止，不跳过比对。
 
 ```sh
-H="$(uci -q get wrtflow.main.history || echo /usr/lib/wrtflow)"
-ID="$(printf '%s' "$H" | sha256sum | cut -d ' ' -f 1)"
-ls -l "/etc/wrtflow.d/state/migration-$ID.json"
-ls -la "$H/.wrtflow-v2/wrtflow"
+D='/mnt/rescue/wrtflow-snapshot.XXXXXX'
+recovery_history() (
+    set -eu
+    test -n "$D"
+    awk '$5=="/mnt/rescue"{ok=1} END{exit !ok}' /proc/self/mountinfo
+    test "$(cd "$D" && pwd -P)" = "$D"
+    sums="$(cd "$D" && sha256sum config.tar history.tar history-path)"
+    printf '%s\n' "$sums" | cmp - "$D/SHA256SUMS"
+    H="$(checked_history)"
+    printf '%s\n' "$H" | cmp - "$D/history-path"
+    printf '%s\n' "$H"
+)
+(
+    set -eu
+    H="$(recovery_history)"
+    ID="$(printf '%s' "$H" | sha256sum | cut -d ' ' -f 1)"
+    ls -l "/etc/wrtflow.d/state/migration-$ID.json"
+    ls -la "$H/.wrtflow-v2/wrtflow"
+)
 ```
 
-2. 选择来源可信、时间范围正确且未超当前配额的 WFB1 文件。优先用独立保管的整文件 SHA-256 校验。内部校验只能发现内容损坏，不能证明来源。恢复会用所选历史替换活动数据。
+2. 选择来源可信、时间范围正确且未超当前配额的 WFB1 文件。使用独立保管的整文件 SHA-256 校验，填写 64 位小写十六进制值。内部校验只能发现内容损坏，不能证明来源。恢复会用所选历史替换活动数据。
 3. 仅在管理员独占目录、服务保持停止时执行。下面用同目录硬链接原子发布已同步的副本，目标已存在时拒绝替换。文件系统必须支持硬链接和 Unix 所有权。若不支持，请保留现场，改用支持安全无覆盖发布的离线维护环境，勿改用强制覆盖命令。
 
 ```sh
@@ -181,7 +229,7 @@ ls -la "$H/.wrtflow-v2/wrtflow"
     set -eu
     umask 077
     if /etc/init.d/wrtflow running || pidof wrtflow >/dev/null; then exit 1; fi
-    H="$(uci -q get wrtflow.main.history || echo /usr/lib/wrtflow)"
+    H="$(recovery_history)"
     A="$H/.wrtflow-v2/wrtflow"
     B='/mnt/rescue/替换为确认过的备份文件.wfb'
     SHA='替换为独立保存的整文件SHA256'
@@ -197,13 +245,17 @@ ls -la "$H/.wrtflow-v2/wrtflow"
     for f in "$A"/*.wfg; do
         if [ -e "$f" ] || [ -L "$f" ]; then exit 1; fi
     done
-    printf '%s  %s\n' "$SHA" "$B" | sha256sum -c -
+    test "${#SHA}" -eq 64
+    case "$SHA" in *[!0-9a-f]*) exit 1 ;; esac
+    digest="$(sha256sum < "$B")"
+    test "${digest%% *}" = "$SHA"
     test "$(dd if="$B" bs=4 count=1 2>/dev/null)" = WFB1
     T="$(mktemp "$A/.offline-recovery.XXXXXX")"
     cat "$B" > "$T"
     chown 0:0 "$T"
     chmod 0600 "$T"
-    printf '%s  %s\n' "$SHA" "$T" | sha256sum -c -
+    digest="$(sha256sum < "$T")"
+    test "${digest%% *}" = "$SHA"
     sync
     ln "$T" "$A/.restore.wfb"
     sync
@@ -229,12 +281,19 @@ printf '%s\n' '{"version":1,"method":"storage.status","args":{}}' | /usr/sbin/wr
 
 - 进程运行后还要检查响应中的错误、`clockStable`、`signals`、`path`、`problem`、`backupProblem`、`stateProblem` 和 `lastSave`。有新样本时，等一次正常保存后再检查保存时间是否推进。磁盘最早记录为 `earliest`，内存最早记录为 `memoryEarliest`，配额淘汰后可能不同。
 - 用 `/usr/sbin/wrtflow query FROM TO wan` 重查升级前记录的固定起止秒，替换两个占位符。比较 `total.down`、`total.up`、`covered` 和已知峰值所在时段。区间含起点、不含终点，单次最多 93 天。聚合桶内部边界可能按比例估算。执行 `/etc/init.d/wrtflow restart` 后再次核对同一区间。
-- 备份或恢复显示已接收后，按 `jobs` 中相同 `jobId` 核对终态。只有 `ok` 表示成功。结果缺失、超时或配置已变化时，刷新清单并核对文件，不重复提交。若使用管理 API，请重新读取当前配置的 `revision`，恢复与删除还需回传最新清单中的 `name` 和 `ref`。检查 `lastBackupSuccess`、`lastBackupFailure` 和 `nextBackup`，普通历史保存成功不能证明备份正常。
+- 备份或恢复显示已接收后，按 `jobs` 中相同 `jobId` 核对终态。只有 `ok` 表示成功。结果缺失、超时或配置已变化时，刷新清单并核对文件，不重复提交。使用管理 API 时，重新读取 `storage.status`，核对目标并在参数中传入当前 `revision`。恢复和删除须原样回传该清单项的 `name`、`ref`，分别加上 `"confirm":"restore"` 或 `"confirm":"delete"`。维护须传 `"confirm":"maintain"`。检查 `lastBackupSuccess`、`lastBackupFailure` 和 `nextBackup`，普通历史保存成功不能证明备份正常。
 - 发现挂载丢失、空间不足、归档冲突、迁移失败或重启后历史为空时，暂停写入和清理，先保全现场。检查原卷、目录所有权、可用空间和独立备份。不要删除 `.damaged-*`、分片、迁移目录或日志来绕过校验。若停机后仍不能确定来源，请保留快照并转入离线核验。
 
 ## 8. 回滚和卸载
 
-**回滚前另存当前版本快照。** 执行 `/etc/init.d/wrtflow stop` 和 `/etc/init.d/wrtflow disable`，避免包脚本在配置核对前启动。确认旧包校验、架构和依赖，使用第 2 节记录的原路径与原版本配套数据。以下仅选择与固件对应的一条命令，替换文件名。
+**回滚前另存当前版本快照。** 按第 2 节停止服务并确认退出，执行 `/etc/init.d/wrtflow disable` 并核实自启已禁用。保存当前快照和原版本快照，分开保管。先在独立空目录检查原版本配置和数据，再决定能否降级。
+
+1. 进入原版本快照目录，运行 `sha256sum -c SHA256SUMS`，核对 `history-path`，用 `tar -tf` 分别检查两个归档。确认仅含预期成员后，用 `tar -xpf config.tar -C 配置暂存目录` 和 `tar -xpf history.tar -C 历史暂存目录` 分别解包到新建的空目录。核对权限、隐藏文件、网络名、relay 和历史路径。
+2. **原版 1.1.0-r3 只接受 `days=1–90` 天和 `limit=1–128` MiB**，缺省分别为 90 和 16。优先使用随旧历史保存的原版 `etc/config/wrtflow`。2.x 的 `days=3650` 会导致旧服务拒绝启动。缩短保留期或调低容量可能清理历史，务必保留未经修改的独立副本，不在唯一原件上试运行。
+3. **旧版不读取 `mount`，历史目录缺失时会自动创建。** 外接盘未挂载时可能写到底层文件系统，盘上线后这些数据会被遮蔽。降级前按第 5 节核对真实挂载点和卷身份，确保操作期间挂载稳定。
+4. 核验旧包的来源、校验值、架构、依赖和安装钩子。原版 1.1.0-r3 的 APK 覆盖升级分支先尝试停服，换包后仅在自启已启用时启动。首次安装分支则会直接启用并启动，**不要先卸载再安装**。原版制包脚本仅生成 APK。IPK 仅适用于另有匹配且已核验的旧 IPK，须确认其维护脚本走停机覆盖分支。无法保证换包期间服务保持停止时，改在离线环境处理。
+
+仅选择与固件和旧包对应的一条命令，替换文件名。APK 的 `--allow-untrusted` 仅适用于已独立核验的可信未签名包。
 
 ```sh
 apk --no-network add --allow-untrusted /tmp/已核验的旧版本.apk
@@ -244,9 +303,11 @@ apk --no-network add --allow-untrusted /tmp/已核验的旧版本.apk
 opkg --force-downgrade install /tmp/已核验的旧版本.ipk
 ```
 
-核对实际包版本和停机状态。如果包管理器拒绝降级，停止处理，保留快照。不要强制忽略依赖。核对原 UCI 网络、relay 和挂载参数。旧版使用完整旧历史副本，不应指向 v2 活动目录。回滚到另一套 2.x 快照时，历史根目录和私有状态必须成套恢复。
+换包后先检查实际版本、服务已停止且自启仍禁用。若降级被拒绝、版本不符或意外启动，先停服并保全现场，查明原因后再继续。不要忽略依赖或在运行中替换数据。
 
-需要恢复第 2 节快照时，先进入独立保存的快照目录运行 `sha256sum -c SHA256SUMS`，核对 `history-path`，用 `tar -tf` 检查两个归档的成员。确认仅含预期路径后，分别用 `tar -xpf config.tar -C 配置暂存目录` 和 `tar -xpf history.tar -C 历史暂存目录` 解包到新建的空目录。核对权限，再将现有数据改名留存，把暂存中的 `etc/config/wrtflow`、原有的 `etc/wrtflow.d` 和完整历史放回对应路径。保留隐藏文件，禁止将两个版本的分段混拷。确认挂载后恢复原自启状态，按原版本支持的方式检查服务与历史。回滚期间新增数据不会自动合并。
+保持停机，将现有配置和历史另行留存。核实目标卷后，把暂存的原版 UCI 和完整旧历史放回原路径，检查包管理器留下的配置差异。旧版不能指向 v2 活动目录。回滚到另一套 2.x 快照时，同步恢复配套的 `etc/wrtflow.d` 私有状态与完整历史根目录。不要混拷分段，也不要改名或覆盖挂载点本身。回滚期间新增数据不会自动合并。
+
+启动前再次检查生效的 UCI、实际挂载和卷身份。确认无误后手动执行 `/etc/init.d/wrtflow start`，用原版本支持的查询核对固定区间。**旧版外接盘实例默认保持禁用自启**，每次重启后先确认正确卷已挂载再手动启动。只有验证了启动顺序且挂载缺失或卷身份不符时能阻止服务启动，才可按原设置恢复自启。运行中若挂载丢失，应立即停服，检查底层目录与原卷，分别保全数据。
 
 **仅卸载程序时**，先完成独立备份，执行 `/etc/init.d/wrtflow stop` 和 `/etc/init.d/wrtflow disable`，再选择 `apk del luci-app-wrtflow` 或 `opkg remove luci-app-wrtflow`。确认服务退出、LuCI 菜单移除。卸载脚本不主动清除历史及私有状态，UCI 文件留存取决于包管理器及本地改动。退役设备时另行核对残留备份、历史和凭据，按自己的数据销毁流程处理。
 
