@@ -152,7 +152,8 @@ function storageHTML(st, privacy, policy) {
   return `<div class="ws-highlight"><strong>${bytes(st.bytes)}</strong><span>上限 ${bytes(st.limit)}${pct == null ? '' : ' · 已用 ' + number(Math.round(pct)) + '%'}</span></div>
     ${pct == null ? '' : `<progress aria-label="历史空间使用率" value="${Math.min(100, pct)}" max="100"></progress>`}
     ${facts([
-      ['最早记录', time(st.earliest)],
+      ['磁盘最早记录', time(st.earliest)],
+      ['内存最早记录', time(st.memoryEarliest)],
       ['预计保留', Number.isFinite(st.estimatedDays) ? number(st.estimatedDays) + ' 天' : '—'],
       ['已写入', bytes(st.writtenBytes)],
       ['最近保存', time(st.lastSave)]
@@ -169,7 +170,8 @@ function storageHTML(st, privacy, policy) {
     ${st.legacyBytes > 0 ? `<p>旧版历史已独立保留 · ${bytes(st.legacyBytes)}，不计入当前历史上限。</p>` : ''}
     ${st.legacyChanged ? '<p class="ws-alert">旧版历史在升级后已变化，两个版本的数据分开保留。请核对回滚期间的记录。</p>' : ''}
     ${st.stateProblem ? '<p class="ws-alert">运行状态保存失败，请检查挂载和写入权限。</p>' : ''}
-    ${st.problem ? `<p class="ws-alert">${lookup(problems, st.problem, '存储异常，请检查目录和剩余空间。')}</p>` : ''}`
+    ${st.backupProblem ? `<p class="ws-alert">${lookup({ manual: '手动备份', scheduled: '定时备份', both: '手动及定时备份', inventory: '备份清单' }, st.backupProblem, '备份')}异常，请检查挂载、目录权限和剩余空间。</p>` : ''}
+    ${st.problem && !(st.backupProblem && st.problem === 'backup_unavailable') ? `<p class="ws-alert">${lookup(problems, st.problem, '存储异常，请检查目录和剩余空间。')}</p>` : ''}`
 }
 
 const validId = (id) => typeof id === 'string' && id.trim().length > 0
@@ -291,6 +293,8 @@ export function mount(root, ctx) {
       ],
       ['任务时间', time(st?.lastAt)],
       ['下次备份', time(st?.nextBackup)],
+      ['最近备份成功', time(st?.lastBackupSuccess)],
+      ['最近备份失败', time(st?.lastBackupFailure)],
       ['当前状态', !st ? '—' : busy() ? '处理中' : st.busy === false ? '空闲' : '—']
     ])
     list =

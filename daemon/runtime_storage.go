@@ -46,26 +46,30 @@ type diskReceipt struct {
 }
 
 type diskStatus struct {
-	Revision      string        `json:"revision,omitempty"`
-	JobID         string        `json:"jobId"`
-	Jobs          []diskReceipt `json:"jobs"`
-	LegacyBytes   int64         `json:"legacyBytes,omitempty"`
-	LegacyChanged bool          `json:"legacyChanged,omitempty"`
-	Path          string        `json:"path"`
-	Bytes         int64         `json:"bytes"`
-	Limit         int64         `json:"limit"`
-	Earliest      int64         `json:"earliest"`
-	EstimatedDays *float64      `json:"estimatedDays"`
-	Written       int64         `json:"writtenBytes"`
-	LastSave      int64         `json:"lastSave"`
-	Problem       string        `json:"problem"`
-	StateProblem  string        `json:"stateProblem,omitempty"`
-	Busy          bool          `json:"busy"`
-	LastOp        string        `json:"lastOp"`
-	LastResult    string        `json:"lastResult"`
-	LastAt        int64         `json:"lastAt"`
-	Backups       []backupEntry `json:"backups"`
-	NextBackup    int64         `json:"nextBackup"`
+	Revision          string        `json:"revision,omitempty"`
+	JobID             string        `json:"jobId"`
+	Jobs              []diskReceipt `json:"jobs"`
+	LegacyBytes       int64         `json:"legacyBytes,omitempty"`
+	LegacyChanged     bool          `json:"legacyChanged,omitempty"`
+	Path              string        `json:"path"`
+	Bytes             int64         `json:"bytes"`
+	Limit             int64         `json:"limit"`
+	Earliest          int64         `json:"earliest"`
+	MemoryEarliest    int64         `json:"memoryEarliest"`
+	EstimatedDays     *float64      `json:"estimatedDays"`
+	Written           int64         `json:"writtenBytes"`
+	LastSave          int64         `json:"lastSave"`
+	Problem           string        `json:"problem"`
+	StateProblem      string        `json:"stateProblem,omitempty"`
+	BackupProblem     string        `json:"backupProblem,omitempty"`
+	LastBackupSuccess int64         `json:"lastBackupSuccess,omitempty"`
+	LastBackupFailure int64         `json:"lastBackupFailure,omitempty"`
+	Busy              bool          `json:"busy"`
+	LastOp            string        `json:"lastOp"`
+	LastResult        string        `json:"lastResult"`
+	LastAt            int64         `json:"lastAt"`
+	Backups           []backupEntry `json:"backups"`
+	NextBackup        int64         `json:"nextBackup"`
 }
 
 type diskJob struct {
@@ -79,26 +83,57 @@ type diskJob struct {
 // Only the disk worker accesses Store and its mount identities. No disk I/O
 // occurs in sampling, public reads or while holding the history lock.
 type diskWorker struct {
-	server      *Server
-	r           *Runtime
-	sys         *systemService
-	store       *Store
-	state       *stateStore
-	defaults    storageConfig
-	options     atomic.Pointer[storageConfig]
-	mu          sync.Mutex
-	status      diskStatus
-	jobs        chan diskJob
-	loaded      bool
-	wasLoaded   bool
-	prepared    bool
-	lastCompact int64
-	guards      map[string]*Store
-	rebase      atomic.Bool
-	interrupted *int64
-	stopping    bool
-	planned     *storageConfig
-	rescan      atomic.Bool
+	server                                         *Server
+	r                                              *Runtime
+	sys                                            *systemService
+	store                                          *Store
+	state                                          *stateStore
+	defaults                                       storageConfig
+	options                                        atomic.Pointer[storageConfig]
+	mu                                             sync.Mutex
+	status                                         diskStatus
+	jobs                                           chan diskJob
+	loaded                                         bool
+	wasLoaded                                      bool
+	prepared                                       bool
+	lastCompact                                    int64
+	guards                                         map[string]*Store
+	rebase                                         atomic.Bool
+	interrupted                                    *int64
+	stopping                                       bool
+	planned                                        *storageConfig
+	rescan                                         atomic.Bool
+	inventoryFailed, manualFailed, scheduledFailed bool
+}
+
+// Called under d.mu. A successful checkpoint says nothing about the health
+// of the separate backup destination, or of its scheduled subdirectory.
+func (d *diskWorker) backupHealth() {
+	st := &d.status
+	st.BackupProblem = ""
+	switch {
+	case d.manualFailed && d.scheduledFailed:
+		st.BackupProblem = "both"
+	case d.scheduledFailed:
+		st.BackupProblem = "scheduled"
+	case d.manualFailed:
+		st.BackupProblem = "manual"
+	case d.inventoryFailed:
+		st.BackupProblem = "inventory"
+	}
+	if st.Problem == "backup_unavailable" {
+		st.Problem = ""
+	}
+	failed := 0.0
+	if st.BackupProblem != "" {
+		failed = 1
+		if st.Problem == "" {
+			st.Problem = "backup_unavailable"
+		}
+	}
+	if d.r != nil {
+		d.r.SetSignals("backup", map[string]float64{"failed": failed})
+	}
 }
 
 func validMount(dir, mount string) bool {
@@ -133,13 +168,18 @@ func (d *diskWorker) module() Module {
 		old := d.options.Swap(&c)
 		if old != nil && (old.BackupDir != c.BackupDir || old.BackupMount != c.BackupMount) {
 			d.status.Backups = []backupEntry{}
+			d.inventoryFailed, d.manualFailed, d.scheduledFailed = false, false, false
+			d.status.LastBackupFailure, d.status.LastBackupSuccess = 0, 0
 			d.rescan.Store(true)
 		}
 		d.status.Limit = int64(c.LimitMiB) * MiB
 		d.status.NextBackup = 0
 		if c.BackupHours > 0 {
 			d.status.NextBackup = r.now().Unix() + int64(c.BackupHours)*hour
+		} else {
+			d.scheduledFailed = false
 		}
+		d.backupHealth()
 		d.mu.Unlock()
 	}, Read: d.read, Write: d.write}
 }
@@ -166,7 +206,7 @@ func (d *diskWorker) read(ctx context.Context, r *Runtime, op string, raw json.R
 	}
 	st := d.status
 	d.mu.Unlock()
-	st.Earliest = h.first()
+	st.MemoryEarliest = h.first()
 	if st.Bytes > 0 && st.LastSave > st.Earliest && st.Earliest > 0 {
 		days := min(float64(d.options.Load().Days), float64(st.LastSave-st.Earliest)/float64(day)*float64(st.Limit)/float64(st.Bytes))
 		st.EstimatedDays = &days
@@ -584,10 +624,10 @@ func (d *diskWorker) refresh(c *storageConfig, now int64) {
 	d.rescan.Store(false)
 	st := &d.status
 	st.Path, st.Bytes, st.Limit, st.Written, st.LastSave = d.store.dir, d.store.usage, int64(d.options.Load().LimitMiB)*MiB, d.store.writtenBytes, d.store.saved
+	st.Earliest = d.store.earliest
 	st.Problem = d.server.currentStatus().StoreError
-	if err != nil && st.Problem == "" {
-		st.Problem = "backup_unavailable"
-	}
+	d.inventoryFailed = err != nil
+	d.backupHealth()
 	st.Backups = files
 	if c.BackupHours > 0 && c == d.options.Load() && d.planned != c {
 		d.planned = c
@@ -719,6 +759,19 @@ func (d *diskWorker) perform(j diskJob) {
 		if err != nil {
 			d.status.NextBackup = now + 3600
 		}
+	}
+	if (j.op == "backup" || j.op == "scheduled") && j.config == d.options.Load() {
+		if j.op == "backup" {
+			d.manualFailed = err != nil
+		} else {
+			d.scheduledFailed = err != nil
+		}
+		if err == nil {
+			d.status.LastBackupSuccess = now
+		} else {
+			d.status.LastBackupFailure = now
+		}
+		d.backupHealth()
 	}
 	d.mu.Unlock()
 	if err != nil {

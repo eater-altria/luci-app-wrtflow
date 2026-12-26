@@ -96,3 +96,68 @@ func TestBackupOverwrittenInPlace(t *testing.T) {
 		})
 	}
 }
+func TestStorageStatusReflectsQuota(t *testing.T) {
+	a, _ := isolatedService(t)
+	d := a.disk
+	s := d.store
+	c := *d.options.Load()
+	c.LimitMiB = 1
+	d.module().Apply(a.r, c)
+	seedStatusArchives(t, s, 0, 257)
+	d.loaded = false
+	d.perform(diskJob{op: "maintain", config: d.options.Load()})
+	x, err := d.read(context.Background(), a.r, "status", []byte("{}"))
+	checkedF01(t, err)
+	st := x.(diskStatus)
+	cold := coldF(t, s, t0+1200)
+	if st.EstimatedDays == nil || st.MemoryEarliest != a.r.History().first() || st.MemoryEarliest >= st.Earliest {
+		t.Fatal(st)
+	}
+	if st.Earliest != cold.first() {
+		t.Error("earliest differs from persistent history")
+	}
+}
+func seedStatusArchives(t *testing.T, s *Store, first, last int64) {
+	for i := first; i < last; i++ {
+		start := t0 - i*day
+		ar := storedArchive{archive: archive{Version: 2, Frames: []Frame{{start, start + 5, false, []Value{{"wan", Bytes{1, 1}}}}}}}
+		b, err := encodeSegment(ar, day, MiB)
+		checkedF01(t, err)
+		checkedF01(t, os.WriteFile(filepath.Join(s.dir, fileName(start, day)), b.Bytes(), 0600))
+	}
+}
+func TestScheduledBackupProblemSurvivesOrdinarySaves(t *testing.T) {
+	a, c := isolatedService(t)
+	d := a.disk
+	a.server.publish(a.r, serviceFrame(t0), 5, true)
+	cfg := *d.options.Load()
+	cfg.BackupDir = filepath.Join(filepath.Dir(c.history), "drive", "wrtflow")
+	cfg.BackupHours = 24
+	d.module().Apply(a.r, cfg)
+	run := func(op string) {
+		d.perform(diskJob{op: op, config: d.options.Load()})
+		st := d.info()
+		t.Log(op, st.LastResult, st.Problem, st.NextBackup-t0-1200, len(st.Backups))
+	}
+	run("scheduled")
+	checkedF01(t, os.Rename(cfg.BackupDir, cfg.BackupDir+".off"))
+	run("scheduled")
+	run("save")
+	if d.info().Problem == "" {
+		t.Error("backup failure no longer visible in storage status")
+	}
+	a.server.publish(a.r, serviceFrame(t0+5), 5, true)
+	if d.info().BackupProblem != "scheduled" || d.info().LastBackupFailure == 0 || a.r.Signals()["system.storeFailed"] != 1 {
+		t.Fatal(d.info(), a.r.Signals())
+	}
+	checkedF01(t, os.Rename(cfg.BackupDir+".off", cfg.BackupDir))
+	run("backup")
+	if d.info().BackupProblem != "scheduled" {
+		t.Fatal("manual backup hid a scheduled failure")
+	}
+	run("scheduled")
+	a.server.publish(a.r, serviceFrame(t0+10), 5, true)
+	if d.info().BackupProblem != "" || d.info().Problem != "" || d.info().LastBackupSuccess == 0 || a.r.Signals()["system.storeFailed"] != 0 {
+		t.Fatal(d.info(), a.r.Signals())
+	}
+}

@@ -67,6 +67,9 @@ test('settings in an offline browser', async (t) => {
       limit: 5000,
       estimatedDays: 20,
       earliest: 1000,
+      memoryEarliest: 800,
+      backupProblem: 'scheduled',
+      lastBackupFailure: 1920,
       lastSave: 1980,
       busy: false,
       lastOp: 'backup',
@@ -122,6 +125,11 @@ test('settings in an offline browser', async (t) => {
     assert.match(await page.innerText('[data-system]'), /<img/)
     assert.match(await page.innerText('[data-storage]'), /90 天.*提前裁剪/)
     assert.match(await page.innerText('[data-storage]'), /24 小时.*4 份/)
+    assert.match(
+      await page.innerText('[data-storage]'),
+      /磁盘最早记录[\s\S]+内存最早记录[\s\S]+定时备份异常/
+    )
+    assert.match(await page.innerText('[data-last]'), /最近备份失败[\s\S]+1970/)
     assert.equal(await loc('progress').getAttribute('value'), '20')
     assert.equal(await loc('.ws-uci').getAttribute('href'), '/cgi-bin/luci/admin/status/wrtflow/settings')
     await click('[data-dest=integrations]')
