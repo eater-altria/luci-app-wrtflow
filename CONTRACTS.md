@@ -42,3 +42,7 @@ Runtime.Checkpoint(name) 允许外部发布模块先同步保存不含秘密的�
 - config.get、config.set 在 data 中增加不透明字符串 revision。页面通过 ctx.config 和 ctx.save 自动记住并回传对应配置的 revision，ctx.revision(module) 返回页面最后实际读取或保存的版本。revision 在每次配置改变或服务重启时更新，过期写入以 config_changed 拒绝。集成、质量与告警模块写回掩码，以及开启 MQTT 清理时必须带正确版本。
 - integrations.summary 和 storage.status 返回与当前配置一致的 revision。若与页面版本不符，禁止依据旧表单发起确认、恢复或删除。integrations.confirmCleanup 由 gateway 与 web/api.js 自动在参数中校验和传递 revision，领域操作仍然只处理 ref 和 confirm。
 - 采样器把失去载波后尚未重新基准化的 netifd uptime 标记为未知，避免恢复事件与下一次刷新按两次重拨计数。Runtime.SampleInterval() 返回采样周期秒数，诊断按照两倍周期另加两秒判断过期。
+
+## rpcd 大响应
+
+LuCI 经 ubus 回退读取时，保留 request 输入和 response 字符串。超过安全单次消息大小的响应由 rpcd 插件以有界分块返回，next 非空时使用相同操作及 cursor 请求后续部分，连接各 response 字符串后一次解析。分块保留原响应的字节、整数和时序一致性，不重新查询。临时分块限时、限量并仅限本机私有运行目录。原生结构化 ubus 超限时返回 response_limit，客户端可选择字符串接口。Unix 套接字和带 socket 扩展的 LuCI 仍使用现有协议。任何情况下禁止因传输失败重放管理操作。
