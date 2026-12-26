@@ -2,8 +2,11 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"net"
 	"net/netip"
 	"slices"
@@ -43,6 +46,7 @@ type deviceClock struct {
 	Timeline   []deviceTransition `json:"timeline,omitempty"`
 }
 type deviceRecord struct {
+	Revision     string `json:"revision,omitempty"`
 	Profile      deviceProfile
 	Text64       bool `json:"text64,omitempty"`
 	Host, Parent string
@@ -54,6 +58,7 @@ type deviceRecord struct {
 	active       int64
 }
 type deviceView struct {
+	Revision string `json:"revision"`
 	DeviceInfo
 	deviceClock
 	Profile   deviceProfile   `json:"profile"`
@@ -136,6 +141,19 @@ func (d *deviceRecord) snapshotText(encode bool) error {
 	return nil
 }
 
+func deviceRevision() string {
+	var token [16]byte
+	if _, err := rand.Read(token[:]); err != nil {
+		panic(err)
+	}
+	return base64.RawURLEncoding.EncodeToString(token[:])
+}
+func (d *deviceRecord) revision() string {
+	if d.Revision == "" {
+		d.Revision = deviceRevision()
+	}
+	return d.Revision
+}
 func (b *deviceBook) snapshot() any {
 	b.Lock()
 	out := map[string]deviceRecord{}
@@ -182,6 +200,12 @@ func (b *deviceBook) restore(raw json.RawMessage) error {
 	for k, d := range m {
 		if !deviceKey(k) || d == nil || len(d.Profile.Tags) > 8 {
 			return errInvalid
+		}
+		if d.Revision != "" {
+			token, err := base64.RawURLEncoding.Strict().DecodeString(d.Revision)
+			if err != nil || len(token) != 16 || len(d.Revision) != 22 {
+				return errInvalid
+			}
 		}
 		if d.Text64 && d.snapshotText(false) != nil {
 			return errInvalid
@@ -288,8 +312,29 @@ func (b *deviceBook) views(now int64, rich bool) []deviceView {
 	return b.inventory(now, rich, false)
 }
 func (b *deviceBook) inventory(now int64, rich, compact bool) []deviceView {
-	rows := []deviceView{}
-	for k, m := range b.groups() {
+	rows, _, _ := b.page(now, rich, compact, 0, 0)
+	return rows
+}
+func (b *deviceBook) page(now int64, rich, compact bool, offset, limit int) ([]deviceView, int, string) {
+	groups := b.groups()
+	keys := make([]string, 0, len(groups))
+	for k := range groups {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	total := len(keys)
+	var catalog string
+	if limit > 0 {
+		hash := sha256.New()
+		for _, k := range keys {
+			hash.Write([]byte(b.records[k].revision()))
+		}
+		catalog = base64.RawURLEncoding.EncodeToString(hash.Sum(nil))
+		keys = keys[min(offset, total):min(offset+limit, total)]
+	}
+	rows := make([]deviceView, 0, len(keys))
+	for _, k := range keys {
+		m := groups[k]
 		d := b.records[k]
 		p := d.Profile
 		v := deviceView{DeviceInfo: DeviceInfo{Key: k, Name: p.Name, Group: p.Group, Archived: p.Archived, Members: m, First: d.First, State: b.groupState(m)}, Profile: p, deviceClock: d.Clock}
@@ -297,6 +342,7 @@ func (b *deviceBook) inventory(now int64, rich, compact bool) []deviceView {
 			v.deviceClock = *d.Union
 		}
 		if rich {
+			v.Revision = d.revision()
 			v.Vendor = deviceVendor(k)
 			if vendor := b.vendors[k[2:10]]; vendor != "" {
 				v.Vendor = vendor
@@ -342,8 +388,7 @@ func (b *deviceBook) inventory(now int64, rich, compact bool) []deviceView {
 		v.Fresh = now >= v.First && now-v.First < day
 		rows = append(rows, v)
 	}
-	slices.SortFunc(rows, func(a, c deviceView) int { return strings.Compare(a.Key, c.Key) })
-	return rows
+	return rows, total, catalog
 }
 func (b *deviceBook) publish(r *Runtime) {
 	out := []DeviceInfo{}
@@ -352,20 +397,44 @@ func (b *deviceBook) publish(r *Runtime) {
 	}
 	r.SetDevices(out)
 }
-func (b *deviceBook) write(_ context.Context, r *Runtime, op string, raw json.RawMessage) (any, error) {
+func sameDeviceProfile(a, b deviceProfile) bool {
+	return a.Name == b.Name && a.Group == b.Group && a.Note == b.Note && a.Kind == b.Kind && a.Icon == b.Icon && a.Pinned == b.Pinned && a.Archived == b.Archived && slices.Equal(a.Tags, b.Tags)
+}
+func (b *deviceBook) write(ctx context.Context, r *Runtime, op string, raw json.RawMessage) (any, error) {
 	if op != "merge" && op != "split" && op != "update" {
 		return nil, errMethod
 	}
 	var a struct {
-		Keys    []string        `json:"keys"`
-		Profile json.RawMessage `json:"profile"`
+		Keys     []string        `json:"keys"`
+		Expected json.RawMessage `json:"expected"`
+		Profile  json.RawMessage `json:"profile"`
 	}
 	if decodeArgs(raw, &a) != nil || len(a.Keys) == 0 || len(a.Keys) > 64 || (op == "update") != (a.Profile != nil) {
 		return nil, errInvalid
 	}
-	b.Lock()
+	var expected map[string]string
+	if a.Expected != nil {
+		if decodeArgs(a.Expected, &expected) != nil || len(expected) != len(a.Keys) {
+			return nil, errInvalid
+		}
+		for _, key := range a.Keys {
+			if expected[key] == "" {
+				return nil, errInvalid
+			}
+		}
+	}
+	if err := queryLock(ctx, b); err != nil {
+		return nil, err
+	}
 	defer b.Unlock()
 	g := b.groups()
+	if expected != nil {
+		for _, k := range a.Keys {
+			if g[k] == nil || b.records[k].revision() != expected[k] {
+				return nil, errors.New("device_changed")
+			}
+		}
+	}
 	members := []string{}
 	profiles := map[string]deviceProfile{}
 	for i, k := range a.Keys {
@@ -394,11 +463,17 @@ func (b *deviceBook) write(_ context.Context, r *Runtime, op string, raw json.Ra
 	switch op {
 	case "update":
 		for k, p := range profiles {
-			b.records[k].Profile = p
+			if d := b.records[k]; !sameDeviceProfile(d.Profile, p) {
+				d.Profile = p
+				d.Revision = deviceRevision()
+			}
 		}
 	case "merge":
 		if len(a.Keys) < 2 || len(members) > 8 {
 			return nil, errInvalid
+		}
+		for _, k := range members {
+			b.records[k].Revision = deviceRevision()
 		}
 		primary := b.records[a.Keys[0]]
 		if primary.Union == nil {
@@ -410,6 +485,9 @@ func (b *deviceBook) write(_ context.Context, r *Runtime, op string, raw json.Ra
 		}
 	case "split":
 		for _, k := range members {
+			if b.records[k].Parent != "" || len(g[k]) > 1 {
+				b.records[k].Revision = deviceRevision()
+			}
 			b.records[k].Union = nil
 			b.records[k].Parent = ""
 		}

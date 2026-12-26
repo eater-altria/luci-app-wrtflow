@@ -45,14 +45,29 @@ type devicePeriod struct {
 func (b *deviceBook) read(ctx context.Context, r *Runtime, op string, raw json.RawMessage) (any, error) {
 	now := r.now().Unix()
 	if op == "list" {
-		if decodeArgs(raw, &struct{}{}) != nil {
+		var a struct{ Limit, Offset json.RawMessage }
+		if decodeArgs(raw, &a) != nil {
 			return nil, errInvalid
+		}
+		limit, offset := 0, 0
+		if a.Limit != nil || a.Offset != nil {
+			limit = 128
+			if a.Limit != nil && (json.Unmarshal(a.Limit, &limit) != nil || string(a.Limit) == "null" || limit < 1 || limit > 128) ||
+				a.Offset != nil && (json.Unmarshal(a.Offset, &offset) != nil || string(a.Offset) == "null" || offset < 0 || offset > deviceCapacity) {
+				return nil, errInvalid
+			}
 		}
 		if err := queryLock(ctx, b); err != nil {
 			return nil, err
 		}
 		defer b.Unlock()
-		return map[string]any{"devices": b.inventory(now, true, true), "full": len(b.records) >= deviceCapacity}, nil
+		rows, total, catalog := b.page(now, true, true, offset, limit)
+		result := map[string]any{"devices": rows, "full": len(b.records) >= deviceCapacity}
+		if limit > 0 {
+			result["total"] = total
+			result["catalog"] = catalog
+		}
+		return result, nil
 	}
 	if op != "detail" {
 		return nil, errMethod

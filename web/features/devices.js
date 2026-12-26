@@ -61,20 +61,35 @@ function profileError(profile) {
     }
   }
 }
+const formatTags = (items = []) => (items || []).map((t) => t.replace(/[\\,，]/g, '\\$&')).join(', ')
+function tags(value) {
+  const result = []
+  let tag = ''
+  for (let i = 0; i < value.length; i++) {
+    const ch = value[i]
+    if (ch === '\\' && /[\\,，]/.test(value[i + 1])) tag += value[++i]
+    else if (ch === ',' || ch === '，') {
+      if (tag.trim()) result.push(tag.trim())
+      tag = ''
+    } else tag += ch
+  }
+  if (tag.trim()) result.push(tag.trim())
+  return result
+}
 function editor(d) {
   const p = d.profile
   return `<details><summary>编辑设备</summary><form>
 ${Object.entries(textFields)
   .map(
     ([k, [n]]) =>
-      `<label>${k === 'tags' ? '标签（逗号分隔）' : n}<input name="${k}" value="${esc(k === 'tags' ? p.tags?.join(', ') : p[k])}"></label>`
+      `<label>${k === 'tags' ? '标签（含逗号时写 \\,）' : n}<input name="${k}" value="${esc(k === 'tags' ? formatTags(p.tags) : p[k])}"></label>`
   )
   .join('')}
 <label>类型<select name="kind">${opts({ '': '自动', ...kinds }, p.kind)}</select></label>
 <label>图标<select name="icon">${opts({ '': '随类型', ...kinds }, p.icon)}</select></label>
 <label><input type="checkbox" name="pinned" ${p.pinned ? 'checked' : ''}>收藏置顶</label>
 <label><input type="checkbox" name="archived" ${p.archived ? 'checked' : ''}>归档</label>
-<button>保存档案</button></form></details>`
+<button>保存档案</button></form><div class="dv-conflict" hidden><p role="alert"></p><div class="dv-controls"><button data-overwrite>确认覆盖冲突字段</button><button data-discard>放弃草稿并重读</button></div></div></details>`
 }
 function curve(series, bits) {
   if (
@@ -273,7 +288,7 @@ export function mount(root, ctx) {
   let writable,
     privacy,
     openKeys = []
-  root.innerHTML = `<section class="dv-panel"><div role="status">正在读取设备…</div><div class="dv-tools"></div><div class="dv-content"></div><div class="dv-related"></div><div class="dv-edit"></div></section>`
+  root.innerHTML = `<section class="dv-panel"><div role="status">正在读取设备…</div><div class="dv-warning" role="alert" hidden></div><div class="dv-tools"></div><div class="dv-content"></div><div class="dv-related"></div><div class="dv-edit"></div></section>`
   const find = (s) => root.querySelector(s),
     tools = find('.dv-tools'),
     content = find('.dv-content'),
@@ -281,33 +296,81 @@ export function mount(root, ctx) {
     edit = find('.dv-edit'),
     status = find('[role=status]')
   let rows = [],
-    selected = new Set(),
+    selected = new Map(),
     generation = 0,
     closed = false,
     busy = false,
-    primary
+    primary,
+    membership,
+    latest,
+    detached = false,
+    conflicts = []
   const pageSize = 6
   let expanded = false,
     page = 0
   const baseline = new Map()
+  const propOf = (field) => (field.type === 'checkbox' ? 'checked' : 'value')
+  const dirty = (field) => baseline.has(field.name) && field[propOf(field)] !== baseline.get(field.name)
   function syncEditor(d) {
-    if (primary !== d.key) {
+    latest = d
+    const members = JSON.stringify(d.members)
+    const changed = primary !== d.key || membership !== members
+    detached = changed && [...edit.querySelectorAll('[name]')].some(dirty)
+    if (changed && !detached) {
+      const wasOpen = edit.querySelector('details')?.open
       primary = d.key
+      membership = members
       edit.innerHTML = editor(d)
+      if (wasOpen) edit.querySelector('details').open = true
       baseline.clear()
     }
-    for (const field of edit.querySelectorAll('[name]')) {
-      const k = field.name
-      const prop = field.type === 'checkbox' ? 'checked' : 'value'
-      const remote =
-        k === 'tags'
-          ? (d.profile.tags || []).join(', ')
-          : (d.profile[k] ?? (prop === 'checked' ? false : ''))
-      if (!baseline.has(k) || field[prop] === baseline.get(k)) {
-        if (field[prop] !== remote) field[prop] = remote
-        baseline.set(k, remote)
+    conflicts = []
+    if (!detached)
+      for (const field of edit.querySelectorAll('[name]')) {
+        const k = field.name,
+          prop = propOf(field)
+        const remote =
+          k === 'tags' ? formatTags(d.profile.tags) : (d.profile[k] ?? (prop === 'checked' ? false : ''))
+        if (!dirty(field) || field[prop] === remote) {
+          if (field[prop] !== remote) field[prop] = remote
+          baseline.set(k, remote)
+        } else if (baseline.get(k) !== remote) {
+          const name =
+            textFields[k]?.[0] || { kind: '类型', icon: '图标', pinned: '收藏', archived: '归档' }[k]
+          conflicts.push(
+            name +
+              '（已保存值 ' +
+              (typeof remote === 'boolean' ? (remote ? '是' : '否') : remote || '空') +
+              '）'
+          )
+        }
       }
-    }
+    const warning = edit.querySelector('.dv-conflict')
+    warning.hidden = !detached && !conflicts.length
+    edit.querySelector('form button').disabled = !warning.hidden
+    warning.querySelector('[data-overwrite]').hidden = detached
+    const message = detached
+      ? '设备归属或成员已变化。保留原档案 ' + primary.slice(2) + ' 的草稿，不能提交到当前设备。'
+      : conflicts.length
+        ? '其他会话修改了相同字段，存在冲突。' + conflicts.join('、')
+        : ''
+    const alert = warning.querySelector('p')
+    if (alert.textContent !== message) alert.textContent = message
+  }
+  function warn(message) {
+    const node = find('.dv-warning')
+    node.textContent = message
+    node.hidden = !message
+  }
+  function selectionChanged() {
+    return [...selected].some(
+      ([key, revision]) => !rows.some((d) => d.key === key && d.revision === revision)
+    )
+  }
+  function showSelection() {
+    const changed = selectionChanged()
+    find('output').textContent = '已选 ' + selected.size + (changed ? '，档案已变化，请清空后重新选择' : '')
+    find('[data-apply]').disabled = changed
   }
   const dead = () => closed || ctx.signal?.aborted
   const canWrite = () => !!ctx.writable && !ctx.privacy && !dead()
@@ -345,7 +408,9 @@ export function mount(root, ctx) {
         (sort === 'name' ? a.name.localeCompare(b.name) : b[sort] - a[sort])
     )
     const focus = content.contains(document.activeElement) ? document.activeElement.dataset : null
-    const focusedKey = openKeys[focus?.open]
+    const focusedKey = focus?.key || openKeys[focus?.open]
+    const position = focusedKey ? shown.findIndex((d) => d.key === focusedKey) : -1
+    if (position >= 0) page = Math.floor(position / pageSize)
     const pages = Math.max(1, Math.ceil(shown.length / pageSize))
     page = Math.min(page, pages - 1)
     const start = page * pageSize
@@ -382,9 +447,16 @@ export function mount(root, ctx) {
         )
         .join('') ||
       (shown.length ? '' : `<p>${rows.length ? '没有匹配的设备' : '尚未发现设备，等待下一次采样。'}</p>`)
-    if (keyOK(focus?.key)) find(`[data-key="${focus.key}"]`)?.focus({ preventScroll: true })
-    if (focusedKey) find(`[data-open="${openKeys.indexOf(focusedKey)}"]`)?.focus({ preventScroll: true })
-    if (writable) find('output').textContent = '已选 ' + selected.size
+    if (focusedKey) {
+      const target =
+        position < 0
+          ? toggle
+          : focus.key
+            ? find(`[data-key="${focusedKey}"]`)
+            : find(`[data-open="${openKeys.indexOf(focusedKey)}"]`)
+      target?.focus({ preventScroll: true })
+    }
+    if (writable) showSelection()
   }
   function resetAccess() {
     expanded = false
@@ -393,16 +465,19 @@ export function mount(root, ctx) {
     writable = canWrite()
     rows = []
     openKeys = []
-    primary = undefined
+    primary = latest = membership = undefined
+    detached = false
+    conflicts = []
     baseline.clear()
     selected.clear()
+    warn('')
     edit.replaceChildren()
     related.replaceChildren()
     content.replaceChildren()
     if (detail) return
     if (privacy) ctx.updateDevices?.({ names: {}, pinned: [], visible: null })
     tools.innerHTML = `<div class="dv-controls dv-toolbar"><button data-manage aria-expanded="false">设备档案</button><input type="search" name="query" placeholder="搜索名称、地址或标签" aria-label="搜索设备" ${ctx.privacy ? 'hidden' : ''}><select name="filter" aria-label="筛选">${opts({ all: '未归档', ...states, fresh: '新设备', pinned: '已收藏', archived: '已归档' })}</select></div><div hidden class="dv-management"><div class="dv-controls"><select name="sort" aria-label="排序">${opts({ last: '最近发现', first: '最新加入', online: '累计在线', name: '名称' })}</select><div class="dv-pages" hidden><button data-prev>上页</button><span data-page aria-live="polite"></span><button data-next>下页</button></div></div>
- ${writable ? `<details><summary>批量管理 · <output>已选 0</output></summary><div class="dv-controls"><select name="action" aria-label="操作">${opts({ pinned: '收藏置顶', unpin: '取消置顶', archived: '归档', restore: '恢复', group: '移入分组', tags: '替换标签', merge: '合并到首选设备', split: '拆分所有成员' })}</select><input hidden name="value" aria-label="分组或标签" placeholder="分组或逗号分隔标签"><button data-apply>执行</button><button data-clear>清空选择</button></div></details>` : ''}</div>`
+ ${writable ? `<details><summary>批量管理 · <output>已选 0</output></summary><div class="dv-controls"><select name="action" aria-label="操作">${opts({ pinned: '收藏置顶', unpin: '取消置顶', archived: '归档', restore: '恢复', group: '移入分组', tags: '替换标签', merge: '合并到首选设备', split: '拆分所有成员' })}</select><input hidden name="value" aria-label="分组或标签" placeholder="标签内逗号写 \\, 或输入分组"><button data-apply>执行</button><button data-clear>清空选择</button></div></details>` : ''}</div>`
     tools.oninput = (e) => {
       if (['query', 'filter', 'sort'].includes(e.target.name)) page = 0
       if (writable) find('[name=value]').hidden = !['group', 'tags'].includes(find('[name=action]').value)
@@ -424,6 +499,39 @@ export function mount(root, ctx) {
     }
     restore?.focus({ preventScroll: true })
   }
+  async function loadDirectory(stale) {
+    const limit = 128
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const devices = []
+      let catalog, total
+      for (let offset = 0; offset < 512; offset += limit) {
+        const data = await ctx.read('devices.list', { limit, offset })
+        if (stale()) return
+        if (!Array.isArray(data.devices) || !data.devices.every(valid)) throw Error()
+        if (data.total === undefined && offset === 0 && data.devices.length <= 512) return data
+        if (
+          !Number.isInteger(data.total) ||
+          data.total < 0 ||
+          data.total > 512 ||
+          typeof data.catalog !== 'string' ||
+          !data.catalog
+        )
+          throw Error()
+        if (!offset) {
+          total = data.total
+          catalog = data.catalog
+        }
+        if (total !== data.total || catalog !== data.catalog) break
+        if (data.devices.length !== Math.min(limit, total - offset)) throw Error()
+        devices.push(...data.devices)
+        if (devices.length === total) {
+          if (new Set(devices.map((d) => d.key)).size !== total) throw Error()
+          return { devices, full: data.full }
+        }
+      }
+    }
+    throw Error('device_changed')
+  }
   async function refresh() {
     if (dead()) return
     const seq = ++generation
@@ -438,11 +546,9 @@ export function mount(root, ctx) {
           ? ctx.data
           : ctx
       if (!detail) {
-        const data = await ctx.read('devices.list', {})
+        const data = await loadDirectory(stale)
         if (stale()) return
-        if (!data.devices.every(valid)) throw Error()
         rows = data.devices
-        selected = new Set([...selected].filter((k) => rows.some((d) => d.key === k)))
         draw()
         status.textContent = data.full ? '设备档案已满，无法添加新设备。' : ''
         return
@@ -476,17 +582,20 @@ export function mount(root, ctx) {
         section('关联告警', alertRows(results, keys, group)) +
           section('所选时段服务', serviceRows(services, data.serviceEvidence))
       )
-    } catch {
-      if (!stale()) status.innerHTML = '读取失败，当前数据可能已过期。 <button data-retry>重试</button>'
+    } catch (err) {
+      if (!stale())
+        status.innerHTML =
+          (err?.message === 'response_limit'
+            ? '设备响应超过大小限制。'
+            : err?.message === 'device_changed'
+              ? '设备目录已变化，请重新读取。'
+              : '读取失败，当前数据可能已过期。') + ' <button data-retry>重试</button>'
     }
   }
-  const tags = (s) =>
-    s
-      .split(/[,，]/)
-      .map((t) => t.trim())
-      .filter(Boolean)
-  async function save(op, keys, profile, submitted) {
+  async function save(op, keys, profile, submitted, expected) {
     if (busy || !canWrite() || !keys.length) return
+    if (keys.some((k) => typeof expected[k] !== 'string' || !expected[k]))
+      return ctx.toast('缺少档案版本，请刷新后重试。')
     const error = profile && profileError(profile)
     if (error) {
       const [key, message] = error
@@ -497,21 +606,34 @@ export function mount(root, ctx) {
     }
     busy = true
     try {
-      await ctx.write('devices.' + op, profile ? { keys, profile } : { keys })
+      let unsaved = false
+      try {
+        await ctx.write('devices.' + op, { keys, expected, ...(profile ? { profile } : {}) })
+      } catch (err) {
+        if (err?.message !== 'state_not_saved') {
+          if (!canWrite()) return
+          if (err?.message === 'device_changed') {
+            ctx.toast('档案已变化，请核对后重新提交。')
+            await refresh()
+          } else ctx.toast('保存失败，请检查字段长度、选择数量或写入权限。')
+          return
+        }
+        unsaved = true
+      }
+      let message = unsaved ? '修改已在内存生效，但未写入存储，重启后可能丢失。请检查存储状态。' : ''
       try {
         ctx.invalidateHistory?.()
       } catch {
-        if (canWrite()) ctx.toast('档案已保存，请刷新流量排行。')
+        message += '请手动刷新流量排行。'
       }
       if (!canWrite()) return
       if (submitted && keys[0] === primary) {
         for (const [k, value] of submitted) baseline.set(k, value)
       }
       selected.clear()
-      ctx.toast('设备档案已更新')
+      warn(message)
+      ctx.toast(message || '设备档案已更新')
       await refresh()
-    } catch {
-      if (canWrite()) ctx.toast('保存失败，请检查字段长度、选择数量或写入权限。')
     } finally {
       busy = false
     }
@@ -519,23 +641,32 @@ export function mount(root, ctx) {
   content.onchange = (e) => {
     const k = e.target.dataset.key
     if (!canWrite() || !keyOK(k)) return
-    if (e.target.checked) selected.add(k)
+    if (e.target.checked) selected.set(k, rows.find((d) => d.key === k)?.revision)
     else selected.delete(k)
-    find('output').textContent = '已选 ' + selected.size
+    showSelection()
   }
   edit.onsubmit = (e) => {
     e.preventDefault()
-    if (!canWrite()) return
+    submitEditor(false)
+  }
+  function submitEditor(overwrite) {
+    if (!canWrite() || !latest || detached || (!overwrite && conflicts.length)) return
+    const expected = { [primary]: latest.revision }
+    if (
+      overwrite &&
+      (!conflicts.length || !window.confirm('确定覆盖以下已保存的字段？' + conflicts.join('、')))
+    )
+      return
     const profile = {}
     const submitted = new Map()
-    for (const field of e.target.querySelectorAll('[name]')) {
+    for (const field of edit.querySelectorAll('[name]')) {
       const k = field.name
       const value = field.type === 'checkbox' ? field.checked : field.value
       if (value === baseline.get(k)) continue
       submitted.set(k, value)
       profile[k] = k === 'tags' ? tags(value) : typeof value === 'string' ? value.trim() : value
     }
-    if (submitted.size) save('update', [primary], profile, submitted)
+    if (submitted.size) save('update', [primary], profile, submitted, expected)
     else ctx.toast('档案没有变化')
   }
   const click = (e) => {
@@ -552,13 +683,24 @@ export function mount(root, ctx) {
     if (btn.hasAttribute('data-open') && keyOK(openKeys[btn.dataset.open]))
       return ctx.go('devices', openKeys[btn.dataset.open])
     if (!canWrite()) return
+    if (btn.hasAttribute('data-overwrite')) return submitEditor(true)
+    if (btn.hasAttribute('data-discard')) {
+      if (!busy && latest && window.confirm('确定放弃当前草稿并载入最新档案？')) {
+        baseline.clear()
+        syncEditor(latest)
+        refresh()
+      }
+      return
+    }
     if (btn.hasAttribute('data-clear')) {
       selected.clear()
       draw()
       return
     }
     if (!btn.hasAttribute('data-apply')) return
-    const keys = [...selected],
+    if (selectionChanged()) return showSelection()
+    const expected = Object.fromEntries(selected)
+    const keys = [...selected.keys()],
       a = find('[name=action]').value,
       v = find('[name=value]').value.trim()
     if (!keys.length || keys.length > 64) return ctx.toast('请选择 1 至 64 个设备')
@@ -570,7 +712,7 @@ export function mount(root, ctx) {
           a === 'merge' ? `将所选设备合并到「${name}」？原始历史会保留。` : '拆分所选设备的全部成员？'
         )
       )
-        save(a, keys)
+        save(a, keys, undefined, undefined, expected)
       return
     }
     save(
@@ -583,8 +725,13 @@ export function mount(root, ctx) {
         restore: { archived: false },
         group: { group: v },
         tags: { tags: tags(v) }
-      }[a]
+      }[a],
+      undefined,
+      expected
     )
+  }
+  edit.oninput = () => {
+    if (canWrite() && latest && (conflicts.length || detached)) syncEditor(latest)
   }
   root.addEventListener('click', click)
   const unsubscribe = ctx.refresh(refresh)
@@ -592,12 +739,14 @@ export function mount(root, ctx) {
   return () => {
     closed = true
     if (typeof unsubscribe === 'function') unsubscribe()
-    primary = undefined
+    primary = latest = membership = undefined
+    detached = false
+    conflicts = []
     baseline.clear()
     selected.clear()
     rows = []
     openKeys = []
-    edit.onsubmit = tools.oninput = content.onchange = null
+    edit.oninput = edit.onsubmit = tools.oninput = content.onchange = null
     root.removeEventListener('click', click)
     root.replaceChildren()
   }

@@ -22,6 +22,7 @@ test('devices shell integration', async (t) => {
       const key = 'd:02:00:00:00:00:01'
       const device = {
         key,
+        revision: 'fixture',
         members: [key, 'd:02:00:00:00:00:02'],
         name: 'phone',
         state: 'online',

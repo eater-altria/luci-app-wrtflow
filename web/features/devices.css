@@ -218,3 +218,16 @@
   font: var(--text-footnote)/1.45 var(--font);
   font-variant-numeric: tabular-nums;
 }
+.dv-panel :is(.dv-warning, .dv-conflict) {
+  background: var(--fill-2);
+  border-inline-start: 3px solid var(--accent-text);
+  border-radius: var(--radius-sm);
+  padding: var(--space-3);
+  margin-block: var(--space-2);
+}
+.dv-panel .dv-conflict p {
+  margin: 0 0 var(--space-2);
+}
+.dv-panel .dv-conflict button {
+  background: var(--bg-cell);
+}
