@@ -76,9 +76,11 @@ func newCarrierGraph(links map[string]Link, networks map[string]Network, aliases
 	return g
 }
 
-func carrierReach(start string, edges map[string][]string) map[string]bool {
-	seen := map[string]bool{start: true}
-	queue := []string{start}
+func carrierReach(edges map[string][]string, queue ...string) map[string]bool {
+	seen := make(map[string]bool)
+	for _, name := range queue {
+		seen[name] = true
+	}
 	for len(queue) > 0 {
 		name := queue[0]
 		queue = queue[1:]
@@ -98,8 +100,20 @@ func (g carrierGraph) dedicated(w WANState, links map[string]Link, networks map[
 	if !l.Up || l.Index == "" || l.Role == "lan" || g.ambiguous[w.Device] || g.ambiguous[dev] {
 		return false
 	}
-	parents := carrierReach(dev, g.parents)
-	children := carrierReach(dev, g.children)
+	// A cached netifd mapping must agree with every explicit lower link
+	// on every sample. A dotted PPP name alone is not topology evidence.
+	session := links[w.Device]
+	if len(session.Lower) != 0 || session.IfLink != "" {
+		for _, lower := range g.parents[w.Device] {
+			if lower != dev {
+				return false
+			}
+		}
+	}
+	parents := carrierReach(g.parents, dev)
+	// Some PPP drivers omit the lower link. Check upper devices on both
+	// sides of the netifd binding even when sysfs does not join them.
+	children := carrierReach(g.children, dev, w.Device)
 	for name := range parents {
 		if g.ambiguous[name] || links[name].Role == "lan" {
 			return false
@@ -113,7 +127,7 @@ func (g carrierGraph) dedicated(w WANState, links map[string]Link, networks map[
 			return false
 		}
 	}
-	occupied := func(other string) bool { return other == w.Device || parents[other] || children[other] }
+	occupied := func(other string) bool { return parents[other] || children[other] }
 	for _, a := range aliases {
 		if occupied(a.logical) || occupied(a.device) {
 			return false
@@ -165,22 +179,28 @@ func (s *Sampler) wanCounters(o *Observation, wan []string, links map[string]Lin
 			ok = false
 			continue
 		}
-		w.CounterDevice = requested
+		rebuilt := false
 		counters[pos] = requested
 		signature = append(signature, carrierBinding{w.Name, w.Device, requested, links[requested].Index})
 		for _, prev := range s.lastCounter {
 			if prev.network == w.Name && prev.logical != "" && prev.logical != w.Device {
-				o.carrierConflict()
-				ok = false
+				rebuilt = true
 			}
 		}
 		for _, name := range []string{w.Device, requested} {
 			old, cur := s.links[name], links[name]
 			if old.Index != "" && (old.Index != cur.Index || old.IfLink != cur.IfLink || !slices.Equal(old.Lower, cur.Lower)) {
-				o.carrierConflict()
-				ok = false
+				rebuilt = true
 			}
 		}
+		// Keep the new signature as the next baseline, but publish only
+		// sources that passed the generation checks for this path.
+		if rebuilt {
+			o.carrierConflict()
+			ok = false
+			continue
+		}
+		w.CounterDevice = requested
 	}
 	return counters, signature, ok
 }

@@ -92,7 +92,9 @@ func TestCarrierSwitch(t *testing.T) {
 		l := f.l[k]
 		l.Index = []string{"31", "32"}[i]
 		f.l[k] = l
-		f.sample(t, nil, "eth0.10", true)
+		if o := f.sample(t, nil, "", true); o.Telemetry.WANs[0].Carrier != "eth0.10" {
+			t.Fatal("lost carrier mapping during rebuild", o.Telemetry.WANs)
+		}
 		f.sample(t, &Bytes{120, 60}, "eth0.10", false)
 	}
 	f.c.Carriers = nil
@@ -270,6 +272,8 @@ func TestCarrierSessionRename(t *testing.T) {
 	f.s.networks["dsl"] = n
 	delete(f.l, "ppp0")
 	f.l["ppp9"] = Link{Up: true, Index: "99", Role: "wan"}
-	f.sample(t, nil, "eth0.10", true)
+	if o := f.sample(t, nil, "", true); o.Telemetry.WANs[0].Carrier != "eth0.10" {
+		t.Fatal("lost carrier mapping during rebuild", o.Telemetry.WANs)
+	}
 	f.sample(t, &Bytes{120, 60}, "eth0.10", false)
 }
