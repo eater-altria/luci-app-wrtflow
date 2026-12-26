@@ -1,0 +1,389 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/netip"
+	"regexp"
+	"sync"
+	"time"
+)
+
+func init() { register("quality", newQuality) }
+
+var qualityID = regexp.MustCompile("^[a-zA-Z0-9_-]{1,24}$")
+
+type qualityEndpoint struct {
+	URL string `json:"url"`
+}
+type qualityTarget struct {
+	ID     string          `json:"id"`
+	Kind   string          `json:"kind"`
+	URL    string          `json:"url"`
+	Domain string          `json:"domain"`
+	Proxy  qualityEndpoint `json:"proxy"`
+}
+type qualityConfig struct {
+	Enabled  bool            `json:"enabled"`
+	Interval int             `json:"interval"`
+	Timeout  int             `json:"timeout"`
+	Fail     int             `json:"fail"`
+	Recover  int             `json:"recover"`
+	Targets  []qualityTarget `json:"targets"`
+	Speed    struct {
+		Enabled  bool            `json:"enabled"`
+		Minutes  int             `json:"minutes"`
+		Download qualityEndpoint `json:"download"`
+		Upload   qualityEndpoint `json:"upload"`
+	} `json:"speed"`
+}
+
+func qualityValidate(raw json.RawMessage) (any, error) {
+	c := qualityConfig{Interval: 60, Timeout: 4, Fail: 3, Recover: 2}
+	if decodeArgs(raw, &c) != nil || c.Interval < 10 || c.Interval > 3600 || c.Timeout < 1 || c.Timeout > 8 || c.Fail < 1 || c.Fail > 10 || c.Recover < 1 || c.Recover > 10 || len(c.Targets) > 8 || c.Enabled && len(c.Targets) == 0 {
+		return nil, errInvalid
+	}
+	seen := map[string]bool{}
+	for _, t := range c.Targets {
+		if !qualityID.MatchString(t.ID) || seen[t.ID] || !t.valid() {
+			return nil, errInvalid
+		}
+		seen[t.ID] = true
+	}
+	s := c.Speed
+	if s.Minutes != 0 && (s.Minutes < 60 || s.Minutes > 10080) {
+		return nil, errInvalid
+	}
+	for _, u := range []string{s.Download.URL, s.Upload.URL} {
+		if (s.Enabled || u != "") && !qualityURL(u, false) {
+			return nil, errInvalid
+		}
+	}
+	return c, nil
+}
+
+type qualitySpan struct {
+	Start    int64 `json:"start"`
+	End      int64 `json:"end"`
+	Down     bool  `json:"down"`
+	Incident bool  `json:"incident"`
+}
+type qualityChange struct {
+	At      int64  `json:"at"`
+	Name    string `json:"name"`
+	Kind    string `json:"kind"`
+	Address string `json:"address"`
+}
+type qualitySpeed struct {
+	At        int64    `json:"at"`
+	DownBytes int64    `json:"downBytes"`
+	UpBytes   int64    `json:"upBytes"`
+	Down      *float64 `json:"down"`
+	Up        *float64 `json:"up"`
+	Idle      *float64 `json:"idle"`
+	Loaded    *float64 `json:"loaded"`
+	OK        bool     `json:"ok"`
+}
+type qualityHistory struct {
+	Spans   []qualitySpan   `json:"spans"`
+	Changes []qualityChange `json:"changes"`
+	Speeds  []qualitySpeed  `json:"speeds"`
+}
+type qualityState struct {
+	sync.Mutex
+	qualityHistory
+	prev                 map[string]WANState
+	at                   int64
+	wan                  string
+	cfg                  qualityConfig
+	probes               []qualityProbe
+	running              bool
+	generation           int
+	cancel               context.CancelFunc
+	lifecycle            context.Context
+	stopSpeed            context.CancelFunc
+	lastSpeed, lastProbe int64
+}
+
+func newQuality() Module {
+	q := &qualityState{}
+	return Module{Validate: qualityValidate, Apply: func(r *Runtime, v any) {
+		q.Lock()
+		defer q.Unlock()
+		if q.cancel != nil {
+			q.cancel()
+		}
+		if q.stopSpeed != nil {
+			q.stopSpeed()
+		}
+		q.generation++
+		q.cfg = v.(qualityConfig)
+		q.probes = nil
+		q.publish(r, r.now().Unix())
+	}, Read: q.read, Write: q.write, Run: q.run, Sample: q.sample, Snapshot: func() any {
+		q.Lock()
+		defer q.Unlock()
+		return qualityHistory{append([]qualitySpan(nil), q.Spans...), append([]qualityChange(nil), q.Changes...), append([]qualitySpeed(nil), q.Speeds...)}
+	}, Restore: q.restore}
+}
+func (q *qualityState) restore(raw json.RawMessage) error {
+	var h qualityHistory
+	if len(raw) > 1<<20 || decodeArgs(raw, &h) != nil || len(h.Spans) > 4096 || len(h.Changes) > 512 || len(h.Speeds) > 64 {
+		return errInvalid
+	}
+	var end int64
+	for _, s := range h.Spans {
+		if s.Start <= 0 || s.Start < end || s.End <= s.Start || s.End > 253402300799 || s.Incident && !s.Down {
+			return errInvalid
+		}
+		end = s.End
+	}
+	for _, e := range h.Changes {
+		if e.At <= 0 || !qualityID.MatchString(e.Name) {
+			return errInvalid
+		}
+		switch e.Kind {
+		case "wan.ip":
+			if a, err := netip.ParseAddr(e.Address); err != nil || a.Zone() != "" {
+				return errInvalid
+			}
+		case "wan.down", "wan.up", "wan.redial":
+			if e.Address != "" {
+				return errInvalid
+			}
+		default:
+			return errInvalid
+		}
+	}
+	var last int64
+	for _, s := range h.Speeds {
+		if s.At <= 0 || s.DownBytes < 0 || s.UpBytes < 0 || s.DownBytes > qualityLimit || s.UpBytes > qualityLimit {
+			return errInvalid
+		}
+		for _, v := range []*float64{s.Down, s.Up, s.Idle, s.Loaded} {
+			if v != nil && *v < 0 {
+				return errInvalid
+			}
+		}
+		last = s.At
+	}
+	q.Lock()
+	defer q.Unlock()
+	q.qualityHistory = h
+	q.lastSpeed = last
+	q.prev = nil
+	q.wan = ""
+	q.at = 0
+	return nil
+}
+func qualityTail[T any](a []T, v T, n int) []T {
+	if len(a) >= n {
+		a = a[1:]
+	}
+	return append(a, v)
+}
+func (q *qualityState) sample(r *Runtime, s Sample) {
+	q.Lock()
+	defer q.Unlock()
+	now := s.End
+	if now <= 0 {
+		now = r.now().Unix()
+	}
+	continuous := s.Valid && q.at > 0 && now > q.at && now-q.at <= 300
+	if now <= q.at {
+		return
+	}
+	if continuous && q.wan != "" {
+		n := len(q.Spans)
+		down := q.wan == "down"
+		if n > 0 && q.Spans[n-1].End == q.at && q.Spans[n-1].Down == down {
+			q.Spans[n-1].End = now
+		} else if n == 0 || q.Spans[n-1].End <= q.at {
+			q.Spans = qualityTail(q.Spans, qualitySpan{q.at, now, down, down && n > 0 && q.Spans[n-1].End == q.at}, 4096)
+		}
+	}
+	next := map[string]WANState{}
+	unknown := !s.Valid || s.Telemetry.Partial || len(s.Telemetry.WANs) == 0
+	up := false
+	for i, w := range s.Telemetry.WANs {
+		if !s.Valid || i >= 64 {
+			unknown = true
+			break
+		}
+		if !w.Known || !qualityID.MatchString(w.Name) {
+			unknown = true
+			continue
+		}
+		up = up || w.Up
+		old, ok := q.prev[w.Name]
+		ok = ok && continuous
+		emit := func(k, a string) {
+			q.Changes = qualityTail(q.Changes, qualityChange{now, w.Name, k, a}, 512)
+			level := "info"
+			if k == "wan.down" {
+				level = "warning"
+			}
+			r.Emit(k, w.Name, k, level)
+		}
+		if ok && old.Up != w.Up {
+			if w.Up {
+				emit("wan.up", "")
+			} else {
+				emit("wan.down", "")
+			}
+		}
+		if ok && w.Up && (!old.Up || w.Uptime > 0 && w.Uptime < old.Uptime) {
+			emit("wan.redial", "")
+		}
+		for j, p := range []*string{&w.IPv4, &w.IPv6} {
+			a, err := netip.ParseAddr(*p)
+			if err != nil {
+				if prefix, e := netip.ParsePrefix(*p); e == nil {
+					a = prefix.Addr()
+				}
+			}
+			prior := []string{old.IPv4, old.IPv6}[j]
+			if prior == "" && w.Up && a.IsGlobalUnicast() {
+				for k := len(q.Changes) - 1; k >= 0; k-- {
+					change := q.Changes[k]
+					if change.Name == w.Name && change.Kind == "wan.ip" {
+						last, e := netip.ParseAddr(change.Address)
+						if e == nil && last.Is4() == (j == 0) {
+							prior = change.Address
+							break
+						}
+					}
+				}
+			}
+			if !w.Up || !a.IsGlobalUnicast() || a.Zone() != "" || a.Is4() != (j == 0) {
+				*p = prior
+				continue
+			}
+			*p = a.String()
+			if *p != prior {
+				emit("wan.ip", *p)
+			}
+		}
+		next[w.Name] = w
+	}
+	q.prev = next
+	q.at = now
+	q.wan = ""
+	if up {
+		q.wan = "up"
+	} else if !unknown {
+		q.wan = "down"
+	}
+	q.publish(r, now)
+}
+
+type qualityDay struct {
+	Date      string   `json:"date"`
+	Covered   int64    `json:"covered"`
+	Offline   int64    `json:"offline"`
+	Longest   int64    `json:"longest"`
+	Count     int64    `json:"count"`
+	OnlinePct *float64 `json:"onlinePct"`
+}
+
+func qualityFloat(v float64) *float64 { return &v }
+func (q *qualityState) read(_ context.Context, r *Runtime, op string, raw json.RawMessage) (any, error) {
+	if op != "summary" {
+		return nil, errMethod
+	}
+	a := struct {
+		From int64  `json:"from"`
+		To   int64  `json:"to"`
+		Zone string `json:"zone"`
+	}{To: r.now().Unix(), Zone: "UTC"}
+	if decodeArgs(raw, &a) != nil {
+		return nil, errInvalid
+	}
+	if a.From == 0 {
+		a.From = a.To - 86400
+	}
+	if a.From <= 0 || a.From >= a.To || a.To > 253402300799 || a.To-a.From > 93*86400 || len(a.Zone) > 80 {
+		return nil, errInvalid
+	}
+	loc, err := time.LoadLocation(a.Zone)
+	if err != nil {
+		return nil, errInvalid
+	}
+	q.Lock()
+	defer q.Unlock()
+	days := []qualityDay{}
+	changes := []qualityChange{}
+	speeds := []qualitySpeed{}
+	for _, e := range q.Changes {
+		if e.At >= a.From && e.At < a.To {
+			changes = append(changes, e)
+		}
+	}
+	for _, s := range q.Speeds {
+		if s.At >= a.From && s.At < a.To {
+			speeds = append(speeds, s)
+		}
+	}
+	for start := a.From; start < a.To; {
+		t := time.Unix(start, 0).In(loc)
+		y, m, d := t.Date()
+		end := min(a.To, time.Date(y, m, d+1, 0, 0, 0, 0, loc).Unix())
+		if end <= start {
+			return nil, errInvalid
+		}
+		day := qualityDay{Date: t.Format("2006-01-02")}
+		for _, s := range q.Spans {
+			if s.Start >= end {
+				break
+			}
+			duration := min(end, s.End) - max(start, s.Start)
+			if duration <= 0 {
+				continue
+			}
+			day.Covered += duration
+			if s.Down {
+				day.Offline += duration
+				day.Longest = max(day.Longest, duration)
+				if s.Incident && s.Start >= start {
+					day.Count++
+				}
+			}
+		}
+		if day.Covered > 0 {
+			day.OnlinePct = qualityFloat(100 * float64(day.Covered-day.Offline) / float64(day.Covered))
+		}
+		days = append(days, day)
+		start = end
+	}
+	now := r.now().Unix()
+	_, issues := q.analysis(now)
+	wan := q.wan
+	if now < q.at || now-q.at > 300 {
+		wan = ""
+	}
+	probes := []qualityProbe{}
+	for _, p := range q.probes {
+		if now >= p.At && now-p.At <= 2*int64(q.cfg.Interval) {
+			probes = append(probes, p)
+		}
+	}
+	return map[string]any{"days": days, "changes": changes, "speeds": speeds, "running": q.running, "wan": wan, "probes": probes, "issues": issues}, nil
+}
+func (q *qualityState) write(ctx context.Context, r *Runtime, op string, raw json.RawMessage) (any, error) {
+	if op != "speed" {
+		return nil, errMethod
+	}
+	if decodeArgs(raw, &struct{}{}) != nil {
+		return nil, errInvalid
+	}
+	q.Lock()
+	defer q.Unlock()
+	if !q.cfg.Speed.Enabled {
+		return nil, errors.New("speed_disabled")
+	}
+	if !q.startSpeed(q.lifecycle, r, r.now().Unix()) {
+		return nil, errors.New("speed_busy")
+	}
+	return map[string]bool{"running": true}, nil
+}
