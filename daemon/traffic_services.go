@@ -165,7 +165,9 @@ func (counts *serviceCounts) discover(data []byte) ([]serviceSpec, error) {
 		}
 		name, nameOK := opts.text("name", "")
 		label := cleanName(name)
-		if !nameOK || (name != "" && label == "") {
+		// Validate shared fields before redirectProtocols updates diagnostics.
+		// Trimming whitespace or format characters can expose a reserved "*".
+		if !nameOK || name != "" && (label == "" || label == "*" || len([]rune(label)) > 64) {
 			counts.invalid++
 			continue
 		}
@@ -191,10 +193,6 @@ func (counts *serviceCounts) discover(data []byte) ([]serviceSpec, error) {
 				name = fmt.Sprintf("%s %d", strings.ToUpper(proto), external)
 			}
 			s := serviceSpec{name, ip.String(), proto, int(port), int(external)}
-			if !s.valid() {
-				counts.invalid++
-				continue
-			}
 			key := s.key()
 			if seen[key] {
 				counts.duplicate++

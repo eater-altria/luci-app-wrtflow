@@ -144,3 +144,40 @@ func TestTrafficB07MalformedProtocolList(t *testing.T) {
 		t.Fatal(list, c, err)
 	}
 }
+
+func TestTrafficB08SharedFields(t *testing.T) {
+	for _, tc := range []struct {
+		name, ip, src, dst string
+		disabled           bool
+	}{
+		{strings.Repeat("x", 65), "192.168.3.10", "443", "443", false},
+		{strings.Repeat("网", 65), "192.168.3.10", "443", "443", false},
+		{" * ", "192.168.3.10", "443", "443", false},
+		{"\u200b*", "192.168.3.10", "443", "443", false},
+		{"bad", "224.0.0.1", "443", "443", false},
+		{"bad", "192.168.3.10", "0", "443", false},
+		{"bad", "192.168.3.10", "443", "65536", false},
+		{" * ", "192.168.3.10", "443", "443", true},
+	} {
+		raw := fmt.Sprintf(`{"values":{"a":{"enabled":%t,"name":%q,"dest_ip":%q,"src_dport":%q,"dest_port":%q,"proto":["tcp","tcp","udp","icmp"]},"b":{"name":"live","proto":"tcp","dest_ip":"192.168.3.10","src_dport":"443"}}}`, !tc.disabled, tc.name, tc.ip, tc.src, tc.dst)
+		var counts serviceCounts
+		list, err := counts.discover([]byte(raw))
+		want := serviceCounts{invalid: 1}
+		if tc.disabled {
+			want = serviceCounts{}
+		}
+		if err != nil || len(list) != 1 || list[0].Name != "live" || counts != want {
+			t.Errorf("%+v: %+v %+v %v", tc, list, counts, err)
+		}
+	}
+}
+
+func TestTrafficB08ValidLabelBoundary(t *testing.T) {
+	label := strings.Repeat("网", 64)
+	raw := fmt.Sprintf(`{"values":{"a":{"name":" %s ","dest_ip":"192.168.3.10","src_dport":"443","proto":"tcp tcp udp icmp"}}}`, label)
+	var counts serviceCounts
+	list, err := counts.discover([]byte(raw))
+	if err != nil || len(list) != 2 || list[0].Name != label || list[1].Name != label || counts != (serviceCounts{duplicate: 1, invalid: 1}) {
+		t.Fatal(list, counts, err)
+	}
+}
