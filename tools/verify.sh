@@ -20,6 +20,9 @@ backend() {
     python3 tests/router-transport-checks.py
     python3 tests/router-transport-fixed.py
     python3 tests/router-transport-http-checks.py
+    case "$(uname -s)" in
+        Darwin) python3 tests/router-host-queue-checks.py ;;
+    esac
     go test -race tests/router-http-client.go tests/router-http-client_test.go
 }
 
@@ -44,6 +47,7 @@ routers() {
     test "$(cat build/arch)" = aarch64_generic
     previous="${PREVIOUS_DIR:-.work/legacy}"
     python3 tools/router-inputs.py --previous-dir "$previous"
+    PREVIOUS_DIR="$previous" python3 tests/router-inputs.py
     python3 tests/router-lifecycle.py --ram 256
     python3 tests/router-lifecycle.py --ram 256 --upgrade --reboot \
         --previous "$previous/luci-app-wrtflow-1.1.0-r3.aarch64_generic.apk"

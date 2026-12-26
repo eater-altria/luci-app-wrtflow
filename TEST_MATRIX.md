@@ -61,3 +61,15 @@ sh tools/verify.sh bench
 - 10 个页面和 9 个详情、展开、确认状态分别在 8 档宽度与两种配色运行。除自动检查外，复核图表缺测、热图强度、键盘焦点、窄屏排序与操作反馈。多标签及动态刷新另行跑，热图颜色与可访问性名称对照时暂停页面刷新。
 - 历史文件损坏、目录同步失败、挂载更换、进程中断通过故障注入验证。实际电源中断、硬件卸载、真实拨号和家用设备休眠另由目标环境验收。
 - 外部通知和集成用本地协议接收器验证，不向真实第三方投递。用户暂缓 128 MiB 专项，保留既有测试记录。当前的 256 MiB 客机结果不可推断 128 MiB 表现。
+
+## 宿主监听队列对照
+
+macOS 的 `backend` 还会执行进程组退出与负面对照。`router` 在启动第一个客机前拒绝架构、版本、包名、结构或大小错误的旧包，两架构共 18 个反例。二者均不需要外网。
+
+如需定位单端口并发失败，在有 Ninja、pkg-config、GLib 和 Meson 1.8.5 的 macOS 开发机上，下载 [libslirp 4.9.1 原始归档](https://gitlab.freedesktop.org/slirp/libslirp/-/archive/v4.9.1/libslirp-v4.9.1.tar.gz)，放到 `.work/slirp/src.tgz`。脚本只接受 SHA-256 为 `3970542143b7c11e6a09a4d2b50f30a133473c41f15ed0bdcc3b7a1c450d9a5c` 的归档。若通过 `python3 -m venv .work/meson` 及 `.work/meson/bin/pip install meson==1.8.5` 准备 Meson，可按下列方式复验。
+
+```sh
+PATH="$PWD/.work/meson/bin:$PATH" python3 -B tests/router-host-queue.py .work/slirp/src.tgz
+```
+
+两次均使用同一个未注入的安装包和原单端口断言。临时编译的库分别使用 1 和 16 的监听队列，只交给一次性 QEMU 进程。脚本核实实际队列、进程身份和请求集合。如果第一组重现连接重置，会记录严格检查失败的退出码。任意业务校验失败、串行失败、第二组失败或更换安装包都会使对照失败。
