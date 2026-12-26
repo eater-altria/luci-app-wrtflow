@@ -546,6 +546,11 @@ func (h *History) queryContext(ctx context.Context, q Query, status Status, now 
 			return Result{}, errors.New("unknown_target")
 		}
 	}
+	if idx != nil {
+		if err := idx.fallback(ctx, h, q); err != nil {
+			return Result{}, err
+		}
+	}
 	r := Result{Query: q, Status: status, Now: now, First: h.first(), Last: last, Resolution: sampleSeconds, Rows: []Row{}}
 	r.MemoryLimit = h.limited
 	rows := make(map[string]*Row, len(h.entities))
@@ -630,7 +635,7 @@ func (h *History) queryContext(ctx context.Context, q Query, status Status, now 
 			}
 		}
 		if len(f.Values) > len(columns) {
-			columns = make([]column, max(len(f.Values), 2*len(columns)))
+			columns = make([]column, max(len(f.Values), len(h.entities)+1, 2*len(columns)))
 		}
 		split := r.Series[point][1] < z
 		for i, v := range f.Values {
