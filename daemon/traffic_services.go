@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // Redirects are hints only. A forward hook still has to see actual DNAT.
@@ -117,7 +118,7 @@ func selectedServices(c trafficConfig, auto []serviceSpec, lans []Network) ([]se
 
 type counterTarget struct{ key, name, role, ip string }
 
-func inetRules(wans, lans []string, services []serviceSpec, local []Network, exclude []string) (string, []counterTarget) {
+func inetRules(wans, lans []string, services []serviceSpec, local []Network, exclude []string, serviceWAN ...[]string) (string, []counterTarget) {
 	names := func(devs []string) string {
 		var q []string
 		for _, n := range devs {
@@ -143,6 +144,9 @@ func inetRules(wans, lans []string, services []serviceSpec, local []Network, exc
 	if wan != "" {
 		add(counterTarget{"router", "路由器自身", "router", ""})
 		fmt.Fprintf(&rules, "chain local_in { type filter hook input priority 10; policy accept; iifname %s counter name d0; }\nchain local_out { type filter hook output priority 10; policy accept; oifname %s counter name u0; }\n", wan, wan)
+	}
+	if len(serviceWAN) > 0 {
+		wan = names(serviceWAN[0])
 	}
 	if lan != "" && len(services) > 0 {
 		rules.WriteString("chain forwarded { type filter hook forward priority 10; policy accept;\n")
@@ -195,8 +199,8 @@ func (o *Observation) dimension(key, name, role, ip string, b Bytes) {
 	o.Entities[key] = e
 	o.Values = append(o.Values, Value{key, b})
 }
-func (m *Meter) forward(o *Observation, wans, lans []string, epoch string, services []serviceSpec, local []Network, exclude []string) {
-	spec, targets := inetRules(wans, lans, services, local, exclude)
+func (m *Meter) forward(o *Observation, wans, lans []string, epoch string, services []serviceSpec, local []Network, exclude []string, serviceWAN ...[]string) {
+	spec, targets := inetRules(wans, lans, services, local, exclude, serviceWAN...)
 	snap, status := m.inet.sync("inet", spec, epoch, func(s tableSnapshot) bool {
 		if len(s.Counters) != 2*len(targets) || s.Rules != strings.Count(spec, "counter name ")+strings.Count(spec, " return\n") {
 			return false
@@ -210,9 +214,15 @@ func (m *Meter) forward(o *Observation, wans, lans []string, epoch string, servi
 		}
 		return true
 	})
+	now := time.Now()
+	elapsed := now.Sub(m.inetAt)
+	m.inetAt = now
 	prev := m.counters
 	m.counters = snap.Counters
 	if len(targets) == 0 {
+		if status == "cleanup" {
+			o.issue("inet_cleanup", "旧转发计量表暂未清理", "检查 nft 权限，采集器将有限重试。")
+		}
 		return
 	}
 	if status != "" || prev == nil {
@@ -221,11 +231,13 @@ func (m *Meter) forward(o *Observation, wans, lans []string, epoch string, servi
 	}
 	for i, t := range targets {
 		d, u := "d"+strconv.Itoa(i), "u"+strconv.Itoa(i)
-		if m.counters[d] < prev[d] || m.counters[u] < prev[u] {
+		down, okDown := nftDelta(prev[d], m.counters[d], elapsed)
+		up, okUp := nftDelta(prev[u], m.counters[u], elapsed)
+		if !okUp || !okDown {
 			o.issue("counter_reset", "计数器重置，本段已留空", "检查规则重建或防火墙重载。")
 			continue
 		}
-		o.dimension(t.key, t.name, t.role, t.ip, Bytes{m.counters[d] - prev[d], m.counters[u] - prev[u]})
+		o.dimension(t.key, t.name, t.role, t.ip, Bytes{down, up})
 	}
 }
 

@@ -33,8 +33,14 @@ func (b *boundedOutput) Write(p []byte) (int, error) {
 	}
 	return b.buf.Write(p)
 }
-func command(input string, bin string, args ...string) ([]byte, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 1800*time.Millisecond)
+func trafficCommand(parent context.Context, input string, bin string, args ...string) ([]byte, error) {
+	if parent == nil {
+		parent = context.Background()
+	}
+	if err := parent.Err(); err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithTimeout(parent, 1800*time.Millisecond)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, bin, args...)
 	if input != "" {
@@ -135,7 +141,11 @@ func edgeRules(lans []Network, exclude []string, relays []relayMatch) (string, e
 		if !lan.Up || !validInterface.MatchString(lan.L3) {
 			return "", errors.New("LAN not ready")
 		}
-		nets = append(nets, lan.prefixes()...)
+		prefixes := lan.prefixes()
+		if len(prefixes) == 0 {
+			return "", errors.New("missing LAN prefix")
+		}
+		nets = append(nets, prefixes...)
 	}
 	if len(nets) == 0 || len(nets) > 64 {
 		return "", errors.New("LAN prefix count")
@@ -240,11 +250,12 @@ type tableSnapshot struct {
 	Sets     map[string]bool
 	Rules    int
 
-	Handle   uint64
-	Data     map[Pair]Bytes
-	Fresh    map[Pair]int64
-	Complete bool
-	Full     bool
+	Handle     uint64
+	Directions map[Pair]uint8
+	Data       map[Pair]Bytes
+	Fresh      map[Pair]int64
+	Complete   bool
+	Full       bool
 }
 
 var errForeign = errors.New("table netdev wrtflow belongs to another owner")
@@ -253,7 +264,7 @@ func parseTable(buf []byte) (tableSnapshot, error) {
 	var doc struct {
 		Entries []nftEntry `json:"nftables"`
 	}
-	s := tableSnapshot{Counters: map[string]uint64{}, Devices: map[string]string{}, Sets: map[string]bool{}, Data: map[Pair]Bytes{}, Fresh: map[Pair]int64{}}
+	s := tableSnapshot{Directions: map[Pair]uint8{}, Counters: map[string]uint64{}, Devices: map[string]string{}, Sets: map[string]bool{}, Data: map[Pair]Bytes{}, Fresh: map[Pair]int64{}}
 	if err := json.Unmarshal(buf, &doc); err != nil {
 		return s, err
 	}
@@ -311,8 +322,10 @@ func parseTable(buf []byte) (tableSnapshot, error) {
 				k := Pair{strings.ToLower(e.Value.Concat[0]), e.Value.Concat[1]}
 				b := s.Data[k]
 				if strings.HasPrefix(set.Name, "up") {
+					s.Directions[k] |= 1
 					b.Up = e.Counter.Bytes
 				} else {
+					s.Directions[k] |= 2
 					b.Down = e.Counter.Bytes
 				}
 				s.Data[k] = b
@@ -329,6 +342,9 @@ func parseTable(buf []byte) (tableSnapshot, error) {
 }
 
 type nftOwner struct {
+	ctx                 context.Context
+	cleanupAt           time.Time
+	cleanupAttempts     int
 	run                 func(string, string, ...string) ([]byte, error)
 	family, spec, epoch string
 	handle              uint64
@@ -340,7 +356,7 @@ func (o *nftOwner) execute(input, bin string, args ...string) ([]byte, error) {
 	if o.run != nil {
 		return o.run(input, bin, args...)
 	}
-	return command(input, bin, args...)
+	return trafficCommand(o.ctx, input, bin, args...)
 }
 func (o *nftOwner) read() (tableSnapshot, error) {
 	data, err := o.execute("", "nft", "-j", "list", "table", o.family, tableName)
@@ -357,21 +373,33 @@ func (o *nftOwner) clear() {
 	if o.handle == 0 {
 		return
 	}
-	s, err := o.read()
-	if err == nil && s.Handle == o.handle {
-		if _, err = o.execute("", "nft", "delete", "table", o.family, "handle", strconv.FormatUint(o.handle, 10)); err != nil {
-			logErr("cleanup", err)
-		}
+	snap, err := o.read()
+	if err == nil && snap.Handle == o.handle {
+		_, err = o.execute("", "nft", "delete", "table", o.family, "handle", strconv.FormatUint(o.handle, 10))
+	}
+	if err != nil && !errors.Is(err, errForeign) {
+		o.cleanupAttempts++
+		o.cleanupAt = time.Now().Add(time.Duration(1<<min(o.cleanupAttempts, 5)) * time.Second)
+		return
 	}
 	o.handle = 0
 	o.spec = ""
+	o.cleanupAttempts = 0
+	o.cleanupAt = time.Time{}
 }
 func (o *nftOwner) sync(family, spec, epoch string, valid func(tableSnapshot) bool) (tableSnapshot, string) {
 	o.family = family
 	if spec == "" {
-		o.clear()
+		if o.cleanupAttempts < 4 && !time.Now().Before(o.cleanupAt) {
+			o.clear()
+		}
+		if o.handle != 0 {
+			return tableSnapshot{}, "cleanup"
+		}
 		return tableSnapshot{}, "lan"
 	}
+	o.cleanupAttempts = 0
+	o.cleanupAt = time.Time{}
 	if time.Now().Before(o.retry) && epoch == o.epoch {
 		return tableSnapshot{}, "unavailable"
 	}
@@ -405,12 +433,26 @@ func (o *nftOwner) sync(family, spec, epoch string, valid func(tableSnapshot) bo
 }
 
 type Meter struct {
-	edge, inet nftOwner
-	prev       map[Pair]Bytes
-	counters   map[string]uint64
+	edge, inet     nftOwner
+	prev           map[Pair]Bytes
+	counters       map[string]uint64
+	edgeAt, inetAt time.Time
 }
 
-func (m *Meter) clear() { m.edge.clear(); m.inet.clear() }
+func (m *Meter) clear() {
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	for _, owner := range []*nftOwner{&m.edge, &m.inet} {
+		owner.ctx = ctx
+		for i := 0; i < 2 && owner.handle != 0 && ctx.Err() == nil; i++ {
+			owner.clear()
+		}
+		owner.ctx = nil
+		if owner.handle != 0 {
+			logErr("cleanup", errors.New("nft_cleanup_pending"))
+		}
+	}
+}
 func (m *Meter) sample(lans []Network, epoch string, exclude []string, relays []relayMatch) (map[Pair]Bytes, map[Pair]int64, string) {
 	spec, _ := edgeRules(lans, exclude, relays)
 	s, status := m.edge.sync("netdev", spec, epoch, func(s tableSnapshot) bool {
@@ -435,13 +477,16 @@ func (m *Meter) sample(lans []Network, epoch string, exclude []string, relays []
 		return true
 	})
 	prev := m.prev
+	now := time.Now()
+	elapsed := now.Sub(m.edgeAt)
+	m.edgeAt = now
 	m.prev = s.Data
-	if status != "" {
-		return nil, nil, status
-	}
 	if s.Full {
 		m.prev = nil
 		return nil, nil, "capacity"
+	}
+	if status != "" {
+		return nil, nil, status
 	}
 	if prev == nil {
 		return nil, nil, "starting"
@@ -449,7 +494,20 @@ func (m *Meter) sample(lans []Network, epoch string, exclude []string, relays []
 	deltas := make(map[Pair]Bytes)
 	for k, b := range s.Data {
 		p := prev[k]
-		d := Bytes{counterDiff(b.Down, p.Down), counterDiff(b.Up, p.Up)}
+		// Each direction expires independently. Missing elements have no counter
+		// to compare. A present zero is a real read and needs the reset check.
+		if s.Directions[k]&1 == 0 {
+			p.Up = 0
+		}
+		if s.Directions[k]&2 == 0 {
+			p.Down = 0
+		}
+		down, okDown := nftDelta(p.Down, b.Down, elapsed)
+		up, okUp := nftDelta(p.Up, b.Up, elapsed)
+		if !okDown || !okUp {
+			return nil, nil, "reset"
+		}
+		d := Bytes{down, up}
 		if d.Down > 0 || d.Up > 0 {
 			deltas[k] = d
 		}

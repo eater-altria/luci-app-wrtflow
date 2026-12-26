@@ -1,8 +1,10 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/netip"
 	"slices"
@@ -30,20 +32,30 @@ func (s serviceSpec) valid() bool {
 }
 
 type trafficConfig struct {
-	WANs     []string            `json:"wans,omitempty"`
-	LANs     []string            `json:"lans,omitempty"`
-	Exclude  []string            `json:"excludeInterfaces,omitempty"`
-	Local    map[string][]string `json:"localCIDRs,omitempty"`
-	CIDRs    []string            `json:"excludeCIDRs,omitempty"`
-	LAN      bool                `json:"lanTotal"`
-	Auto     bool                `json:"autoServices"`
-	Services []serviceSpec       `json:"services,omitempty"`
+	Revision uint64                  `json:"revision,omitempty"`
+	Counters map[string]counterLimit `json:"counterLimits,omitempty"`
+	WANs     []string                `json:"wans,omitempty"`
+	LANs     []string                `json:"lans,omitempty"`
+	Exclude  []string                `json:"excludeInterfaces,omitempty"`
+	Local    map[string][]string     `json:"localCIDRs,omitempty"`
+	CIDRs    []string                `json:"excludeCIDRs,omitempty"`
+	LAN      bool                    `json:"lanTotal"`
+	Auto     bool                    `json:"autoServices"`
+	Services []serviceSpec           `json:"services,omitempty"`
 }
 
 func validateTraffic(raw json.RawMessage) (any, error) {
 	var c trafficConfig
 	if decodeArgs(raw, &c) != nil || len(c.WANs) > 8 || len(c.LANs) > 8 || len(c.Exclude) > 16 || len(c.CIDRs) > 32 || len(c.Services) > 32 {
 		return nil, errInvalid
+	}
+	if len(c.Counters) > 32 || c.Revision > 9007199254740991 {
+		return nil, errInvalid
+	}
+	for n, l := range c.Counters {
+		if !validInterface.MatchString(n) || !l.valid() {
+			return nil, errInvalid
+		}
 	}
 	seen := map[string]bool{}
 	for _, names := range [][]string{c.WANs, c.LANs} {
@@ -95,15 +107,37 @@ func validateTraffic(raw json.RawMessage) (any, error) {
 
 type trafficSettings struct{ current atomic.Pointer[trafficConfig] }
 
+// The platform serialises validation, persistence and Apply. Loading the
+// initial on-disk revision is unconditional. Revalidation is idempotent.
+func (cfg *trafficSettings) validate(raw json.RawMessage) (any, error) {
+	v, err := validateTraffic(raw)
+	if err != nil {
+		return nil, err
+	}
+	next := v.(trafficConfig)
+	if prev := cfg.current.Load(); prev != nil && next.Revision != prev.Revision+1 {
+		if next.Revision == 0 && prev.Revision == 0 {
+			return next, nil
+		}
+		a, _ := json.Marshal(prev)
+		b, _ := json.Marshal(next)
+		if !bytes.Equal(a, b) {
+			return nil, errors.New("config_conflict")
+		}
+	}
+	return next, nil
+}
+
 func init() {
 	register("traffic", func() Module {
 		cfg := new(trafficSettings)
-		return Module{Validate: validateTraffic, Apply: func(r *Runtime, v any) {
+		return Module{Validate: cfg.validate, Apply: func(r *Runtime, v any) {
 			switch x := v.(type) {
 			case trafficConfig:
 				cfg.current.Store(&x)
 			case *Sampler:
 				x.settings = cfg
+				x.runtime = r
 			}
 		}, Read: readTraffic}
 	})
