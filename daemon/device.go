@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"net"
 	"net/netip"
@@ -9,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"unicode"
+	"unicode/utf8"
 )
 
 func init() { register("devices", newDeviceModule) }
@@ -42,6 +44,7 @@ type deviceClock struct {
 }
 type deviceRecord struct {
 	Profile      deviceProfile
+	Text64       bool `json:"text64,omitempty"`
 	Host, Parent string
 	First, Last  int64
 	Addresses    []deviceAddress
@@ -80,8 +83,7 @@ func deviceKey(k string) bool {
 	return e == nil && len(m) == 6 && m[0]&1 == 0 && m.String() == k[2:] && k != "d:00:00:00:00:00:00"
 }
 func deviceText(s string, n int) bool {
-	v, _ := json.Marshal(s)
-	return len(v) <= n+2 && deviceClean(s)
+	return len(s) <= n && utf8.ValidString(s) && deviceClean(s)
 }
 func deviceValid(p deviceProfile) bool {
 	if !deviceText(p.Name, 64) || !deviceText(p.Note, 160) || !deviceText(p.Group, 32) || len(p.Tags) > 8 {
@@ -110,6 +112,30 @@ func (c *deviceClock) valid(last int64) bool {
 	}
 	return true
 }
+
+// JSON HTML escaping can expand one byte to six. Bound the encoded size of
+// free text independently of the UTF-8 limits, only on oversized snapshots.
+func (d *deviceRecord) snapshotText(encode bool) error {
+	p := &d.Profile
+	fields := []*string{&d.Host, &p.Name, &p.Group, &p.Note}
+	for i := range p.Tags {
+		fields = append(fields, &p.Tags[i])
+	}
+	for _, field := range fields {
+		if encode {
+			*field = base64.StdEncoding.EncodeToString([]byte(*field))
+		} else {
+			raw, err := base64.StdEncoding.DecodeString(*field)
+			if err != nil {
+				return errInvalid
+			}
+			*field = string(raw)
+		}
+	}
+	d.Text64 = encode
+	return nil
+}
+
 func (b *deviceBook) snapshot() any {
 	b.Lock()
 	out := map[string]deviceRecord{}
@@ -123,14 +149,18 @@ func (b *deviceBook) snapshot() any {
 		out[k] = v
 	}
 	b.Unlock()
-	// Trim only the copy. Even full profiles fit with four addresses and eight transitions.
-	if len(out) > 256 {
-		for _, limit := range []int{12, 8, 4} {
+	// Trim only the copy. Small directories fit even with maximum escaping.
+	if len(out) > 128 {
+		for _, limit := range []int{12, 8, 4, 2} {
 			raw, _ := json.Marshal(out)
 			if len(raw) <= 1<<20 {
 				break
 			}
 			for k, d := range out {
+				if limit == 4 {
+					d.Profile.Tags = slices.Clone(d.Profile.Tags)
+					d.snapshotText(true)
+				}
 				d.Clock.Timeline = d.Clock.Timeline[max(0, len(d.Clock.Timeline)-limit):]
 				if d.Union != nil {
 					u := d.Union
@@ -150,7 +180,13 @@ func (b *deviceBook) restore(raw json.RawMessage) error {
 	}
 	counts := map[string]int{}
 	for k, d := range m {
-		if !deviceKey(k) || d == nil || !deviceValid(d.Profile) || !deviceText(d.Host, 96) || d.First <= 0 || d.Last < d.First || d.Last > 253402300799 || len(d.Addresses) > 8 || !d.Clock.valid(d.Last) || d.Union != nil && !d.Union.valid(d.Last) {
+		if !deviceKey(k) || d == nil || len(d.Profile.Tags) > 8 {
+			return errInvalid
+		}
+		if d.Text64 && d.snapshotText(false) != nil {
+			return errInvalid
+		}
+		if !deviceValid(d.Profile) || !deviceText(d.Host, 96) || d.First <= 0 || d.Last < d.First || d.Last > 253402300799 || len(d.Addresses) > 8 || !d.Clock.valid(d.Last) || d.Union != nil && !d.Union.valid(d.Last) {
 			return errInvalid
 		}
 		if p := d.Parent; p != "" {

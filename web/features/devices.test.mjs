@@ -395,6 +395,58 @@ test('devices shell integration', async (t) => {
         }
       }
     })
+    await t.test('UTF-8 byte limits identify invalid fields before editor and batch writes', async () => {
+      await page.evaluate(async () => {
+        window.messages = []
+        window.writes = []
+        Object.assign(ctx, {
+          target: device.key,
+          writable: true,
+          privacy: false,
+          toast: (m) => messages.push(m),
+          write: async (m, a) => writes.push(a),
+          read: async () => ({ devices: [device], device, series: [], periods: { selected: {} } })
+        })
+        await mount()
+      })
+      await page.click('.dv-edit summary')
+      for (const [field, value, message] of [
+        ['name', '甲'.repeat(22), /名称.*64.*字节/],
+        ['group', '甲'.repeat(11), /分组.*32.*字节/],
+        ['note', '甲'.repeat(54), /备注.*160.*字节/],
+        ['tags', '甲'.repeat(9), /标签.*24.*字节/],
+        ['tags', 'a,b,c,d,e,f,g,h,i', /标签.*8/]
+      ]) {
+        const input = page.locator('.dv-edit [name=' + field + ']')
+        const old = await input.inputValue()
+        await input.fill(value)
+        await page.click('form button')
+        assert.equal(await page.evaluate(() => writes.length), 0)
+        assert.match(await page.evaluate(() => messages.at(-1)), message)
+        assert.ok(await input.evaluate((el) => el === document.activeElement))
+        await input.fill(old)
+      }
+      await page.fill('[name=name]', '甲'.repeat(21) + '&')
+      await page.click('form button')
+      assert.equal(await page.evaluate(() => writes[0].profile.name), '甲'.repeat(21) + '&')
+      await page.evaluate(async () => {
+        ctx.target = 'devices'
+        await mount()
+      })
+      await page.click('[data-manage]')
+      await page.check('[data-key]')
+      await page.click('.dv-management summary')
+      for (const [action, message] of [
+        ['group', /分组.*32.*字节/],
+        ['tags', /标签.*24.*字节/]
+      ]) {
+        await page.selectOption('[name=action]', action)
+        await page.fill('[name=value]', '甲'.repeat(11))
+        await page.click('[data-apply]')
+        assert.equal(await page.evaluate(() => writes.length), 1)
+        assert.match(await page.evaluate(() => messages.at(-1)), message)
+      }
+    })
     const shell = process.env.WRTFLOW_WEB || 'web'
     if (existsSync(shell + '/host.js')) {
       await t.test('host lifecycle and application device mapping', async () => {

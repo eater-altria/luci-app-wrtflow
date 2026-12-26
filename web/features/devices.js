@@ -39,18 +39,35 @@ const line = (title, value) =>
   `<div class="dv-line"><span>${esc(title)}</span><strong>${esc(value)}</strong></div>`
 const section = (title, rows, empty = '暂无记录') =>
   `<details><summary>${esc(title)}</summary>${rows || `<p>${empty}</p>`}</details>`
+const textFields = {
+  name: ['名称', 64],
+  group: ['分组', 32],
+  tags: ['标签', 24],
+  note: ['备注', 160]
+}
+const encoder = new TextEncoder()
+function profileError(profile) {
+  for (const [key, [label, limit]] of Object.entries(textFields)) {
+    if (!Object.hasOwn(profile, key)) continue
+    const values = key === 'tags' ? profile.tags : [profile[key]]
+    if (key === 'tags') {
+      if (values.length > 8) return [key, '标签最多 8 个']
+      if (new Set(values).size !== values.length) return [key, '标签不能重复']
+    }
+    for (const v of values) {
+      if (encoder.encode(v).length > limit)
+        return [key, (key === 'tags' ? '每个' : '') + label + '最多 ' + limit + ' 个 UTF-8 字节']
+      if (v === '*' || /[\p{Cc}\p{Cf}]/u.test(v)) return [key, label + '含有无效字符']
+    }
+  }
+}
 function editor(d) {
   const p = d.profile
   return `<details><summary>编辑设备</summary><form>
-${[
-  ['name', '名称', 64],
-  ['group', '分组', 32],
-  ['tags', '标签（逗号分隔）', 199],
-  ['note', '备注', 160]
-]
+${Object.entries(textFields)
   .map(
-    ([k, n, max]) =>
-      `<label>${n}<input name="${k}" maxlength="${max}" value="${esc(k === 'tags' ? p.tags?.join(', ') : p[k])}"></label>`
+    ([k, [n]]) =>
+      `<label>${k === 'tags' ? '标签（逗号分隔）' : n}<input name="${k}" value="${esc(k === 'tags' ? p.tags?.join(', ') : p[k])}"></label>`
   )
   .join('')}
 <label>类型<select name="kind">${opts({ '': '自动', ...kinds }, p.kind)}</select></label>
@@ -413,6 +430,14 @@ export function mount(root, ctx) {
       .filter(Boolean)
   async function save(op, keys, profile, submitted) {
     if (busy || !canWrite() || !keys.length) return
+    const error = profile && profileError(profile)
+    if (error) {
+      const [key, message] = error
+      const field = detail ? edit.querySelector(`[name="${key}"]`) : find('[name=value]')
+      field?.focus()
+      ctx.toast(message)
+      return
+    }
     busy = true
     try {
       await ctx.write('devices.' + op, profile ? { keys, profile } : { keys })
