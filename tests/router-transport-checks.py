@@ -2,8 +2,10 @@
 from copy import deepcopy
 from pathlib import Path
 import runpy
+import subprocess
+import tempfile
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 t = runpy.run_path(str(Path(__file__).with_name('router-transport.py')))
 
@@ -183,11 +185,12 @@ class Controls(unittest.TestCase):
 
     def test_memory_evidence(self):
         guest = Mock()
-        rows = 'rpcd 3 7000\nrpcd 4 4000\nubusd 5 600\nuhttpd 6 1500\nMemAvailable: 9000'
+        rows = ('rpcd 3 7000 5000 2 121 121\nrpcd 4 4000 3900 1 122 122\n'
+                'ubusd 5 600 500 1 130 130\nuhttpd 6 1500 1200 2 133 133\nMemAvailable: 9000')
         guest.shell.return_value = rows
         with self.assertRaises(RuntimeError):
             t['memory'](guest)
-        all_rows = 'preview 7 24000\n' + rows
+        all_rows = 'preview 7 24000 23000 6 145 145\n' + rows
         guest.shell.return_value = all_rows
         initial = t['memory'](guest)
         self.assertEqual(initial[0]['rpcd'], {3: 7000, 4: 4000})
@@ -196,6 +199,78 @@ class Controls(unittest.TestCase):
             guest.shell.side_effect = [after, samples, oom]
             with self.assertRaises(RuntimeError):
                 t['check_memory'](guest, 'unused', 128, 500, 24, initial)
+
+    def test_peak_diagnostics(self):
+        guest = Mock()
+        preview = 'preview 7 24000 23000 6 145 145'
+        rows = (preview + '\nrpcd 3 7000 5000 1 10 10\nubusd 5 600 500 1 11 11\n'
+                'uhttpd 6 1500 1200 1 12 12\nMemAvailable: 9000')
+        guest.shell.return_value = rows
+        initial = t['memory'](guest)
+        with patch.dict(t['check_memory'].__globals__, emit=Mock()) as scope:
+            guest.shell.side_effect = [rows.replace('23000 6', '22222 5'), '7 8000', '']
+            t['check_memory'](guest, 'unused', 256, 500, 52, initial)
+            for changed in ('preview 8 24000 23000 6 145 145',
+                            'preview 7 23972 23000 6 146 146'):
+                guest.shell.side_effect = [rows.replace(preview, changed), '7 8000', '']
+                with self.assertRaisesRegex(RuntimeError, 'identity'):
+                    t['check_memory'](guest, 'unused', 256, 500, 52, initial)
+                self.assertFalse(scope['emit'].call_args.kwargs['hwmRegression'])
+            guest.shell.side_effect = [rows.replace('24000', '23999'), rows, '7 8000', '']
+            with self.assertRaisesRegex(RuntimeError, 'VmHWM'):
+                t['check_memory'](guest, 'unused', 256, 500, 52, initial)
+            self.assertEqual(scope['emit'].call_args.kwargs['hwmRegression']['preview'][7], 1)
+            for diagnostic in (rows, RuntimeError('unavailable'), ''):
+                guest.shell.side_effect = [rows.replace('24000 23000 6', '23972 22000 5'),
+                                           diagnostic, '7 8000', '']
+                with self.assertRaisesRegex(RuntimeError, 'VmHWM'):
+                    t['check_memory'](guest, 'unused', 256, 500, 52, initial)
+                report = scope['emit'].call_args.kwargs
+                original = scope['emit'].call_args_list[-2].kwargs
+                self.assertEqual(original['phase'], 'beforeDiagnostic')
+                self.assertEqual(original['processAfter'], report['processAfter'])
+                self.assertFalse(report['identityChanged'])
+                self.assertEqual(report['hwmRegression']['preview'][7], 28)
+                self.assertEqual(report['processBefore']['preview'][7]['vmHWMKiB'], 24000)
+                self.assertEqual(report['processAfter']['preview'][7], dict(
+                    starttime=145, threads=5, vmRSSKiB=22000, vmHWMKiB=23972))
+                if diagnostic == rows:
+                    self.assertEqual(report['diagnostic']['processes']['preview'][7]['vmHWMKiB'], 24000)
+                else:
+                    self.assertIn('error', report['diagnostic'])
+        for missing in range(6):
+            fields = preview.split()
+            del fields[missing + 1]
+            guest.shell.side_effect = [rows.replace(preview, ' '.join(fields))]
+            with self.subTest(missing=missing), self.assertRaises(RuntimeError):
+                t['memory'](guest)
+        for bad in ('24000 23000 6 145', '24000 23000 6 145 146', '0 23000 6 145 145',
+                    '24000 0 6 145 145', '24000 23000 0 145 145', '24000 ? 6 145 145'):
+            guest.shell.side_effect = [rows.replace(preview, 'preview 7 ' + bad)]
+            with self.subTest(bad=bad), self.assertRaises(RuntimeError):
+                t['memory'](guest)
+
+    def test_memory_command(self):
+        guest = Mock()
+        def shell(command):
+            console = Mock()
+            console.until.return_value = 'abcdef123456+\nabcdef123456=0\n'
+            with patch('secrets.token_hex', return_value='abcdef123456'):
+                t['life']['Guest'].shell(console, command)
+            self.assertLess(len(console.send.call_args.args[0].encode()) + 1, 512)
+            with tempfile.TemporaryDirectory() as root:
+                proc = Path(root, '7')
+                proc.mkdir()
+                (proc / 'stat').write_text('7 (worker ) name) S ' + '0 '*18 + '123456789 42 0\n')
+                (proc / 'status').write_text('VmHWM: 24000 kB\nVmRSS: 22000 kB\nThreads: 6\n')
+                Path(root, 'meminfo').write_text('MemAvailable: 9000 kB\n')
+                return subprocess.check_output(['sh', '-c', 'pidof() { echo 7; }; ' +
+                                                command.replace('/proc/', root + '/')], text=True)
+        guest.shell.side_effect = shell
+        peaks, free, processes = t['memory'](guest)
+        self.assertEqual((peaks['preview'][7], free), (24000, 9000))
+        self.assertEqual(processes['preview'][7], dict(starttime=123456789, threads=6,
+                                                      vmRSSKiB=22000, vmHWMKiB=24000))
 
 
 if __name__ == '__main__':

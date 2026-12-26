@@ -92,40 +92,78 @@ def finish(g, folder):
 
 
 def memory(g):
-    lines = g.shell("for n in preview rpcd ubusd uhttpd; do for p in $(pidof $n); do "
-                    "awk -v n=$n -v p=$p '/VmHWM/{print n,p,$2}' /proc/$p/status; done; done; "
-                    "awk '/MemAvailable/{print $1,$2}' /proc/meminfo")
-    peaks = {name: {} for name in ('preview', 'rpcd', 'ubusd', 'uhttpd')}
+    # Bracket status with stat reads. Strip the entire parenthesized comm
+    # (possibly containing spaces and ')') so field 22 becomes field 20.
+    lines = g.shell(
+        "for n in preview rpcd ubusd uhttpd;do for p in $(pidof $n);do d=/proc/$p; "
+        "awk -v n=$n -v p=$p 'FILENAME~/stat$/{if(!sub(/^.*[)] /,\"\")||NF<20)exit 1;a[++i]=$20;next}"
+        "/^VmHWM:/{h=$2}/^VmRSS:/{r=$2}/^Threads:/{t=$2}"
+        "END{print n,p,h,r,t,a[1],a[2]}' $d/stat $d/status $d/stat||exit 1;done;done; "
+        "awk '/^MemAvailable:/{print $1,$2}' /proc/meminfo")
+    processes = {name: {} for name in ('preview', 'rpcd', 'ubusd', 'uhttpd')}
     available = None
-    for line in lines.splitlines():
-        name, *fields = line.split()
-        if name == 'MemAvailable:':
-            available = int(fields[0])
-        else:
-            pid, peak = fields
-            peaks[name][int(pid)] = int(peak)
-    if not available or not all(peaks.values()) or any(
-            peak <= 0 for group in peaks.values() for peak in group.values()):
-        raise RuntimeError(('missing process or memory evidence', lines))
-    return peaks, available
+    try:
+        for line in lines.splitlines():
+            name, *fields = line.split()
+            if name == 'MemAvailable:':
+                if available is not None or len(fields) != 1:
+                    raise ValueError
+                available = int(fields[0])
+                continue
+            pid, peak, rss, threads, start, end = map(int, fields)
+            if pid in processes[name] or min(pid, peak, rss, threads) <= 0 or min(start, end) < 0:
+                raise ValueError
+            if start != end:
+                raise RuntimeError(('process identity changed during sampling', name, pid, start, end))
+            processes[name][pid] = dict(starttime=start, threads=threads, vmRSSKiB=rss, vmHWMKiB=peak)
+        if not available or available < 0 or not all(processes.values()):
+            raise ValueError
+    except (KeyError, ValueError) as exc:
+        raise RuntimeError(('missing process or memory evidence', lines)) from exc
+    peaks = {name: {pid: row['vmHWMKiB'] for pid, row in group.items()}
+             for name, group in processes.items()}
+    return peaks, available, processes
 
 
 def check_memory(g, folder, ram, count, budget, initial):
-    before, start_free = initial
-    after, end_free = memory(g)
+    before, start_free, first = initial
+    after, end_free, last = memory(g)
+    changed, regressed = {}, {}
+    for name, peaks in before.items():
+        for pid in sorted(peaks.keys() | after[name].keys()):
+            old = first[name].get(pid, {}).get('starttime')
+            new = last[name].get(pid, {}).get('starttime')
+            if old != new:
+                changed.setdefault(name, {})[pid] = [old, new]
+            elif after[name][pid] < peaks[pid]:
+                regressed.setdefault(name, {})[pid] = peaks[pid] - after[name][pid]
+    report = dict(ram=ram, count=count, budgetMiB=budget, freeKiB=[start_free, end_free],
+                  peakKiB=after, processBefore=first, processAfter=last,
+                  identityChanged=changed, hwmRegression=regressed)
+    if regressed:
+        # Record the original failure before any further guest I/O.
+        emit(**report, phase="beforeDiagnostic")
+        try:
+            _, free, processes = memory(g)
+            report['diagnostic'] = dict(freeKiB=free, processes=processes)
+        except (RuntimeError, OSError, ValueError) as exc:
+            report['diagnostic'] = dict(error=str(exc))
     stats = g.shell(f"cd {folder} && kill -0 $(cat watch.pid) && touch stop-watch && "
                     "test ! -s watch.err && "
                     "awk 'NR==1||$1<low{low=$1} END{print NR,low}' mem.log")
     samples, minimum = map(int, stats.split())
     minimum = min(start_free, minimum, end_free)
     oom = g.shell("dmesg | grep -Ei 'oom-kill|out of memory|killed process' | tail -4")
-    emit(ram=ram, count=count, budgetMiB=budget, samples=samples, minimumKiB=minimum,
-         freeKiB=[start_free, end_free], peakKiB=after, oom=oom)
+    emit(**report, samples=samples, minimumKiB=minimum, oom=oom)
     if samples < 6 or minimum < 1024 or oom:
         raise RuntimeError(('insufficient sampling, memory or OOM', samples, minimum, oom))
-    for name, peaks in before.items():
-        if after[name].keys() != peaks.keys() or any(after[name][p] < v for p, v in peaks.items()):
-            raise RuntimeError(('process changed', name, peaks, after[name]))
+    if changed or regressed:
+        failures = []
+        if changed:
+            failures.append(('process identity changed', changed))
+        if regressed:
+            failures.append(('VmHWM regression (KiB)', regressed))
+        raise RuntimeError(failures)
 
 
 def volume(row):
