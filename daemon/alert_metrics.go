@@ -175,7 +175,7 @@ func (e *alertEval) aggregateWindow(targets map[string]bool, start, end int64) {
 	}
 	var coverage int64
 	if e.h != nil && len(byKey) > 0 {
-		for _, tier := range e.h.tiers {
+		for _, tier := range e.h.orderedTiers() {
 			for i := len(tier) - 1; i >= 0; i-- {
 				f := tier[i]
 				if f.End <= start {
