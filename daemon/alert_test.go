@@ -62,7 +62,8 @@ func TestAlertLifecycle(t *testing.T) {
 	if r.Signals()["alerts.active"] != 1 {
 		t.Fatal("unknown cleared")
 	}
-	if _, err := m.Write(context.Background(), r, "ack", []byte(`{"id":"a"}`)); err != nil {
+	ack, _ := json.Marshal(map[string]string{"id": "a", "incidentRef": m.Snapshot().(alertSnapshot).States["a"].IncidentRef})
+	if _, err := m.Write(context.Background(), r, "ack", ack); err != nil {
 		t.Fatal(err)
 	}
 	raw, _ := json.Marshal(m.Snapshot())

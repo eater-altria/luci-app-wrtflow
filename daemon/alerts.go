@@ -138,16 +138,17 @@ func (c alertCondition) global() bool {
 func alertLevel(v string) bool { return v == "warning" || v == "info" || v == "critical" }
 
 type alertState struct {
-	Receipt   *alertReceipt `json:"receipt,omitempty"`
-	Active    bool          `json:"active"`
-	Ack       bool          `json:"ack"`
-	Since     int64         `json:"since"`
-	Hits      int           `json:"hits"`
-	Last      int64         `json:"last"`
-	Mute      int64         `json:"mute"`
-	Seen      int64         `json:"seen"`
-	SampleEnd int64         `json:"sampleEnd,omitempty"`
-	Opened    bool          `json:"opened,omitempty"`
+	IncidentRef string        `json:"incidentRef,omitempty"`
+	Receipt     *alertReceipt `json:"receipt,omitempty"`
+	Active      bool          `json:"active"`
+	Ack         bool          `json:"ack"`
+	Since       int64         `json:"since"`
+	Hits        int           `json:"hits"`
+	Last        int64         `json:"last"`
+	Mute        int64         `json:"mute"`
+	Seen        int64         `json:"seen"`
+	SampleEnd   int64         `json:"sampleEnd,omitempty"`
+	Opened      bool          `json:"opened,omitempty"`
 }
 type alertEntry struct {
 	outcome    *alertOutcome
@@ -279,13 +280,16 @@ func (a *alertEngine) apply(r *Runtime, v any) {
 			}
 		}
 	}
-	if a.cfg.Zone != c.Zone || !reflect.DeepEqual(a.cfg.Rules, c.Rules) {
+	// A pending observation belongs to its original recipients and mask.
+	// Workers already inside View also check generation before committing.
+	if !sameChannels || a.cfg.Zone != c.Zone || !reflect.DeepEqual(a.cfg.Rules, c.Rules) {
 		a.next = 0
 		a.scheduled = nil
 	}
 	a.bind(c)
 	a.runtime = r
 	a.cfg = c
+	a.trimCounters(a.Channels, "")
 	a.generation++
 	a.publish(r)
 }
@@ -384,7 +388,15 @@ func (a *alertEngine) restore(raw json.RawMessage) error {
 		if !alertID.MatchString(id) || s.Hits < 0 || s.Hits > 720 || s.SampleEnd < 0 || s.Opened && !s.Active || s.Mute < 0 || s.Last < 0 || s.Seen < 0 || s.Since < 0 || s.Ack && !s.Active {
 			return errInvalid
 		}
+		if s.IncidentRef != "" && (!s.Active || !alertID.MatchString(s.IncidentRef)) {
+			return errInvalid
+		}
 		if s.Active {
+			// Migrate active incidents from snapshots predating instance references.
+			if s.IncidentRef == "" {
+				s.IncidentRef = configNonce()
+				v.States[id] = s
+			}
 			v.Active++
 		}
 	}
@@ -398,7 +410,11 @@ func (a *alertEngine) restore(raw json.RawMessage) error {
 	if a.generation != 0 {
 		v.bind(a.cfg)
 	}
-	a.trimCounters(v.Channels, "")
+	// Cold startup loads the snapshot before settings. Defer eviction until
+	// apply knows which channels are enabled.
+	if a.generation != 0 || len(a.cfg.Channels) > 0 {
+		a.trimCounters(v.Channels, "")
+	}
 	a.alertSnapshot = v
 	if a.runtime != nil {
 		a.publish(a.runtime)
@@ -441,11 +457,17 @@ func (a *alertEngine) write(_ context.Context, r *Runtime, op string, raw json.R
 	ok := map[string]bool{"ok": true}
 	switch op {
 	case "ack":
-		var p struct{ ID string }
-		if decodeArgs(raw, &p) != nil || !a.States[p.ID].Active {
+		var p struct {
+			ID          string `json:"id"`
+			IncidentRef string `json:"incidentRef"`
+		}
+		if decodeArgs(raw, &p) != nil || !alertID.MatchString(p.ID) || !alertID.MatchString(p.IncidentRef) {
 			return nil, errInvalid
 		}
 		s := a.States[p.ID]
+		if !s.Active || s.IncidentRef != p.IncidentRef {
+			return nil, errors.New("incident_changed")
+		}
 		s.Ack = true
 		a.States[p.ID] = s
 	case "mute":

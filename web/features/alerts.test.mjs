@@ -373,6 +373,7 @@ test('alerts binds every action to the displayed editor across sessions', async 
       'alerts.ack',
       'alerts.mute',
       'alerts.unmute',
+      'incident',
       'status',
       'fallback',
       'crossing',
@@ -389,7 +390,8 @@ test('alerts binds every action to the displayed editor across sessions', async 
       await page.addScriptTag({ content: bundle.outputFiles[0].text })
       await page.evaluate(async (op) => {
         window.writes = []
-        let current = 'OLD',
+        let incident = 'first',
+          current = 'OLD',
           split = false,
           release
         const context = { privacy: false, now: 100, toast() {} }
@@ -430,7 +432,7 @@ test('alerts binds every action to the displayed editor across sessions', async 
             return ok({
               revision: op === 'fallback' ? undefined : current,
               active: 1,
-              states: { a: { active: true, mute: op === 'alerts.unmute' ? 400 : 0 } }
+              states: { a: { active: true, incidentRef: incident, mute: op === 'alerts.unmute' ? 400 : 0 } }
             })
           if (method === 'alerts.history') {
             if (split) {
@@ -448,6 +450,13 @@ test('alerts binds every action to the displayed editor across sessions', async 
             }
             return ok({ revision: op === 'fallback' ? undefined : current, alerts: [] })
           }
+          if (method === 'alerts.ack') {
+            window.lastRef = args.incidentRef
+            if (op === 'incident' && args.incidentRef !== incident) {
+              writes.push([method, args.revision])
+              return Response.json({ error: 'incident_changed' })
+            }
+          }
           writes.push([method, args.revision])
           if (args.revision !== current) return Response.json({ error: 'config_changed' })
           return ok({ ok: true })
@@ -459,6 +468,10 @@ test('alerts binds every action to the displayed editor across sessions', async 
         )
         await host.update(app.mount, context)
         window.advance = async () => {
+          if (op === 'incident') {
+            incident = 'second'
+            return
+          }
           if (op === 'split') {
             split = true
             return host.update(app.mount, context)
@@ -472,6 +485,21 @@ test('alerts binds every action to the displayed editor across sessions', async 
       await page.waitForSelector('[data-action=ack]')
       await page.fill('[name=zone]', 'Asia/Shanghai')
       await page.evaluate(() => advance())
+      if (op === 'incident') {
+        await page.click('[data-action=ack]')
+        assert.equal(await page.evaluate(() => window.lastRef), 'first')
+        await page.waitForFunction(
+          () => document.querySelector('[data-action=ack]')?.dataset.incidentRef === 'second',
+          null,
+          { timeout: 2500 }
+        )
+        assert.equal(await page.evaluate(() => writes.length), 1)
+        assert.equal(await page.inputValue('[name=zone]'), 'Asia/Shanghai')
+        await page.click('[data-action=ack]')
+        assert.equal(await page.evaluate(() => window.lastRef), 'second')
+        await page.close()
+        continue
+      }
       if (!['status', 'fallback', 'crossing', 'historyCrossing', 'split'].includes(op)) {
         await page.evaluate(
           (op) =>

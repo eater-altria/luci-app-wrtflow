@@ -146,7 +146,7 @@ func TestAlertEditorRevision(t *testing.T) {
 		t.Fatal("mismatched status revision")
 	}
 	actions := map[string]map[string]any{
-		"alerts.ack":  {"id": "a"},
+		"alerts.ack":  {"id": "a", "incidentRef": status["states"].(map[string]any)["a"].(map[string]any)["incidentRef"]},
 		"alerts.mute": {"id": "a", "seconds": 3600},
 		"alerts.test": {"kind": "webhook"},
 	}

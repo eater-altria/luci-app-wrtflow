@@ -350,6 +350,7 @@ func (a *alertEngine) step(r *Runtime, q alertRule, t int64, yes, known bool) {
 		if known && s.Active {
 			a.record(r, q, q.Target, t, &s, true)
 			s.Active = false
+			s.IncidentRef = ""
 			s.Ack = false
 		}
 		if !s.Active {
@@ -363,6 +364,7 @@ func (a *alertEngine) step(r *Runtime, q alertRule, t int64, yes, known bool) {
 		s.Hits = min(720, s.Hits+1)
 		if s.Hits >= q.Count && t-s.Since >= q.Duration {
 			s.Active = true
+			s.IncidentRef = configNonce()
 			a.record(r, q, q.Target, t, &s, false)
 		}
 	}

@@ -43,8 +43,8 @@ const labels = {
   token: '令牌',
   chat: '会话 ID'
 }
-const action = (k, label, id = '') =>
-  `<button type="button" data-action="${k}" data-id="${esc(id)}">${label}</button>`
+const action = (k, label, id = '', ref = '') =>
+  `<button type="button" data-action="${k}" data-id="${esc(id)}"${ref ? ` data-incident-ref="${esc(ref)}"` : ''}>${label}</button>`
 const input = (key, label, value, type = 'text', attrs = '') =>
   `<label>${label}<input name="${key}" type="${type}" autocomplete="off" value="${esc(value)}" ${attrs}></label>`
 const select = (key, label, value, opts) =>
@@ -374,7 +374,7 @@ export async function mount(root, ctx) {
         (entries
           .map(([id, v]) => {
             const muted = v.mute > ctx.now
-            return `<div class="al-row"><span>${ctx.privacy ? '规则' : esc(n.get(id) || id)} · ${v.active ? (v.ack ? '已确认' : '告警中') : v.hits ? '持续观察' : '未触发'}${muted ? ' · 静默至 ' + stamp(v.mute) : ''}</span>${saved && ctx.writable && !ctx.privacy ? '<div class="al-actions">' + (v.active && !v.ack ? action('ack', '确认', id) : '') + action(muted ? 'unmute' : 'mute', muted ? '解除静默' : '静默 1 小时', id) + '</div>' : ''}</div>`
+            return `<div class="al-row"><span>${ctx.privacy ? '规则' : esc(n.get(id) || id)} · ${v.active ? (v.ack ? '已确认' : '告警中') : v.hits ? '持续观察' : '未触发'}${muted ? ' · 静默至 ' + stamp(v.mute) : ''}</span>${saved && ctx.writable && !ctx.privacy ? '<div class="al-actions">' + (v.active && !v.ack && typeof v.incidentRef === 'string' && v.incidentRef ? action('ack', '确认', id, v.incidentRef) : '') + action(muted ? 'unmute' : 'mute', muted ? '解除静默' : '静默 1 小时', id) + '</div>' : ''}</div>`
           })
           .join('') || '暂无启用的规则')
       log.innerHTML =
@@ -445,7 +445,11 @@ export async function mount(root, ctx) {
     const editor = saved
     try {
       const args =
-        k === 'test' ? { kind: id } : k === 'ack' ? { id } : { id, seconds: k === 'mute' ? 3600 : 0 }
+        k === 'test'
+          ? { kind: id }
+          : k === 'ack'
+            ? { id, incidentRef: b.dataset.incidentRef }
+            : { id, seconds: k === 'mute' ? 3600 : 0 }
       if (version) args.revision = version
       await ctx.write('alerts.' + (k === 'unmute' ? 'mute' : k), args)
       ctx.toast(k === 'test' ? '测试已排队，请查看发送统计' : '状态已更新')
@@ -453,6 +457,11 @@ export async function mount(root, ctx) {
     } catch (err) {
       if (editor !== saved || ctx.signal?.aborted) return
       if (err?.message === 'config_changed') return changed()
+      if (err?.message === 'incident_changed') {
+        b.disabled = true
+        ctx.toast('本次告警已结束或已重新触发，请核对最新状态。')
+        return refresh()
+      }
       ctx.toast('操作失败，请检查规则或渠道状态')
     } finally {
       busy = false
