@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"net/netip"
@@ -29,43 +30,82 @@ func (n serviceCounts) report(o *Observation) {
 	}
 }
 
-// Omitted options retain their zero value. An explicit null must not
-// silently select the same defaults as an omitted UCI option.
-type redirectText string
+// UCI option names are case-sensitive. Struct decoding would also match
+// "Enabled", potentially overriding an explicit "enabled": "no".
+type redirectOptions map[string]json.RawMessage
 
-func (v *redirectText) UnmarshalJSON(data []byte) error {
-	var text string
-	if json.Unmarshal(data, &text) != nil || strings.TrimSpace(text) == "" {
-		return errInvalid
+func (o redirectOptions) text(key, fallback string) (string, bool) {
+	raw, ok := o[key]
+	if !ok {
+		return fallback, true
 	}
-	*v = redirectText(text)
-	return nil
+	var value string
+	if json.Unmarshal(raw, &value) != nil || strings.TrimSpace(value) == "" {
+		return "", false
+	}
+	return value, true
 }
 
-type redirectProtocols []string
-
-func (p *redirectProtocols) UnmarshalJSON(data []byte) error {
-	var tokens []string
-	if data[0] == '[' {
-		if json.Unmarshal(data, &tokens) != nil || len(tokens) == 0 {
-			return errInvalid
+// Keep only two protocols. Commit the diagnostics only after the entire
+// option passes type validation, even if the last element is malformed.
+func (counts *serviceCounts) redirectProtocols(raw json.RawMessage) ([]string, bool) {
+	if raw == nil {
+		return []string{"tcp", "udp"}, true
+	}
+	protocols := make([]string, 0, 2)
+	var invalid, duplicate int
+	add := func(proto string) {
+		switch {
+		case proto != "tcp" && proto != "udp":
+			invalid++
+		case slices.Contains(protocols, proto):
+			duplicate++
+		default:
+			protocols = append(protocols, proto)
+		}
+	}
+	scan := func(p string) bool {
+		if strings.TrimSpace(p) == "" {
+			return false
+		}
+		start := -1
+		for i, r := range p {
+			if unicode.IsSpace(r) {
+				if start >= 0 {
+					add(p[start:i])
+					start = -1
+				}
+			} else if start < 0 {
+				start = i
+			}
+		}
+		if start >= 0 {
+			add(p[start:])
+		}
+		return true
+	}
+	// The enclosing JSON has already been validated. Decode list elements
+	// incrementally so an invalid prefix never allocates a full []string.
+	if raw[0] == '[' {
+		dec := json.NewDecoder(bytes.NewReader(raw))
+		if _, err := dec.Token(); err != nil || !dec.More() {
+			return nil, false
+		}
+		for dec.More() {
+			var token string
+			if dec.Decode(&token) != nil || !scan(token) {
+				return nil, false
+			}
 		}
 	} else {
-		var text string
-		if json.Unmarshal(data, &text) != nil {
-			return errInvalid
-		}
-		tokens = []string{text}
-	}
-	// Validate the entire array before counting even the first protocol.
-	// encoding/json also decodes null array elements as empty strings.
-	for _, token := range tokens {
-		if strings.TrimSpace(token) == "" {
-			return errInvalid
+		var value string
+		if json.Unmarshal(raw, &value) != nil || !scan(value) {
+			return nil, false
 		}
 	}
-	*p = tokens
-	return nil
+	counts.duplicate += duplicate
+	counts.invalid += invalid
+	return protocols, true
 }
 
 // Redirects are hints only. A forward hook still has to see actual DNAT.
@@ -75,14 +115,13 @@ func discoverServices(data []byte) ([]serviceSpec, int, error) {
 	return list, counts.invalid + counts.overflow, err
 }
 func (counts *serviceCounts) discover(data []byte) ([]serviceSpec, error) {
-	var doc struct {
-		Values map[string]json.RawMessage `json:"values"`
-	}
-	if json.Unmarshal(data, &doc) != nil || doc.Values == nil {
+	var doc map[string]json.RawMessage
+	var values map[string]json.RawMessage
+	if json.Unmarshal(data, &doc) != nil || json.Unmarshal(doc["values"], &values) != nil || values == nil {
 		return nil, errInvalid
 	}
-	keys := make([]string, 0, len(doc.Values))
-	for k := range doc.Values {
+	keys := make([]string, 0, len(values))
+	for k := range values {
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
@@ -92,15 +131,13 @@ func (counts *serviceCounts) discover(data []byte) ([]serviceSpec, error) {
 	for _, k := range keys {
 		// Decode status first. Disabled sections may contain unsupported
 		// option types and must not affect other candidates or diagnostics.
-		raw := doc.Values[k]
-		var status struct {
-			Enabled json.RawMessage `json:"enabled"`
-		}
-		if len(raw) == 0 || raw[0] != '{' || json.Unmarshal(raw, &status) != nil {
+		raw := values[k]
+		var opts redirectOptions
+		if json.Unmarshal(raw, &opts) != nil || opts == nil {
 			counts.invalid++
 			continue
 		}
-		if flag := status.Enabled; len(flag) > 0 {
+		if flag := opts["enabled"]; len(flag) > 0 {
 			var value string
 			if flag[0] == '"' {
 				if json.Unmarshal(flag, &value) != nil {
@@ -118,84 +155,58 @@ func (counts *serviceCounts) discover(data []byte) ([]serviceSpec, error) {
 				continue
 			}
 		}
-		var v struct {
-			Name, Target redirectText
-			IP           redirectText `json:"dest_ip"`
-			Port         redirectText `json:"dest_port"`
-			External     redirectText `json:"src_dport"`
-			Proto        redirectProtocols
-		}
-		if json.Unmarshal(raw, &v) != nil {
+		target, ok := opts.text("target", "DNAT")
+		if !ok {
 			counts.invalid++
 			continue
 		}
-		if v.Target != "" && !strings.EqualFold(string(v.Target), "DNAT") {
+		if !strings.EqualFold(target, "DNAT") {
 			continue
 		}
-		if v.Port == "" {
-			v.Port = v.External
-		}
-		port, portErr := strconv.ParseUint(string(v.Port), 10, 16)
-		external, externalErr := strconv.ParseUint(string(v.External), 10, 16)
-		ip, ipErr := netip.ParseAddr(string(v.IP))
-		if portErr != nil || externalErr != nil || ipErr != nil || port == 0 || external == 0 || ip.Zone() != "" || !ip.IsGlobalUnicast() || ip.Is4In6() {
+		name, nameOK := opts.text("name", "")
+		label := cleanName(name)
+		if !nameOK || (name != "" && label == "") {
 			counts.invalid++
 			continue
 		}
-		// Bound endpoint validation and name sanitisation independently of
-		// repeated protocol tokens in a single UCI redirect.
-		protocols := make([]string, 0, 2)
-		add := func(proto string) {
-			if proto != "tcp" && proto != "udp" {
-				counts.invalid++
-				return
-			}
-			if slices.Contains(protocols, proto) {
-				counts.duplicate++
-				return
-			}
-			protocols = append(protocols, proto)
+		address, addrOK := opts.text("dest_ip", "")
+		src, srcOK := opts.text("src_dport", "")
+		dst, dstOK := opts.text("dest_port", src)
+		port, portErr := strconv.ParseUint(dst, 10, 16)
+		external, externalErr := strconv.ParseUint(src, 10, 16)
+		ip, ipErr := netip.ParseAddr(address)
+		if !addrOK || !srcOK || !dstOK || portErr != nil || externalErr != nil || ipErr != nil ||
+			port == 0 || external == 0 || ip.Zone() != "" || !ip.IsGlobalUnicast() || ip.Is4In6() {
+			counts.invalid++
+			continue
 		}
-		if v.Proto == nil {
-			protocols = append(protocols, "tcp", "udp")
+		protocols, ok := counts.redirectProtocols(opts["proto"])
+		if !ok {
+			counts.invalid++
+			continue
 		}
-		for _, p := range v.Proto {
-			// Scan tokens in place so a long list needs no slice of fields.
-			start := -1
-			for i, r := range p {
-				if unicode.IsSpace(r) {
-					if start >= 0 {
-						add(p[start:i])
-						start = -1
-					}
-				} else if start < 0 {
-					start = i
-				}
-			}
-			if start >= 0 {
-				add(p[start:])
-			}
-		}
-		label := cleanName(string(v.Name))
 		for _, proto := range protocols {
 			name := label
 			if name == "" {
 				name = fmt.Sprintf("%s %d", strings.ToUpper(proto), external)
 			}
 			s := serviceSpec{name, ip.String(), proto, int(port), int(external)}
-			if seen[s.key()] {
-				counts.duplicate++
-				continue
-			}
 			if !s.valid() {
 				counts.invalid++
 				continue
 			}
+			key := s.key()
+			if seen[key] {
+				counts.duplicate++
+				continue
+			}
+			// The ubus response is bounded at 2 MiB. Count each distinct endpoint
+			// once, including endpoints beyond the 64 retained candidates.
+			seen[key] = true
 			if len(out) >= 64 {
 				counts.overflow++
 				continue
 			}
-			seen[s.key()] = true
 			out = append(out, s)
 		}
 	}

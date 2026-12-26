@@ -90,3 +90,57 @@ func TestTrafficB06RedirectSlots(t *testing.T) {
 		t.Fatal(len(s.auto), len(active), c)
 	}
 }
+
+func TestTrafficB07ExactOptions(t *testing.T) {
+	for _, tc := range []struct {
+		options string
+		invalid int
+	}{
+		{`"enabled":"no","Enabled":"yes"`, 0},
+		{`"ENABLED":true,"enabled":"OFF"`, 0},
+		{`"enabled":0,"Enabled":[]`, 0},
+		{`"enabled":true,"name":"\u200b"`, 1},
+		{`"name":"\u0001 \u200b"`, 1},
+		{`"name":"*"`, 1},
+	} {
+		raw := fmt.Sprintf(`{"values":{"a":{%s,"dest_ip":"192.168.3.10","src_dport":"443"},"b":{"dest_ip":"192.168.3.10","src_dport":"443","Name":"wrong","Proto":"udp","DEST_IP":"192.168.3.20","SRC_DPORT":"80","DEST_PORT":"81","Target":"SNAT","Enabled":"no"}}}`, tc.options)
+		var c serviceCounts
+		list, err := c.discover([]byte(raw))
+		if err != nil || c != (serviceCounts{invalid: tc.invalid}) || len(list) != 2 || list[0] != (serviceSpec{"TCP 443", "192.168.3.10", "tcp", 443, 443}) || list[1] != (serviceSpec{"UDP 443", "192.168.3.10", "udp", 443, 443}) {
+			t.Errorf("%s: %+v %+v %v", tc.options, list, c, err)
+		}
+	}
+}
+
+func TestTrafficB07OverflowDedup(t *testing.T) {
+	var rows []string
+	for i := 0; i < 66; i++ {
+		rows = append(rows, fmt.Sprintf(`"a%02d":{"proto":"tcp","dest_ip":"192.168.3.10","src_dport":"%d"}`, i, 8000+min(i, 64)))
+	}
+	var c serviceCounts
+	list, err := c.discover([]byte(`{"values":{` + strings.Join(rows, ",") + `}}`))
+	if err != nil || len(list) != 64 || list[63].Port != 8063 || c != (serviceCounts{duplicate: 1, overflow: 1}) {
+		t.Fatal(err, len(list), c)
+	}
+}
+
+func TestTrafficB07CanonicalFields(t *testing.T) {
+	canonical := `"enabled":"YES","name":"live","target":"dnat","proto":["udp","tcp"],"dest_ip":"192.168.3.10","src_dport":"443","dest_port":"8443"`
+	aliases := `"Enabled":"no","Name":"wrong","Target":"SNAT","PROTO":null,"Dest_IP":"192.168.3.20","Src_Dport":"80","Dest_Port":"81"`
+	for _, fields := range []string{canonical + "," + aliases, aliases + "," + canonical} {
+		var c serviceCounts
+		list, err := c.discover([]byte(`{"values":{"a":{` + fields + `}},"Values":{}}`))
+		if err != nil || c != (serviceCounts{}) || len(list) != 2 || list[0] != (serviceSpec{"live", "192.168.3.10", "udp", 8443, 443}) || list[1] != (serviceSpec{"live", "192.168.3.10", "tcp", 8443, 443}) {
+			t.Fatal(list, c, err)
+		}
+	}
+}
+
+func TestTrafficB07MalformedProtocolList(t *testing.T) {
+	raw := []byte(`{"values":{"a":{"dest_ip":"192.168.3.10","src_dport":"443","proto":["tcp","tcp","icmp",` + strings.Repeat("null,", 40000) + `null]}}}`)
+	var c serviceCounts
+	list, err := c.discover(raw)
+	if err != nil || len(list) != 0 || c != (serviceCounts{invalid: 1}) {
+		t.Fatal(list, c, err)
+	}
+}
