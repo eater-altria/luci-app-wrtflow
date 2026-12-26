@@ -95,3 +95,11 @@ LuCI 经 ubus 回退读取时，保留 request 输入和 response 字符串。�
 原始 `devices.state.gz`、`quality.state.gz` 保持 r1 可解码的字段集合。独立的私有 `devices-extra.state.gz` 和 `quality-extra.state.gz` 只记录扩展证据，按原始状态 JSON 的 SHA-256 绑定主文件。额外证据缺失、损坏或与主文件不符时不得覆盖主档案。扩展记录失效时，原有档案、基础观测、已累计时长与历史记录仍可用。降级前先制作完整私有备份，停用旧版无法识别的探测类型和规则。
 
 存储层接收 `splitDeviceState(in map[string]deviceRecord) (base map[string]deviceRecord, evidence any)` 与 `splitQualityState(in qualityHistory) (base qualityHistory, evidence any)`。无扩展证据时返回 `nil`。恢复入口 `joinDeviceState(base, evidence json.RawMessage) (json.RawMessage, error)` 和 `joinQualityState(base, evidence json.RawMessage) (json.RawMessage, error)` 只补回新字段，补完后仍执行各模块的完整校验。主档及扩展各自的 JSON 上限为 1 MiB。
+
+## r3 的 PPPoE 对照和计量选择
+
+- `WANState` 新增可选 `carrier` 和 `counterDevice`。`device` 保持 netifd 三层接口，仅在协议为 `pppoe` 且存在不同的合法 `device` 与 `l3_device` 时设置 `carrier`。`counterDevice` 为当前选择并通过检查的实际计量接口名，无法计量时省略。网络质量、服务、本机入站出站和终端过滤继续使用原来的三层设备和网络边界。
+- `traffic.diagnostics.pppoe` 可选数组，按当前选中的逻辑外网给出 `{name,logical,carrier,source,session,underlay}`。`logical` 是 PPP 接口名，`carrier` 是承载接口名，`source` 为 `logical`、`carrier` 或 `unavailable`。`session` 和 `underlay` 都是 `{down,up,seconds}`。取所选时间内这两个接口原始列均有读数的相同区间，保持字节裁剪和秒数一致。秒数为零时未知。显示的是当前映射的接口历史，无法证明历史上始终为同一拓扑或会话。接口列进入 WAN 汇总最多一次。字段和告警均不影响原有有符号差额。
+- 若下载或上传方向的两层字节绝对差达到 128 KiB 且不低于较大读数的 15%，诊断返回一条 `pppoe_gap` 提示。阈值仅用于引导检查。封装、共享承载和流量卸载都可能影响差异。不能仅凭差值确认卸载或归因到代理。
+- `traffic` 配置可选 `pppoeCarriers`，键为 `wans` 中明确选择的逻辑网络名，值为此 PPPoE 网络的独占承载接口名，最多八项，禁止重复承载或使用回环设备。默认空映射，空映射持久化省略。只在管理员明确设置后影响后续 WAN 汇总，旧历史不回算。应用新的来源时重新建基线。网络变更、接口重建、绑定不符、非 PPPoE、共用承载或上下层重叠时，受影响的在线 WAN 汇总留空并提示 `pppoe_conflict`，不悄悄换层。已确认离线的线路保留原有多 WAN 行为。所选外网中每条路径只取一个计数器，服务和探测仍跟随逻辑接口。
+- 旧版不认识 `pppoeCarriers`。回退前清空并保存，或恢复与原包配套的配置。保留原生接口列、独立路由器流量及负差异。透明代理、路由器反代和旧中继可能观察到同一业务的不同连接，不能把终端和本机相加作为外网总量。旧中继规则只匹配解析到的 LAN 接口，规则存在不代表已经测到了流量。
