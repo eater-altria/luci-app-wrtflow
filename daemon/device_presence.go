@@ -207,11 +207,14 @@ func (b *deviceBook) sample(r *Runtime, s Sample) {
 		return
 	}
 	if now < b.prev {
+		b.prev = now
+		b.hints = deviceHintsCache{}
 		for _, d := range b.records {
-			d.Clock.Continuous = 0
+			d.Clock.rollback(now)
 			if d.Union != nil {
-				d.Union.Continuous = 0
+				d.Union.rollback(now)
 			}
+			d.Addresses = slices.DeleteFunc(d.Addresses, func(a deviceAddress) bool { return a.At > now })
 			d.active = 0
 			d.state = "unknown"
 		}
@@ -243,7 +246,7 @@ func (b *deviceBook) sample(r *Runtime, s Sample) {
 			if v.Down != 0 || v.Up != 0 {
 				if d := get(v.Key, now); d != nil {
 					d.active = now
-					d.Last = max(d.Last, now)
+					d.observeAt(now)
 				}
 			}
 		}
@@ -255,7 +258,9 @@ func (b *deviceBook) sample(r *Runtime, s Sample) {
 			}
 			if h.reachable {
 				d.active = max(d.active, b.hints.at)
-				d.Last = max(d.Last, b.hints.at)
+				if d.Last > now || d.Last < b.hints.at {
+					d.observeAt(b.hints.at)
+				}
 			}
 			d.First = min(d.First, b.hints.at)
 			for _, ip := range h.ips {
@@ -359,4 +364,14 @@ func (c *deviceClock) transition(now int64, state string) {
 			c.Timeline = c.Timeline[1:]
 		}
 	}
+}
+
+func (d *deviceRecord) observeAt(at int64) {
+	d.First = min(d.First, at)
+	d.Last = at
+}
+func (c *deviceClock) rollback(now int64) {
+	c.Continuous = 0
+	c.Timeline = slices.DeleteFunc(c.Timeline, func(t deviceTransition) bool { return t.At > now })
+	c.transition(now, "unknown")
 }
