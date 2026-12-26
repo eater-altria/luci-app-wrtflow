@@ -106,17 +106,36 @@ func (c relayConfig) resolve(lan Network) (matches []relayMatch, ignored int) {
 	return
 }
 
+// Match the sampler's first eligible LAN, including its choice of gateway
+// when multiple LANs have overlapping prefixes.
+func (m relayMatch) device(lans []Network) string {
+	for _, lan := range lans {
+		if gw := lan.gatewayFor(m.addr.Addr()); gw.IsValid() && gw == m.gateway {
+			return lan.L3
+		}
+	}
+	return ""
+}
+
 // Match the server port on both legs. Peer, transport and port must all
 // match before the usual local-prefix exclusion. Reuse the normal MAC/IP
 // counter and return immediately, so each packet is attributed only once.
-func writeRelays(chain *strings.Builder, matches []relayMatch, family, set, key, other string) {
-	port := "sport"
+func writeRelays(chain *strings.Builder, lans []Network, matches []relayMatch, family, set, key, other string) {
+	port, dev := "sport", "iifname"
 	if key == "daddr" {
-		port = "dport"
+		port, dev = "dport", "oifname"
 	}
 	for _, m := range matches {
 		if m.addr.Addr().Is6() != (family == "ip6") {
 			continue
+		}
+		// A single LAN is already scoped by its ingress and egress hooks.
+		if len(lans) > 1 {
+			device := m.device(lans)
+			if device == "" {
+				continue
+			}
+			fmt.Fprintf(chain, "%s %q ", dev, device)
 		}
 		fmt.Fprintf(chain, "%s %s %s %s %s %s %s %s %d update @%s { ether %s . %s %s } return comment \"wrtflow-relay\"\n",
 			family, other, m.gateway, family, key, m.addr.Addr(), m.proto, port, m.addr.Port(), set, key, family, key)

@@ -197,7 +197,7 @@ func edgeRules(lans []Network, exclude []string, relays []relayMatch, peers ...n
 					fmt.Fprintf(chain, "%s %s %s return\n%s %s %s return\n", family, key, cidr, family, other, cidr)
 				}
 			}
-			writeRelays(chain, relays, family, name, key, other)
+			writeRelays(chain, lans, relays, family, name, key, other)
 			// Separate return rules allow overlapping delegated IPv6 prefixes.
 			for _, cidr := range append(skip, local...) {
 				fmt.Fprintf(chain, "%s %s %s return\n", family, other, cidr)
