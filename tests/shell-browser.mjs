@@ -309,7 +309,10 @@ async function rangeAndPrivacy(regressions) {
   const data = page.waitForRequest('**/data?*')
   await page.click('#navigation [data-view=devices]')
   const params = new URL((await data).url()).searchParams
-  if (+params.get('to') - Number(params.get('from')) > 93 * 86400)
+  if (
+    +params.get('to') - Number(params.get('from')) !== 93 * 86400 ||
+    +params.get('to') !== Date.parse('2025-01-01T02:00:00+08:00') / 1000
+  )
     regressions.push('long range leaked into legacy view')
   await page.waitForSelector('#device-extension:has-text("PrivatePhone")')
   const detached = await page.evaluate(() => {

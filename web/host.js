@@ -7,6 +7,7 @@ export function featureHost(container, connect, report) {
     page.ctx.writable = false
     page.ctx.data = null
     page.controller.abort()
+    page.reader?.abort()
     page.root.remove()
     page.callbacks.clear()
     try {
@@ -15,13 +16,25 @@ export function featureHost(container, connect, report) {
       report(err)
     }
   }
-  async function update(mount, context) {
+  async function update(mount, context, { read, preempt = true } = {}) {
     if (!mount) return
+    if (active && active.ctx.privacy !== context.privacy) dispose()
     if (active) {
       const page = active
-      // Serialize overlapping range changes and skip superseded queued work.
+      // Keep periodic refreshes serialized. For an explicit analytics range
+      // change, cancel only the reads, leaving the editor and mount signal intact.
+      const interrupt =
+        preempt &&
+        page.reader &&
+        page.callbacks.size &&
+        (page.ctx.from !== context.from || page.ctx.to !== context.to)
+      if (interrupt) {
+        page.reader.abort()
+        page.reader = new AbortController()
+      }
       page.pending = context
-      page.ready = page.ready.then(async () => {
+      const previous = interrupt ? Promise.resolve() : page.ready
+      page.ready = previous.then(async () => {
         if (active !== page || page.pending !== context) return
         Object.assign(page.ctx, context)
         for (const fn of [...page.callbacks]) {
@@ -38,6 +51,7 @@ export function featureHost(container, connect, report) {
     const root = document.createElement('div')
     const page = (active = {
       controller: new AbortController(),
+      reader: read ? new AbortController() : null,
       callbacks: new Set(),
       root,
       ctx: { ...context }
@@ -64,8 +78,15 @@ export function featureHost(container, connect, report) {
             if (signal.aborted) throw signal.reason
             if ((method === 'write' || method === 'save') && !page.ctx.writable)
               throw new Error('forbidden')
+            // Standalone hosts may provide only connect(). In that case the
+            // request can still be superseded even if transport cancellation is unavailable.
+            if (method === 'read' && args[0] === 'analytics.report') page.reader ??= new AbortController()
+            const reading = method === 'read' && page.reader?.signal
             try {
-              return await api[method](...args)
+              const response =
+                reading && read ? await read(args[0], args[1], reading) : await api[method](...args)
+              if (reading?.aborted) throw reading.reason
+              return response
             } catch (err) {
               if (active === page && err?.message === 'session') report(err)
               throw err

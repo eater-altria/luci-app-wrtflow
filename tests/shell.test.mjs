@@ -134,3 +134,38 @@ test('overlapping refresh callbacks finish in order and skip superseded ranges',
   assert.deepEqual(calls, [1, -1, 3, -3])
   host.dispose()
 })
+
+test('superseded analytics reads cannot publish a late response even if transport ignores abort', async (t) => {
+  globalThis.document = { createElement: () => ({ remove() {} }) }
+  t.after(() => delete globalThis.document)
+  const calls = [],
+    renders = []
+  let release
+  const old = new Promise((resolve) => (release = resolve))
+  const host = featureHost(
+    { replaceChildren() {} },
+    async () => ({
+      read: async (_, args) => {
+        calls.push(args.from)
+        if (args.from === 2) await old
+        return args.from
+      }
+    }),
+    assert.fail
+  )
+  function mount(_, ctx) {
+    const refresh = async () => renders.push(await ctx.read('analytics.report', { from: ctx.from }))
+    ctx.refresh(refresh)
+    return refresh()
+  }
+  await host.update(mount, { from: 1, to: 10 })
+  const second = host.update(mount, { from: 2, to: 10 })
+  await Promise.resolve()
+  const third = host.update(mount, { from: 3, to: 10 })
+  await Promise.resolve()
+  assert.deepEqual(calls, [1, 2, 3])
+  release()
+  await Promise.all([second, third])
+  assert.deepEqual(renders, [1, 3])
+  host.dispose()
+})
