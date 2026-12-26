@@ -25,7 +25,7 @@ func (b *deviceBook) read(ctx context.Context, r *Runtime, op string, raw json.R
 		}
 		b.Lock()
 		defer b.Unlock()
-		return map[string]any{"devices": b.views(now, true), "full": len(b.records) >= deviceCapacity}, nil
+		return map[string]any{"devices": b.inventory(now, true, true), "full": len(b.records) >= deviceCapacity}, nil
 	}
 	if op != "detail" {
 		return nil, errMethod
@@ -100,6 +100,12 @@ func (b *deviceBook) read(ctx context.Context, r *Runtime, op string, raw json.R
 				totals[key] += float64(p.Down) + float64(p.Up)
 				if key == v.Key {
 					part.add(p)
+					for x := lo; x < hi; {
+						i := (x - a.From) / step
+						z := min(hi, a.From+(i+1)*step)
+						bins[i].add(val.part(x-f.Start, z-f.Start, n))
+						x = z
+					}
 				}
 			}
 		}
@@ -135,7 +141,6 @@ func (b *deviceBook) read(ctx context.Context, r *Runtime, op string, raw json.R
 			i := (x - a.From) / step
 			z := min(hi, a.From+(i+1)*step)
 			bins[i].Seconds += z - x
-			bins[i].add(part.part(x-lo, z-lo, hi-lo))
 			x = z
 		}
 	})

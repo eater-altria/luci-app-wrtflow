@@ -86,6 +86,47 @@ func TestDeviceExpanded(t *testing.T) {
 		t.Fatal(h)
 	}
 }
+func TestDeviceCurvePrefixes(t *testing.T) {
+	r, b, h := deviceFixture()
+	s := deviceTick(100, Value{deviceA, Bytes{1, 0}}, Value{deviceB, Bytes{1, 0}})
+	h.tiers[2] = []Frame{s.Frame}
+	b.sample(r, s)
+	deviceGroupOp(t, b, r, "merge")
+	raw, _ := json.Marshal(map[string]any{"key": deviceA, "zone": "UTC", "from": 95, "to": 100})
+	d, err := b.read(context.Background(), r, "detail", raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, _ := json.Marshal(d.(map[string]any)["series"])
+	if string(got) != "[0,0,0,0,2]" {
+		t.Fatal(string(got))
+	}
+}
+func TestDeviceCompactList(t *testing.T) {
+	r, b, _ := deviceFixture()
+	for i := 0; i < 500; i++ {
+		k := fmt.Sprintf("d:02:00:00:00:%02x:%02x", i/256, i%256)
+		d := &deviceRecord{First: 100, Last: 100, state: "online", Profile: deviceProfile{Name: strings.Repeat("n", 64), Note: strings.Repeat("x", 160), Group: strings.Repeat("g", 32), Kind: "smartphone", Icon: "smartphone"}}
+		for j := 0; j < 8; j++ {
+			d.Profile.Tags = append(d.Profile.Tags, fmt.Sprintf("%024d", j))
+			d.address(k, fmt.Sprintf("2001:abcd:abcd:abcd:abcd:abcd:abcd:abc%d", j), 1900000000)
+		}
+		for j := 0; j < 16; j++ {
+			d.Clock.Timeline = append(d.Clock.Timeline, deviceTransition{1900000000, "unknown"})
+		}
+		b.records[k] = d
+	}
+	data, e := b.read(context.Background(), r, "list", []byte("{}"))
+	if e != nil {
+		t.Fatal(e)
+	}
+	raw, _ := json.Marshal(data)
+	t.Log(len(raw))
+	if len(raw) > 1<<20 || strings.Contains(string(raw), `"timeline"`) {
+		t.Fatal("oversized list")
+	}
+}
+
 func TestDeviceAlternatingMembers(t *testing.T) {
 	r, b, _ := deviceFixture()
 	a, c := Value{deviceA, Bytes{1, 0}}, Value{deviceB, Bytes{1, 0}}
