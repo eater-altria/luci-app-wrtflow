@@ -1,3 +1,4 @@
+import { saveConfig } from './config-feedback.js'
 import { esc, format, duration, stamp } from '../lib.js'
 
 const labels = {
@@ -67,20 +68,26 @@ export function connect(root, ctx, method, render, editor, parse, bind) {
     if (e.target.closest('[data-retry]')) refresh()
   }
   ctx.refresh(refresh)
-  const load = async () => {
+  const load = async (current, warning) => {
     if (!ctx.writable || ctx.privacy) {
       config.hidden = true
       return
     }
     try {
-      const initial = await ctx.config('traffic')
+      const initial = current ?? (await ctx.config('traffic'))
       if (ctx.signal.aborted) return
       config.innerHTML = editor(initial)
       const form = config.querySelector('form')
       const status = form.querySelector('output')
+      const fields = form.querySelector('fieldset')
+      if (warning) {
+        config.querySelector('details').open = true
+        status.textContent = warning
+      }
+      let locked = false
       form.onsubmit = async (e) => {
         e.preventDefault()
-        if (!ctx.writable || ctx.privacy || ctx.signal.aborted) return
+        if (fields.disabled || !ctx.writable || ctx.privacy || ctx.signal.aborted) return
         let patch
         try {
           patch = parse(form, defaultLAN)
@@ -92,7 +99,6 @@ export function connect(root, ctx, method, render, editor, parse, bind) {
           status.textContent = '请检查输入格式、重复项和数量限制。'
           return
         }
-        const fields = form.querySelector('fieldset')
         fields.disabled = true
         status.textContent = '正在保存…'
         try {
@@ -107,8 +113,19 @@ export function connect(root, ctx, method, render, editor, parse, bind) {
             const revision = (latest.revision ?? 0) + 1
             if (!Number.isSafeInteger(revision) || revision < 1) throw Error()
             const expected = ctx.revision?.('traffic', latest)
-            const result = await ctx.save('traffic', { ...latest, ...patch, revision }, expected)
-            if (ctx.signal.aborted) return
+            const { next: result, warning } = await saveConfig(
+              ctx,
+              'traffic',
+              { ...latest, ...patch, revision },
+              expected
+            )
+            if (ctx.signal.aborted || !ctx.writable || ctx.privacy) return
+            if (warning) {
+              locked = true
+              if (result) return load(result, warning)
+              status.textContent = warning + '请重新打开页面。'
+              return
+            }
             for (const k of Object.keys(patch)) initial[k] = result[k]
             status.textContent = '配置已保存。规则加载后需连续两次有效采样，请在计量诊断中确认覆盖情况。'
           }, ctx.signal)
@@ -120,14 +137,14 @@ export function connect(root, ctx, method, render, editor, parse, bind) {
             ? '配置已在别处更新，请重新打开页面后再编辑。'
             : '保存失败，请检查配置、权限和服务状态。'
         } finally {
-          fields.disabled = false
+          fields.disabled = locked
         }
       }
     } catch {
       if (!ctx.signal.aborted) {
         config.innerHTML =
           '<p role="alert">配置读取失败，未启用编辑。</p><button type="button">重试</button>'
-        config.querySelector('button').onclick = load
+        config.querySelector('button').onclick = () => load()
       }
     }
   }

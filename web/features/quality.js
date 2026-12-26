@@ -1,3 +1,4 @@
+import { saveConfig } from './config-feedback.js'
 import { esc, format } from '../lib.js'
 const num = (v, u = '') => (Number.isFinite(v) && v >= 0 ? Number(v.toFixed(2)) + u : '—')
 const ms = (v) => num(v, ' ms')
@@ -486,11 +487,13 @@ export async function mount(root, ctx) {
     let busy = false
     // The session may have read another version since this form was rendered.
     const versionOf = (config) => ctx.revision?.('quality', config)
-    let version = versionOf(c)
+    let version = versionOf(c),
+      syncWarning
     const conflict = () => {
       const first = reload.hidden
       reload.hidden = false
       note.textContent =
+        syncWarning ||
         '配置版本缺失、已在其他会话更新或服务已重启。草稿仍保留，请重新读取设置后再保存或测速。'
       if (first) ctx.toast(note.textContent)
     }
@@ -512,8 +515,13 @@ export async function mount(root, ctx) {
       form.inert = true
       sync()
       try {
-        const next = await ctx.save('quality', payload(form), version)
+        const { next, warning } = await saveConfig(ctx, 'quality', payload(form), version)
         if (!valid()) return
+        if (!next && warning) {
+          syncWarning = warning
+          editor(form, c)
+          return conflict()
+        }
         version = versionOf(next)
         if (typeof version !== 'string' || !version) {
           conflict()
@@ -524,8 +532,9 @@ export async function mount(root, ctx) {
         summaryVersion = undefined
         editor(form, c)
         reload.hidden = true
-        note.textContent = c.enabled ? '设置已保存，探测已启用。' : '设置已保存，主动探测已关闭。'
-        ctx.toast('设置已保存')
+        note.textContent =
+          warning || (c.enabled ? '设置已保存，探测已启用。' : '设置已保存，主动探测已关闭。')
+        ctx.toast(warning || '设置已保存')
         await refresh()
       } catch (err) {
         if (valid()) {

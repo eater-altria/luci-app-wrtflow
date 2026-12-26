@@ -1,3 +1,4 @@
+import { saveConfig, showWarning } from './config-feedback.js'
 import { esc, format, stamp } from '../lib.js'
 
 const groups = {
@@ -231,6 +232,7 @@ export async function mount(root, ctx) {
     status.querySelector('button').onclick = async () => {
       if (ctx.signal.aborted || busy) return
       config = undefined
+      showWarning(form)
       stale = false
       form.hidden = true
       set.replaceChildren()
@@ -367,10 +369,15 @@ export async function mount(root, ctx) {
     lock()
     status.textContent = '正在保存设置…'
     try {
-      const next = await ctx.save('integrations', c, revision)
+      const { next, warning } = await saveConfig(ctx, 'integrations', c, revision)
       if (!ctx.signal.aborted) {
+        showWarning(form, warning)
+        if (!next && warning) {
+          set.replaceChildren()
+          return conflict()
+        }
         show(next)
-        ctx.toast('集成设置已保存')
+        ctx.toast(warning || '集成设置已保存')
       }
     } catch (error) {
       if (ctx.signal.aborted) return

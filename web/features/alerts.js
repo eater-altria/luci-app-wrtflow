@@ -1,3 +1,4 @@
+import { saveConfig, showWarning } from './config-feedback.js'
 import { esc, stamp } from '../lib.js'
 
 const metrics = {
@@ -248,14 +249,15 @@ export async function mount(root, ctx) {
     seq = 0
   const extensions = () => (saved?.channels || []).filter((c) => !Object.hasOwn(channels, c.kind))
   const names = () => new Map((saved?.rules || []).map((q) => [q.id, q.name]))
-  function changed() {
-    if (conflict || !saved || ctx.signal?.aborted) return
+  function changed(warning) {
+    if ((conflict && !warning) || !saved || ctx.signal?.aborted) return
     conflict = true
     status.innerHTML =
-      '<p role="alert">其他会话已修改配置。当前草稿尚未保存，告警操作已暂停。</p>' +
-      action('reload', '放弃草稿并重新读取')
+      '<p role="alert"></p>' + action('reload', warning ? '重新读取设置' : '放弃草稿并重新读取')
+    status.firstElementChild.textContent =
+      warning || '其他会话已修改配置。当前草稿尚未保存，告警操作已暂停。'
     for (const button of all(config, '[data-action=test],.al-save')) button.disabled = true
-    ctx.toast('配置已更改，请重新读取后再操作')
+    ctx.toast(warning || '配置已更改，请重新读取后再操作')
   }
   function render(c) {
     const expected = ctx.writable && !ctx.privacy ? ctx.revision?.('alerts', c) : undefined
@@ -523,10 +525,15 @@ export async function mount(root, ctx) {
     form.firstElementChild.disabled = true
     try {
       const ticket = ++revision
-      const next = await ctx.save('alerts', data, version)
+      const { next, warning } = await saveConfig(ctx, 'alerts', data, version)
       if (ticket !== revision || ctx.signal?.aborted) return
+      if (!next && warning) {
+        config.replaceChildren()
+        return changed(warning)
+      }
       render(next)
-      ctx.toast('设置已保存')
+      if (warning && saved) showWarning(config.querySelector('form'), warning)
+      ctx.toast(warning || '设置已保存')
       await refresh()
     } catch (err) {
       if (ctx.signal?.aborted || !config.contains(form)) return
