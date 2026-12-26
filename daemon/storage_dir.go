@@ -407,6 +407,22 @@ func (s *Store) repackDays(h *History, files []segment, now int64) (bool, error)
 	return before != s.writtenBytes, nil
 }
 
+func repackAdjacent(a, b Frame, step int64) bool {
+	return a.End == b.Start && a.Start/step == (b.End-1)/step && sameCoverage(a, b)
+}
+
+// Adjacent rows suffice to locate the first possible reduction. Overflow
+// across a longer run is checked against the running sum during repacking.
+func canRepack(rows []Frame, step int64) bool {
+	for i := 1; i < len(rows); i++ {
+		a, b := rows[i-1], rows[i]
+		if repackAdjacent(a, b, step) && repackFits(a.Values, b.Values) {
+			return true
+		}
+	}
+	return false
+}
+
 // Valid archives can hold counters that fit individually but not as
 // a sum. Keep the original boundary in that case. Both lists are sorted.
 func repackFits(x, y []Value) bool {
@@ -426,6 +442,93 @@ func repackFits(x, y []Value) bool {
 	return true
 }
 
+type repackColumn struct {
+	Bytes
+	peak peakRate
+}
+
+type repackRun struct {
+	cols     map[string]repackColumn
+	keys     []string
+	measured bool
+	sum      peakRate
+}
+
+func (run *repackRun) add(f Frame, rates []peakRate) bool {
+	// Check the entire frame before touching any accumulated column.
+	for _, v := range f.Values {
+		b := run.cols[v.Key]
+		if b.Down > ^v.Down || b.Up > ^v.Up {
+			return false
+		}
+	}
+	for k, v := range f.Values {
+		col, ok := run.cols[v.Key]
+		if !ok {
+			run.keys = append(run.keys, v.Key)
+		}
+		col.add(v.Bytes)
+		if len(rates) > 0 {
+			col.peak.take(rates[k])
+		}
+		run.cols[v.Key] = col
+	}
+	if len(rates) > 0 {
+		run.measured = true
+		run.sum.take(rates[len(f.Values)])
+	}
+	return true
+}
+
+func (run *repackRun) columns() ([]Value, []peakRate) {
+	sort.Strings(run.keys)
+	values := make([]Value, len(run.keys))
+	var rates []peakRate
+	if run.measured {
+		rates = make([]peakRate, len(run.keys)+1)
+		rates[len(run.keys)] = run.sum
+	}
+	for k, key := range run.keys {
+		c := run.cols[key]
+		values[k] = Value{key, c.Bytes}
+		if run.measured {
+			rates[k] = c.peak
+		}
+	}
+	return values, rates
+}
+
+// Accumulate by key and materialize sorted columns once per run. Coverage
+// depends only on Clients and non-device keys, so adjacent rows suffice.
+func repackRows(a storedArchive, step int64) ([]Frame, map[int64][]peakRate) {
+	var rows []Frame
+	peaks := map[int64][]peakRate{}
+	run := repackRun{cols: map[string]repackColumn{}}
+	for i := 0; i < len(a.Frames); i++ {
+		row := a.Frames[i]
+		rates := a.Peaks[row.Start]
+		if i+1 < len(a.Frames) && repackAdjacent(row, a.Frames[i+1], step) {
+			clear(run.cols)
+			run = repackRun{cols: run.cols, keys: run.keys[:0]}
+			run.add(row, rates)
+			for i+1 < len(a.Frames) {
+				next := a.Frames[i+1]
+				if !repackAdjacent(a.Frames[i], next, step) || !run.add(next, a.Peaks[next.Start]) {
+					break
+				}
+				row.End = next.End
+				i++
+			}
+			row.Values, rates = run.columns()
+		}
+		rows = append(rows, row)
+		if len(rates) > 0 {
+			peaks[row.Start] = rates
+		}
+	}
+	return rows, peaks
+}
+
 func (s *Store) repack(h *History, f segment, step int64) error {
 	slot := &s.repacked[uint64(f.start/day)%uint64(len(s.repacked))]
 	st, err := os.Lstat(f.path)
@@ -439,21 +542,7 @@ func (s *Store) repack(h *History, f segment, step int64) error {
 	if err != nil {
 		return err
 	}
-	// Never split a coarse row or bridge gaps. For untouched rows reuse
-	// the validated values and peak columns, including any missing peaks.
-	rows := make([]Frame, 0, len(a.Frames))
-	peaks := map[int64][]peakRate{}
-	for _, r := range a.Frames {
-		if len(rows) > 0 {
-			prev := rows[len(rows)-1]
-			if prev.End == r.Start && prev.Start/step == (r.End-1)/step && repackFits(prev.Values, r.Values) {
-				rows = roll(rows, peaks, r, a.Peaks[r.Start], step)
-				continue
-			}
-		}
-		rows = append(rows, r)
-		peaks[r.Start] = a.Peaks[r.Start]
-	}
+	rows, peaks := repackRows(a, step)
 	if len(rows) < len(a.Frames) {
 		a.Frames, a.Peaks = rows, peaks
 		before := s.writtenBytes

@@ -294,9 +294,21 @@ func (s *Store) load(h *History, now int64) error {
 	// Keep optional sightings separate so they cannot evict measured
 	// columns. An archive can carry evidence without any device values.
 	hints := make(map[string]Entity)
+	// Rebuild a cold cursor from rows already being decoded. No checkpoint
+	// file or second archive read is needed to skip completed days.
+	singleton := false
 	read := func(f segment) (storedArchive, error) {
 		a, err := s.readLive(f)
 		if err == nil {
+			if singleton && s.repackCursor == 0 && f.start+day > cut && f.start+day <= now-90*day {
+				step := int64(hour)
+				if f.start+day <= now-365*day {
+					step = day
+				}
+				if canRepack(a.Frames, step) {
+					s.repackCursor = f.start
+				}
+			}
 			for k, e := range a.Entities {
 				if !strings.HasPrefix(k, "d:") || e.Seen <= max(cut, f.start) || e.Seen > min(now, f.start+f.width) {
 					continue
@@ -362,6 +374,7 @@ func (s *Store) load(h *History, now int64) error {
 				h.shardEnd.Store(f.start/hour*hour + hour)
 			}
 		}
+		singleton = len(group) == 1 && group[0].width == day
 		if _, _, err = walkDay(group, read, emit); err != nil {
 			return err
 		}
