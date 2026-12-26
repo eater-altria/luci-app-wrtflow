@@ -33,6 +33,7 @@ await writeFile(
   `
 import {multiChart} from '../chart.js'
 export function mount(root,ctx){
+  if(ctx.target==='empty')return multiChart(root,{lines:[{key:'d:2',name:'offline',points:[[0,1,0,0,0]]}]})
   return multiChart(root,{lines:[{key:'d:1',name:'<x>',color:'#007aff',points:[[2,4,10,20,2],[5,7,0,0,0],[7,9,5,3,2]]}],events:[{at:4,message:'<evt>'}],metric:'speed',onSelect:key=>window.selected=key})
 }`
 )

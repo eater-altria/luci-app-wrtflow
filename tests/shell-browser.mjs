@@ -52,6 +52,12 @@ try {
   assert.equal(await p.locator('#event-list b').count(), 0)
   await p.keyboard.press('Escape')
   await p.click('.sidebar [data-action=preferences]')
+  if (await p.evaluate(() => document.fullscreenEnabled)) {
+    await p.click('[data-action=fullscreen]')
+    await p.waitForFunction(() => !!document.fullscreenElement)
+    await p.evaluate(() => document.exitFullscreen())
+    await p.click('.sidebar [data-action=preferences]')
+  }
   await p.click('[data-id=today][data-shift="-1"]')
   await p.click('[data-show=online]')
   await p.click('#preferences .primary')
@@ -91,6 +97,18 @@ try {
   assert.ok((await max()) < before)
   await p.dblclick('#plot-area')
   assert.equal(await max(), before)
+  await p.evaluate(async () => {
+    const area = document.getElementById('plot-area')
+    const rect = area.getBoundingClientRect()
+    const touch = (type, x) =>
+      area.dispatchEvent(new PointerEvent(type, { pointerType: 'touch', clientX: rect.left + x }))
+    touch('pointerdown', 100)
+    await new Promise((resolve) => setTimeout(resolve, 550))
+    const at = area.getAttribute('aria-valuenow')
+    touch('pointermove', 300)
+    if (area.getAttribute('aria-valuenow') !== at) throw Error('long press did not lock cursor')
+    touch('pointerup', 300)
+  })
   await p.click('#peak')
   assert.ok(await p.isVisible('#tooltip'))
   async function exported(kind) {
@@ -115,6 +133,9 @@ try {
   assert.ok(await p.evaluate(() => window.aborted && window.cleaned && window.selected === 'd:1'))
   assert.equal(await p.locator('.multi-chart x').count(), 0)
   assert.equal((await p.getAttribute('.multi-chart g path', 'd')).split('M').length, 3)
+  await p.evaluate(() => (location.hash = 'analytics/empty'))
+  await p.waitForSelector('.multi-chart:has-text("暂无记录")')
+  assert.equal(await p.locator('.multi-chart svg text').count(), 0)
   await go('devices')
   await p.waitForFunction(() => !!window.updateDevices)
   await p.evaluate(() => {

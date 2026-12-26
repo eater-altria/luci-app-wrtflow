@@ -418,12 +418,14 @@ export function multiChart(root, { lines, events = [], bits = false, metric = 's
   const rate = metric === 'speed'
   let from = Infinity,
     to = -Infinity,
-    max = 0
+    max = null
   const series = lines.map(({ key, name, color, points }, i) => {
-    const tone = /^(#[a-f0-9]{3,8}|var\(--[a-z0-9-]+\)|[a-z]+)$/i.test(color)
-      ? color
-      : `var(--slice-${i % 5})`
+    const tone =
+      typeof color === 'string' && /^(#[a-f0-9]{3,8}|var\(--[a-z0-9-]+\)|[a-z]+)$/i.test(color)
+        ? color
+        : `var(--slice-${i % 5})`
     const button = document.createElement('button')
+    button.type = 'button'
     button.textContent = name
     button.style.setProperty('--tone', tone)
     button.disabled = !onSelect
@@ -432,7 +434,7 @@ export function multiChart(root, { lines, events = [], bits = false, metric = 's
     const values = points.map(([a, z, d, u, n]) => {
       from = Math.min(from, a)
       to = Math.max(to, z)
-      const value = n ? (d + u) / (rate ? n : 1) : null
+      const value = n > 0 && Number.isFinite(d) && Number.isFinite(u) ? (d + u) / (rate ? n : 1) : null
       if (value != null) max = Math.max(max, value)
       return { a, z, value }
     })
@@ -442,7 +444,7 @@ export function multiChart(root, { lines, events = [], bits = false, metric = 's
     const width = box.clientWidth
     if (!width) return
     svg.setAttribute('viewBox', `0 0 ${width} 220`)
-    if (!(to > from)) {
+    if (!(to > from) || max === null) {
       readout.textContent = '暂无记录'
       return
     }
@@ -450,7 +452,7 @@ export function multiChart(root, { lines, events = [], bits = false, metric = 's
     const y = (v) => 190 - (154 * v) / (max || 1)
     const time = (t) => stamp(t, to - from > 86400 ? 'full' : 'hms')
     let body = `<text x="8" y="16">${format(max, rate, bits)}</text><path stroke="var(--line)" d="M8 190H${width - 8}"/><text x="8" y="212">${time(from)}</text><text x="${width - 8}" y="212" text-anchor="end">${time(to)}</text>`
-    for (const e of events) if (e.at >= from && e.at < to) body += marker(x(e.at), 28, 190, e)
+    for (const e of events || []) if (e.at >= from && e.at < to) body += marker(x(e.at), 28, 190, e)
     series.forEach(({ tone, values, name }, i) => {
       let path = '',
         end,
@@ -478,7 +480,7 @@ export function multiChart(root, { lines, events = [], bits = false, metric = 's
         const p = values.find((p) => p.a <= t && t < p.z)
         return name + ' ' + (p?.value == null ? '—' : format(p.value, rate, bits))
       })
-      for (const event of events)
+      for (const event of events || [])
         if (Math.abs(x(t) - x(event.at)) < 8) labels.push(event.message || event.kind)
       readout.textContent = [time(t), ...labels].join(' · ')
     }
