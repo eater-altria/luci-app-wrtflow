@@ -1,0 +1,56 @@
+config defaults
+ option input 'ACCEPT'
+ option output 'ACCEPT'
+ option forward 'DROP'
+ option flow_offloading '0'
+ option flow_offloading_hw '0'
+
+config zone
+ option name 'lan'
+ list network 'lan'
+ option input 'ACCEPT'
+ option output 'ACCEPT'
+ option forward 'REJECT'
+
+config zone
+ option name 'guest'
+ list network 'guest'
+ option input 'ACCEPT'
+ option output 'ACCEPT'
+ option forward 'DROP'
+
+config zone
+ option name 'wan'
+ list network 'wan'
+ list network 'wan2'
+ option input 'ACCEPT'
+ option output 'ACCEPT'
+ option forward 'DROP'
+
+config forwarding
+ option src 'lan'
+ option dest 'guest'
+
+config forwarding
+ option src 'lan'
+ option dest 'wan'
+
+config rule
+ option name 'j04-isolate'
+ option src 'guest'
+ option dest 'lan'
+ option proto 'udp'
+ option dest_port '9000'
+ option target 'DROP'
+
+config redirect 'j04_tcp'
+ option name 'j04-auto'
+ option family 'ipv4'
+ option src 'wan'
+ option dest 'guest'
+ option proto 'tcp'
+ option src_dport '19080'
+ option dest_ip '10.22.0.2'
+ option dest_port '9080'
+ option reflection '0'
+ option target 'DNAT'
