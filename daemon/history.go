@@ -2,8 +2,11 @@ package main
 
 import (
 	"errors"
+	"maps"
+	"slices"
 	"sort"
 	"strings"
+	"time"
 )
 
 const (
@@ -14,7 +17,7 @@ const (
 	quarter       = 15 * minute
 	maxReadings   = 550000
 	maxEntities   = 1024
-	maxFrames     = 16000
+	maxFrames     = 24000
 )
 
 // Frames are half-open time intervals. A missing frame is a gap, never a
@@ -30,7 +33,7 @@ func (b *Bytes) add(v Bytes) {
 }
 
 // Difference of integer prefixes conserves every byte when splitting a bin.
-// The divisor never exceeds the 15-minute retention tier.
+// The divisor never exceeds the length of a calendar month.
 func (b Bytes) part(a, z, duration int64) Bytes {
 	if a == 0 && z == duration {
 		return b
@@ -65,55 +68,57 @@ type Entity struct {
 	Present bool   `json:"present,omitempty"`
 }
 
-// Sorted readings begin with sparse device counters, followed by every
-// observed interface (including idle ones) and, when present, the WAN.
-// Compare the latter keys only. Device churn must not fragment each minute.
+// Sparse devices may come and go without changing client coverage.
 func sameCoverage(a, b Frame) bool {
 	if a.Clients != b.Clients {
 		return false
 	}
-	links := func(values []Value) []Value {
-		for len(values) > 0 && strings.HasPrefix(values[0].Key, "d:") {
-			values = values[1:]
+	x, y := a.Values, b.Values
+	for {
+		for len(x) > 0 && strings.HasPrefix(x[0].Key, "d:") {
+			x = x[1:]
 		}
-		return values
-	}
-	x, y := links(a.Values), links(b.Values)
-	if len(x) != len(y) {
-		return false
-	}
-	for i, v := range x {
-		if v.Key != y[i].Key {
+		for len(y) > 0 && strings.HasPrefix(y[0].Key, "d:") {
+			y = y[1:]
+		}
+		if len(x) == 0 || len(y) == 0 {
+			return len(x) == len(y)
+		}
+		if x[0].Key != y[0].Key {
 			return false
 		}
+		x, y = x[1:], y[1:]
 	}
-	return true
 }
 
 // Rollups never bridge outages or a change in coverage. A device that
 // disappears contributes nothing, while a reset interface needs a new baseline.
-func combine(dst []Frame, f Frame, step int64) []Frame {
+func roll(dst []Frame, peaks map[int64][]peakRate, f Frame, rates []peakRate, step int64) []Frame {
+	original := f
+
 	for f.Start < f.End {
-		end := min(f.End, (f.Start/step+1)*step)
+		boundary := f.End
+		if step > 0 {
+			boundary = (f.Start/step + 1) * step
+		} else if step < 0 {
+			t := time.Unix(f.Start, 0).UTC()
+			boundary = time.Date(t.Year(), t.Month()+1, 1, 0, 0, 0, 0, time.UTC).Unix()
+		}
+		end := min(f.End, boundary)
 		part := f
-		if end != f.End {
-			part.End = end
-			rest := make([]Value, len(f.Values))
-			part.Values = make([]Value, len(f.Values))
-			for i, v := range f.Values {
-				left := v.part(0, end-f.Start, f.End-f.Start)
-				part.Values[i] = Value{v.Key, left}
-				rest[i] = Value{v.Key, Bytes{v.Down - left.Down, v.Up - left.Up}}
-			}
-			f.Values = rest
+		if end != original.End || f.Start != original.Start {
+			part = clip(original, f.Start, end)
 		}
 		f.Start = end
-		if len(dst) == 0 || dst[len(dst)-1].End != part.Start ||
-			dst[len(dst)-1].Start/step != part.Start/step || !sameCoverage(dst[len(dst)-1], part) {
+		if step == 0 || len(dst) == 0 || dst[len(dst)-1].End != part.Start || part.Start == bucketStart(part.Start, step) || !sameCoverage(dst[len(dst)-1], part) {
 			dst = append(dst, part)
+			if len(rates) > 0 {
+				peaks[part.Start] = within(rates, part)
+			}
 			continue
 		}
 		last := &dst[len(dst)-1]
+		peaks[last.Start] = mergeRates(*last, peaks[last.Start], part, within(rates, part))
 		// Values are sorted. Keep new arrays independent of the input frames,
 		// which may also be used by snapshots and concurrent queries.
 		values := make([]Value, 0, max(len(last.Values), len(part.Values)))
@@ -142,84 +147,150 @@ func combine(dst []Frame, f Frame, step int64) []Frame {
 	return dst
 }
 
+var steps = []int64{0, minute, quarter, hour, day, -1}
+var ages = []int64{hour, day, 90 * day, 365 * day, 1825 * day}
+
+func bucketStart(t, step int64) int64 {
+	if step > 0 {
+		return t / step * step
+	}
+	d := time.Unix(t, 0).UTC()
+	return time.Date(d.Year(), d.Month(), 1, 0, 0, 0, 0, time.UTC).Unix()
+}
+
+func clip(f Frame, a, z int64) Frame {
+	if a == f.Start && z == f.End {
+		return f
+	}
+	values := make([]Value, len(f.Values))
+	for i, v := range f.Values {
+		values[i] = Value{v.Key, v.part(a-f.Start, z-f.Start, f.End-f.Start)}
+	}
+	return Frame{a, z, f.Clients, values}
+}
+
 type History struct {
-	// Oldest first. Each sample lives in exactly one tier.
-	tiers     [3][]Frame
-	entities  map[string]Entity
-	readings  int
-	retention int64
-	limited   bool
+	tiers                              [][]Frame
+	entities                           map[string]Entity
+	peaks                              map[int64][]peakRate
+	readings, readingLimit, frameLimit int
+	retention                          int64
+	limited                            bool
 }
 
 func newHistory(days int) *History {
-	return &History{retention: int64(days) * day, entities: make(map[string]Entity)}
+	n := 3
+	for n < len(steps) && int64(days)*day > ages[n-1] {
+		n++
+	}
+	return &History{tiers: make([][]Frame, n), retention: int64(days) * day, entities: make(map[string]Entity), peaks: make(map[int64][]peakRate), readingLimit: maxReadings, frameLimit: maxFrames}
+}
+
+func (h *History) snapshot() *History {
+	c := *h
+	c.entities = maps.Clone(h.entities)
+	c.peaks = maps.Clone(h.peaks)
+	c.tiers = slices.Clone(h.tiers)
+	for i, t := range h.tiers {
+		c.tiers[i] = slices.Clone(t)
+	}
+	return &c
+}
+
+func (h *History) setBudget(readings, frames int) {
+	if readings <= 0 {
+		readings = maxReadings
+	}
+	if frames <= 0 {
+		frames = maxFrames
+	}
+	h.readingLimit, h.frameLimit = readings, frames
+	h.trim(h.last())
 }
 
 func (h *History) first() int64 {
-	for _, tier := range h.tiers {
-		if len(tier) > 0 {
-			return tier[0].Start
+	for _, t := range h.tiers {
+		if len(t) > 0 {
+			return t[0].Start
 		}
 	}
 	return 0
 }
 func (h *History) last() int64 {
-	for i := 2; i >= 0; i-- {
-		if n := len(h.tiers[i]); n > 0 {
-			return h.tiers[i][n-1].End
+	for i := len(h.tiers) - 1; i >= 0; i-- {
+		if t := h.tiers[i]; len(t) > 0 {
+			return t[len(t)-1].End
 		}
 	}
 	return 0
 }
-
-func (h *History) pop(t int) Frame {
+func (h *History) pop(t int) (Frame, []peakRate) {
 	f := h.tiers[t][0]
 	h.readings -= len(f.Values)
 	h.tiers[t][0] = Frame{}
 	h.tiers[t] = h.tiers[t][1:]
-	return f
+	p := h.peaks[f.Start]
+	delete(h.peaks, f.Start)
+	return f, p
 }
 
-func (h *History) push(t int, f Frame) {
-	if t == 2 {
-		h.tiers[t] = append(h.tiers[t], f)
-		h.readings += len(f.Values)
-		return
-	}
-	step := []int64{quarter, minute}[t]
-	// At most two partial edge bins when migrating an unaligned interval.
+func (h *History) push(t int, f Frame) { h.insert(t, f, nil) }
+func (h *History) insert(t int, f Frame, p []peakRate) {
 	rows := h.tiers[t]
-	prev := len(rows)
-	if prev > 0 {
-		h.readings -= len(rows[prev-1].Values)
+	from := max(0, len(rows)-1)
+	if len(rows) > 0 {
+		h.readings -= len(rows[from].Values)
 	}
-	rows = combine(rows, f, step)
-	for i := max(0, prev-1); i < len(rows); i++ {
-		h.readings += len(rows[i].Values)
+	rows = roll(rows, h.peaks, f, p, steps[len(h.tiers)-1-t])
+	for _, r := range rows[from:] {
+		h.readings += len(r.Values)
 	}
 	h.tiers[t] = rows
 }
-
+func (h *History) promote(t int) {
+	f, p := h.pop(t)
+	h.insert(t-1, f, p)
+}
 func (h *History) age(now int64) {
-	for t := 2; t >= 1; t-- {
-		cut := []int64{0, (now - 2*day) / day * day, (now - hour) / minute * minute}[t]
+	for t := len(h.tiers) - 1; t > 0; t-- {
+		cut := now - ages[len(h.tiers)-1-t]
 		for len(h.tiers[t]) > 0 && h.tiers[t][0].End <= cut {
-			h.push(t-1, h.pop(t))
+			h.promote(t)
 		}
 	}
 	h.trim(now)
 }
 
 func (h *History) trim(now int64) {
+	n := 0
 	for t := range h.tiers {
-		for len(h.tiers[t]) > 0 {
-			if h.tiers[t][0].End > now-h.retention {
-				if h.readings <= maxReadings && len(h.tiers[0])+len(h.tiers[1])+len(h.tiers[2]) <= maxFrames {
-					return
-				}
-				h.limited = true
-			}
+		for len(h.tiers[t]) > 0 && h.tiers[t][0].End <= now-h.retention {
 			h.pop(t)
+		}
+		n += len(h.tiers[t])
+	}
+	for h.readings > h.readingLimit || n > h.frameLimit {
+		h.limited = true
+		// Preserve the newest reading and try coarsening before eviction.
+		moved := false
+		for t := 1; t < len(h.tiers); t++ {
+			if len(h.tiers[t]) < 2 {
+				continue
+			}
+			before := len(h.tiers[t-1])
+			h.promote(t)
+			n += len(h.tiers[t-1]) - before - 1
+			moved = true
+			break
+		}
+		if !moved {
+			for t := range h.tiers {
+				if len(h.tiers[t]) > 0 {
+					h.pop(t)
+					n--
+					break
+				}
+			}
 		}
 	}
 }
@@ -228,8 +299,9 @@ func (h *History) add(f Frame) bool {
 	if f.Start < h.last() || f.Start >= f.End || f.End-f.Start > sampleSeconds*3 {
 		return false
 	}
+	f.Values = slices.Clone(f.Values)
 	sort.Slice(f.Values, func(i, j int) bool { return f.Values[i].Key < f.Values[j].Key })
-	h.push(2, f)
+	h.insert(len(h.tiers)-1, f, sampleRates(f))
 	h.age(f.End)
 	return true
 }
@@ -359,7 +431,7 @@ func (h *History) query(q Query, status Status, now int64) (Result, error) {
 					row.Recent = v.Bytes
 				}
 			}
-			if v.Key == q.Target || (q.Target == "devices" && strings.HasPrefix(v.Key, "d:")) {
+			if (v.Key == q.Target && q.Target != "devices") || (q.Target == "devices" && strings.HasPrefix(v.Key, "d:")) {
 				selected.add(clipped)
 				selectedRecent.add(v.Bytes)
 				visible = true
@@ -397,4 +469,8 @@ func (h *History) query(q Query, status Status, now int64) (Result, error) {
 		return a.Key < b.Key
 	})
 	return r, nil
+}
+
+func combine(dst []Frame, f Frame, step int64) []Frame {
+	return roll(dst, make(map[int64][]peakRate), f, nil, step)
 }
