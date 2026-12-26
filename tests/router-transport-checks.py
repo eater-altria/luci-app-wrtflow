@@ -9,6 +9,17 @@ t = runpy.run_path(str(Path(__file__).with_name('router-transport.py')))
 
 
 class Controls(unittest.TestCase):
+    def test_transport_snapshot(self):
+        guest = Mock()
+        t['start'](guest, 500, 52)
+        commands = [call.args[0] for call in guest.shell.call_args_list]
+        self.assertTrue(any('^TestTransportSnapshot$' in cmd for cmd in commands))
+        self.assertFalse(any('TestBrowserFixture' in cmd for cmd in commands))
+        guest.shell.side_effect = ['1788481234', '1788481239']
+        t['verify_snapshot'](guest, 1788481234)
+        with self.assertRaisesRegex(ValueError, 'snapshot moved'):
+            t['verify_snapshot'](guest, 1788481234)
+
     def test_package_options(self):
         for workload in (False, True):
             defaults = t['options'](workload, [])

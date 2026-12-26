@@ -17,7 +17,12 @@ import (
 
 // The preview binary is built from tests only. It observes deterministic
 // synthetic counters through the production service, never netifd or nft.
-func TestBrowserFixture(t *testing.T) {
+func TestBrowserFixture(t *testing.T) { runPreview(t, false) }
+
+// Only the transport harness requests a stable snapshot across RPC clients.
+func TestTransportSnapshot(t *testing.T) { runPreview(t, true) }
+
+func runPreview(t *testing.T, frozen bool) {
 	dir := os.Getenv("WRTFLOW_PREVIEW_DIR")
 	if dir == "" {
 		t.Skip("run through tools/preview-live.mjs")
@@ -32,7 +37,7 @@ func TestBrowserFixture(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	app, frame, now := seedBrowserFixture(t, ctx, dir, size, time.Now)
+	app, now, tick := previewSampler(t, ctx, dir, size, time.Now, frozen)
 	closeClients, err := app.api.listen(filepath.Join(dir, "read.sock"), filepath.Join(dir, "write.sock"))
 	if err != nil {
 		t.Fatal(err)
@@ -69,10 +74,24 @@ func TestBrowserFixture(t *testing.T) {
 			<-done
 			return
 		case <-timer.C:
-			if size > 0 {
-				app.server.publish(app.r, frame(now, 5), 5, true)
-				now += 5
-			}
+			tick()
+		}
+	}
+}
+
+// Freezing the query endpoint alone cannot prevent a new sample from
+// compacting the last bucket and changing its historical byte allocation.
+func previewSampler(t *testing.T, ctx context.Context, dir string, size int, clock func() time.Time, frozen bool) (*service, int64, func()) {
+	t.Helper()
+	if frozen {
+		anchor := clock()
+		clock = func() time.Time { return anchor }
+	}
+	app, frame, now := seedBrowserFixture(t, ctx, dir, size, clock)
+	return app, now, func() {
+		if !frozen && size > 0 {
+			app.server.publish(app.r, frame(now, 5), 5, true)
+			now += 5
 		}
 	}
 }
@@ -184,50 +203,66 @@ func TestTransportFixed(t *testing.T) {
 		t.Skip("run tests/router-transport-fixed.py")
 	}
 	for _, size := range []int{10, 80, 200, 500} {
-		t.Run(strconv.Itoa(size), func(t *testing.T) {
-			ctx, cancel := context.WithCancel(context.Background())
-			defer cancel()
-			const epoch = 1788481234
-			app, _, now := seedBrowserFixture(t, ctx, t.TempDir(), size, func() time.Time { return time.Unix(epoch, 0) })
-			h := app.server.h
-			crosses := false
-			h.visit(now-hour, now, func(f Frame) {
-				if f.Start < now-hour && f.End > now-hour {
-					crosses = true
+		for _, mode := range []string{"frozen", "live"} {
+			t.Run(strconv.Itoa(size)+"/"+mode, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				const epoch = 1788481234
+				wall := int64(epoch)
+				app, now, tick := previewSampler(t, ctx, t.TempDir(), size, func() time.Time { return time.Unix(wall, 0) }, mode == "frozen")
+				h := app.server.h
+				crosses := false
+				h.visit(now-hour, now, func(f Frame) {
+					if f.Start < now-hour && f.End > now-hour {
+						crosses = true
+					}
+				})
+				if size >= 200 && !crosses {
+					t.Fatal("hour must start inside a compacted frame")
+				}
+				for i := 0; i < size; i++ {
+					key := fmt.Sprintf("d:02:20:26:00:%02x:%02x", i/256, i%256)
+					if first := h.entities[key].discovery(); first != epoch-35*day+3*hour {
+						t.Fatalf("%s first=%d", key, first)
+					}
+				}
+				for _, phase := range []string{"before", "after"} {
+					if phase == "after" {
+						wall += 5
+						tick()
+					}
+					want := wall
+					if mode == "frozen" {
+						want = epoch
+					}
+					if app.r.now().Unix() != want || app.r.Latest().End != want {
+						t.Fatalf("clock=%d latest=%d want=%d", app.r.now().Unix(), app.r.Latest().End, want)
+					}
+					for index, method := range []string{"history.dashboard", "devices.list", "analytics.report", "analytics.report"} {
+						args := map[string]any{"from": now - hour, "to": now}
+						switch method {
+						case "history.dashboard":
+							args["target"] = "wan"
+						case "devices.list":
+							args = map[string]any{}
+						case "analytics.report":
+							args["zone"] = "UTC"
+							keys := []string{}
+							if index == 3 {
+								for i := 0; i < 6; i++ {
+									keys = append(keys, fmt.Sprintf("d:02:20:26:00:00:%02x", i))
+								}
+							}
+							args["keys"] = keys
+						}
+						req, err := json.Marshal(map[string]any{"version": 1, "method": method, "args": args})
+						if err != nil {
+							t.Fatal(err)
+						}
+						fmt.Printf("FIXED %s %s %d %d %s %s\n", mode, phase, size, epoch, req, app.api.response(ctx, req, false))
+					}
 				}
 			})
-			if size >= 200 && !crosses {
-				t.Fatal("hour must start inside a compacted frame")
-			}
-			for i := 0; i < size; i++ {
-				key := fmt.Sprintf("d:02:20:26:00:%02x:%02x", i/256, i%256)
-				if first := h.entities[key].discovery(); first != epoch-35*day+3*hour {
-					t.Fatalf("%s first=%d", key, first)
-				}
-			}
-			for index, method := range []string{"history.dashboard", "devices.list", "analytics.report", "analytics.report"} {
-				args := map[string]any{"from": now - hour, "to": now}
-				switch method {
-				case "history.dashboard":
-					args["target"] = "wan"
-				case "devices.list":
-					args = map[string]any{}
-				case "analytics.report":
-					args["zone"] = "UTC"
-					keys := []string{}
-					if index == 3 {
-						for i := 0; i < 6; i++ {
-							keys = append(keys, fmt.Sprintf("d:02:20:26:00:00:%02x", i))
-						}
-					}
-					args["keys"] = keys
-				}
-				req, err := json.Marshal(map[string]any{"version": 1, "method": method, "args": args})
-				if err != nil {
-					t.Fatal(err)
-				}
-				fmt.Printf("FIXED %d %d %s %s\n", size, epoch, req, app.api.response(ctx, req, false))
-			}
-		})
+		}
 	}
 }

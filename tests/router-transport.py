@@ -77,7 +77,7 @@ def start(g, count, budget):
     # The fixture stops on stdin EOF. Keep a private pipe open without reading the console.
     g.shell(f"cd {folder} || exit 1; sh -c 'echo $$ > writer; exec sleep 900' </dev/null | "
             f'GOMEMLIMIT={budget}MiB WRTFLOW_PREVIEW_COUNT={count} WRTFLOW_PREVIEW_DIR=$PWD /root/preview '
-            '-test.run "^TestBrowserFixture$" -test.v >output 2>&1 & echo $! > pid')
+            '-test.run "^TestTransportSnapshot$" -test.v >output 2>&1 & echo $! > pid')
     g.shell(f'cd {folder}; for i in $(seq 1 90); do grep -q WRTFLOW_PREVIEW_READY output && '
             'test -S /var/run/wrtflow/data.sock && test -S /var/run/wrtflow/manage.sock && exit 0; '
             'kill -0 $(cat pid) || break; sleep 1; done; tail output; exit 1', timeout=100)
@@ -283,6 +283,13 @@ def receive(g, path, fields, row):
     return body
 
 
+def verify_snapshot(g, epoch):
+    status = compact(dict(version=1, method='system.status', args={}))
+    last = int(g.shell('echo ' + shlex.quote(status) + " | wrtflow api | jsonfilter -e '@.data.last'"))
+    if last != epoch:
+        raise ValueError(('transport snapshot moved', epoch, last))
+
+
 def measure(g, ram, count, method, args, case, history, epoch):
     request = compact(dict(version=1, method=method, args=args))
     fields = {'request': request}
@@ -304,6 +311,8 @@ def measure(g, ram, count, method, args, case, history, epoch):
             if path != '/data':
                 assert doc['version'] == 1
                 doc = doc['data']
+            if method == 'devices.list' and any(device['last'] != epoch for device in doc['devices']):
+                raise ValueError('device observation moved outside snapshot')
             row['verified'] = validate(doc, method, count, args, history, epoch=epoch)
             assert row.get('http', 200) == 200 and row.get('ubus', 0) == 0
         except (OSError, http.client.HTTPException, AssertionError, ValueError, TypeError,
@@ -431,10 +440,8 @@ def exercise(g, ram, budget, counts, workload_only):
         epoch = int(g.shell(f"awk '/^WRTFLOW_PREVIEW_EPOCH /{{print $2}}' {folder}/output"))
         initial = memory(g)
         g.shell(f'cd {folder} || exit 1; sh /tmp/watch.sh </dev/null >>mem.log 2>watch.err & echo $! >watch.pid')
-        # End at an already published sample. A wall-clock endpoint may gain
-        # another frame between the dashboard and the analytics requests.
-        status = compact(dict(version=1, method='system.status', args={}))
-        now = int(g.shell('echo ' + shlex.quote(status) + " | wrtflow api | jsonfilter -e '@.data.last'"))
+        verify_snapshot(g, epoch)
+        now = epoch
         history = {}
         period = {'from': now-3600, 'to': now, 'zone': 'UTC'}
         for method, args, case in [
@@ -457,6 +464,7 @@ def exercise(g, ram, budget, counts, workload_only):
                 entries = g.shell(f"jsonfilter -i {folder}/{name}.json -e '@.data.{field}[*].key' | grep -c '^d:'")
                 assert int(entries) == n, (field, entries)
             emit(ram=ram, count=n, concurrent=2)
+        verify_snapshot(g, epoch)
         check_memory(g, folder, ram, n, budget, initial)
         finish(g, folder)
     if not workload_only:

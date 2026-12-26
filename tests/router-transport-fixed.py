@@ -26,20 +26,34 @@ class FixedTime(unittest.TestCase):
         for line in output.splitlines():
             if not line.startswith('FIXED '):
                 continue
-            _, count, epoch, request, response = line.split(' ', 4)
+            _, mode, phase, count, epoch, request, response = line.split(' ', 6)
             n, anchor = int(count), int(epoch)
             req, doc = json.loads(request), json.loads(response)
             self.assertEqual(doc['version'], 1)
             method, args, data = req['method'], req['args'], doc['data']
-            seen.append((n, method, len(args.get('keys', []))))
+            seen.append((n, mode, phase, method, len(args.get('keys', []))))
+
+            advanced = mode == 'live' and phase == 'after'
+            ref = references.setdefault((n, mode, advanced), {})
 
             def check():
-                return transport['validate'](data, method, n, args, references.setdefault(n, {}),
+                return transport['validate'](data, method, n, args, ref,
                                              epoch=anchor)
 
-            with self.subTest(count=n, method=method, keys=args.get('keys')):
+            with self.subTest(count=n, mode=mode, phase=phase, method=method, keys=args.get('keys')):
+                if n == 500 and advanced and method != 'devices.list':
+                    # Same query endpoints, different compacted right edge.
+                    error = ('dashboard paths disagree' if method == 'history.dashboard'
+                             else 'dashboard device mismatch')
+                    with self.assertRaisesRegex(ValueError, error):
+                        transport['validate'](data, method, n, args, references[n, mode, False],
+                                              epoch=anchor)
+                if method != 'devices.list':
+                    self.assertEqual((args['from'], args['to']), (anchor-3600, anchor))
                 self.assertEqual(check(), n)
                 if method == 'devices.list':
+                    self.assertEqual({d['last'] for d in data['devices']},
+                                     {anchor + (5 if advanced else 0)})
                     row = data['devices'][0]
                     self.assertIs(row['fresh'], False)
                     row['fresh'] = True
@@ -53,7 +67,8 @@ class FixedTime(unittest.TestCase):
                     a['name'], b['name'] = b['name'], a['name']
                     with self.assertRaisesRegex(ValueError, 'curve name'):
                         check()
-        self.assertEqual(seen, [(n, method, keys) for n in (10, 80, 200, 500)
+        self.assertEqual(seen, [(n, mode, phase, method, keys) for n in (10, 80, 200, 500)
+                                for mode in ('frozen', 'live') for phase in ('before', 'after')
                                 for method, keys in [('history.dashboard', 0), ('devices.list', 0),
                                                      ('analytics.report', 0), ('analytics.report', 6)]])
 
