@@ -223,6 +223,7 @@ type History struct {
 	live                               bool
 	tiers                              [][]Frame
 	entities                           map[string]Entity
+	deviceRefs                         map[string]int // transient, only allocated on admission pressure
 	peaks                              map[int64][]peakRate
 	readings, readingLimit, frameLimit int
 	retention                          int64
@@ -256,6 +257,7 @@ func (h *History) cancelCheckpoint() { h.pending.CompareAndSwap(h.last(), 0) }
 
 func (h *History) snapshot() *History {
 	c := *h
+	c.deviceRefs = nil // a snapshot can rebuild its own index on demand
 	c.reserve = slices.Clone(h.reserve)
 	c.entities = maps.Clone(h.entities)
 	c.peaks = maps.Clone(h.peaks)
@@ -299,9 +301,29 @@ func (h *History) last() int64 {
 	}
 	return 0
 }
+
+// Count physical columns, including measured zeroes. Replacements during
+// rollup remove their old references and add the actual output columns.
+func (h *History) indexDevices(f Frame, delta int) {
+	if h.deviceRefs == nil {
+		return
+	}
+	for _, v := range f.Values {
+		if !strings.HasPrefix(v.Key, "d:") {
+			continue
+		}
+		if n := h.deviceRefs[v.Key] + delta; n > 0 {
+			h.deviceRefs[v.Key] = n
+		} else {
+			delete(h.deviceRefs, v.Key)
+		}
+	}
+}
+
 func (h *History) pop(t int) (Frame, []peakRate) {
 	f := h.tiers[t][0]
 	h.readings -= len(f.Values)
+	h.indexDevices(f, -1)
 	h.tiers[t][0] = Frame{}
 	h.tiers[t] = h.tiers[t][1:]
 	p := h.peaks[f.Start]
@@ -312,17 +334,21 @@ func (h *History) pop(t int) (Frame, []peakRate) {
 func (h *History) push(t int, f Frame) { h.insert(t, f, nil) }
 func (h *History) insert(t int, f Frame, p []peakRate) {
 	rows := h.tiers[t]
-	from := max(0, len(rows)-1)
-	if len(rows) > 0 {
+	step := steps[len(h.tiers)-1-t]
+	// Raw frames only append. Only a rollup can replace the previous row.
+	from := len(rows)
+	if step != 0 && from > 0 {
+		from--
+		h.indexDevices(rows[from], -1)
 		h.readings -= len(rows[from].Values)
 	}
-	step := steps[len(h.tiers)-1-t]
 	if h.protected(f.Start) {
 		rows = append(rows, roll(nil, h.peaks, f, p, step)...)
 	} else {
 		rows = roll(rows, h.peaks, f, p, step)
 	}
 	for _, r := range rows[from:] {
+		h.indexDevices(r, 1)
 		h.readings += len(r.Values)
 	}
 	h.tiers[t] = rows
@@ -437,6 +463,9 @@ func (h *History) reduce(cut int64) {
 					p := h.peaks[y.Start]
 					delete(h.peaks, y.Start)
 					merged := roll([]Frame{x}, h.peaks, y, p, step)[0]
+					h.indexDevices(x, -1)
+					h.indexDevices(y, -1)
+					h.indexDevices(merged, 1)
 					h.readings += len(merged.Values) - len(x.Values) - len(y.Values)
 					rows[0] = Frame{}
 					rows[1] = merged
@@ -450,6 +479,7 @@ func (h *History) reduce(cut int64) {
 				if len(h.reserve) >= int(hour/shardWidth) {
 					h.dropReserve()
 				}
+				h.indexDevices(f, 1)
 				h.reserve = append(h.reserve, f)
 				h.peaks[f.Start] = p
 			}
@@ -459,6 +489,7 @@ func (h *History) reduce(cut int64) {
 }
 
 func (h *History) dropReserve() {
+	h.indexDevices(h.reserve[0], -1)
 	delete(h.peaks, h.reserve[0].Start)
 	h.reserve[0] = Frame{}
 	h.reserve = h.reserve[1:]

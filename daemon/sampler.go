@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -739,8 +740,46 @@ func (o *Observation) clients(deltas map[Pair]Bytes, fresh map[Pair]int64, hints
 
 func (h *History) record(o Observation) bool { _, ok := h.recordTraffic(o); return ok }
 
+// Build the historical index once on demand, including the checkpoint
+// reserve. Protect every incoming measurement regardless of input order.
+func (h *History) discoveryVictims(o Observation) []string {
+	if h.deviceRefs == nil {
+		h.deviceRefs = make(map[string]int)
+		for _, tier := range h.orderedTiers() {
+			for _, f := range tier {
+				h.indexDevices(f, 1)
+			}
+		}
+	}
+	incoming := make(map[string]bool, len(o.Values))
+	for _, v := range o.Values {
+		incoming[v.Key] = true
+	}
+	victims := make([]string, 0)
+	seen := func(k string) int64 {
+		at := h.entities[k].Seen
+		if e := o.Entities[k]; e.Key == k && e.Seen <= o.End {
+			at = max(at, e.Seen)
+		}
+		return at
+	}
+	for k, e := range h.entities {
+		if e.Role == "device" && e.Key == k && e.Seen > 0 && strings.HasPrefix(k, "d:") && !incoming[k] && h.deviceRefs[k] == 0 {
+			victims = append(victims, k)
+		}
+	}
+	sort.Slice(victims, func(i, j int) bool {
+		a, b := victims[i], victims[j]
+		if x, y := seen(a), seen(b); x != y {
+			return x < y
+		}
+		return a < b
+	})
+	return victims
+}
+
 // recordTraffic returns the admitted observation for Runtime without modifying
-// the sampler's slices. An incomplete device set has no aggregate coverage.
+// the sampler's slices or entity map. An incomplete device set has no aggregate coverage.
 func (h *History) recordTraffic(o Observation) (Observation, bool) {
 	o.Telemetry.Issues = slices.Clone(o.Telemetry.Issues)
 	if o.Start < h.last() || o.Start >= o.End || o.End-o.Start > sampleSeconds*3 {
@@ -761,6 +800,7 @@ func (h *History) recordTraffic(o Observation) (Observation, bool) {
 	}
 	values := make([]Value, 0, len(o.Values))
 	refused := false
+	var victims []string
 	for _, v := range o.Values {
 		if v.Key == "wan" {
 			values = append(values, v)
@@ -770,11 +810,23 @@ func (h *History) recordTraffic(o Observation) (Observation, bool) {
 		prev, known := h.entities[v.Key]
 		if !known && len(h.entities) >= maxEntities {
 			h.limited = true
-			refused = true
-			if strings.HasPrefix(v.Key, "d:") || v.Key == "ipv4" || v.Key == "ipv6" {
-				o.Clients = false
+			client := strings.HasPrefix(v.Key, "d:") || v.Key == "ipv4" || v.Key == "ipv6"
+			if client && !o.Clients {
+				refused = true
+				continue
 			}
-			continue
+			if victims == nil {
+				victims = h.discoveryVictims(o)
+			}
+			if len(victims) == 0 {
+				refused = true
+				if client {
+					o.Clients = false
+				}
+				continue
+			}
+			delete(h.entities, victims[0])
+			victims = victims[1:]
 		}
 		if e.IP == "" && o.End-prev.Seen <= 300 {
 			e.IP = prev.IP
@@ -815,7 +867,19 @@ func (h *History) recordTraffic(o Observation) (Observation, bool) {
 		values = slices.DeleteFunc(values, func(v Value) bool { return strings.HasPrefix(v.Key, "d:") || v.Key == "ipv4" || v.Key == "ipv6" })
 	}
 	o.Values = values
-	return o, h.add(o.Frame)
+	ok := h.add(o.Frame)
+	if ok && o.Clients && len(o.Entities) > 0 {
+		// add also incorporates the measured interval start. Export only First:
+		// cached names and addresses are not fresh evidence for the device book.
+		o.Entities = maps.Clone(o.Entities)
+		for k, e := range o.Entities {
+			if admitted, exists := h.entities[k]; exists && e.Key == k && strings.HasPrefix(k, "d:") {
+				e.First = admitted.discovery()
+				o.Entities[k] = e
+			}
+		}
+	}
+	return o, ok
 }
 
 // A hairpin request is still addressed to the router at LAN ingress.
