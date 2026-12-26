@@ -105,6 +105,128 @@ test('devices shell integration', async (t) => {
       assert.doesNotMatch(await text(), /实测峰值/)
       assert.match(await text(), /下载最高帧均速\s*51 B\/s/)
     })
+    const relatedFixture = async () =>
+      page.evaluate(async () => {
+        const d = {
+          ...device,
+          group: 'home',
+          profile: { ...device.profile, note: 'PRIVATE_NOTE' },
+          addresses: [{ key: device.key, ip: '192.168.50.2', at: 105 }]
+        }
+        const key = 's:tcp:443:443:192.168.50.2'
+        window.requests = []
+        Object.assign(ctx, {
+          privacy: false,
+          from: 100,
+          to: 110,
+          target: d.key,
+          writable: true,
+          read: async (m, a) => {
+            if (m === 'devices.detail')
+              return { device: d, periods: { selected: {} }, series: [], serviceEvidence: { [key]: 105 } }
+            if (m === 'alerts.history') {
+              requests.push(a.key)
+              const x = {
+                id: 'a',
+                kind: 'open',
+                at: 105,
+                key: a.key,
+                message: a.key === 'g:home' ? 'GROUP_ALERT' : 'PRIVATE_ALERT'
+              }
+              return { alerts: [x, x] }
+            }
+            return {
+              services: [
+                {
+                  key,
+                  name: 'PRIVATE_HTTPS',
+                  ip: '192.168.50.2',
+                  proto: 'tcp',
+                  port: 443,
+                  seconds: 0,
+                  down: 777,
+                  up: 0,
+                  hairpinSeconds: 5,
+                  hairpinDown: 6,
+                  hairpinUp: 4
+                },
+                {
+                  key: 's:tcp:80:80:192.168.50.2',
+                  ip: '192.168.50.2',
+                  name: 'STALE_HTTP',
+                  seconds: 5,
+                  down: 1,
+                  up: 0
+                }
+              ]
+            }
+          }
+        })
+        await mount()
+      })
+    await t.test('service evidence separates WAN and hairpin', async () => {
+      await relatedFixture()
+      const text = await page.locator('.dv-related').textContent()
+      assert.match(text, /PRIVATE_HTTPS/)
+      assert.match(text, /回流.*10 B/)
+      assert.doesNotMatch(text, /777 B|STALE_HTTP/)
+    })
+    await t.test('current group alert is distinct and deduplicated', async () => {
+      await relatedFixture()
+      assert.ok(await page.evaluate(() => requests.includes('g:home')))
+      const text = await page.locator('.dv-related').textContent()
+      assert.match(text, /当前分组/)
+      assert.equal(text.split('GROUP_ALERT').length, 2)
+      assert.equal(text.split('PRIVATE_ALERT').length, 3)
+    })
+    await t.test('privacy revocation clears sensitive state before IO and blocks submission', async () => {
+      await relatedFixture()
+      const state = await page.evaluate(async () => {
+        let writes = 0
+        ctx.write = async () => writes++
+        const f = document.querySelector('.dv-edit form')
+        f.elements.note.value = 'draft'
+        ctx.privacy = true
+        f.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
+        ctx.read = () => new Promise(() => {})
+        refresh()
+        const root = document.querySelector('main')
+        const pending = root.innerHTML
+        dispose()
+        return {
+          writes,
+          leaked: /PRIVATE_|draft|192.168.50.2|dv-edit.*<form/.test(pending),
+          disposed: root.innerHTML
+        }
+      })
+      assert.deepEqual(state, { writes: 0, leaked: false, disposed: '' })
+    })
+    await t.test('switching privacy while a related request is pending discards its response', async () => {
+      await relatedFixture()
+      const result = await page.evaluate(async () => {
+        let release
+        const wait = new Promise((resolve) => (release = resolve))
+        const original = ctx.read
+        ctx.read = async (m, a) => {
+          if (m === 'traffic.services') await wait
+          return original(m, a)
+        }
+        const stale = refresh()
+        await new Promise((resolve) => setTimeout(resolve, 0))
+        ctx.privacy = true
+        await refresh()
+        release()
+        await stale
+        const hidden = document.querySelector('main').innerHTML
+        ctx.privacy = false
+        ctx.writable = false
+        await refresh()
+        const readOnly = !document.querySelector('form')
+        dispose()
+        return { sensitive: /PRIVATE_|192.168.50.2|GROUP_ALERT|<form/.test(hidden), readOnly }
+      })
+      assert.deepEqual(result, { sensitive: false, readOnly: true })
+    })
     const shell = process.env.WRTFLOW_WEB || 'web'
     if (existsSync(shell + '/host.js')) {
       await t.test('host lifecycle and application device mapping', async () => {

@@ -135,9 +135,77 @@ ${
 }
 `
 }
+function serviceRows(services, evidence) {
+  if (!Array.isArray(services)) return '<p>服务统计不可用</p>'
+  if (!services.length) return ''
+  const rows = []
+  for (const s of services) {
+    if (
+      typeof s?.key !== 'string' ||
+      !s.key.startsWith('s:') ||
+      typeof s.ip !== 'string' ||
+      !s.key.endsWith(':' + s.ip) ||
+      !Number.isSafeInteger(evidence?.[s.key])
+    )
+      continue
+    const usage = (seconds, down, up) =>
+      Number.isFinite(seconds) &&
+      seconds > 0 &&
+      Number.isFinite(down) &&
+      Number.isFinite(up) &&
+      down >= 0 &&
+      up >= 0
+        ? format(down + up) + '（覆盖 ' + duration(seconds) + '）'
+        : '无覆盖'
+    const title = [s.name || s.ip, s.proto, s.port].join(' · ')
+    rows.push(
+      line(title, '地址观测 ' + when(evidence[s.key])) +
+        line('WAN', usage(s.seconds, s.down, s.up)) +
+        line('回流', usage(s.hairpinSeconds, s.hairpinDown, s.hairpinUp))
+    )
+  }
+  return rows.length
+    ? '<p>按地址观测匹配。以下为服务全时段流量，无法确认全部属于该设备。</p>' + rows.join('')
+    : '<p>缺少同时段的唯一地址证据，无法确认服务归属。</p>'
+}
+
+function alertRows(results, keys, group) {
+  const seen = new Set(),
+    alerts = []
+  let partial = false
+  for (const [i, result] of results.entries()) {
+    const entries = result.value?.alerts
+    if (!Array.isArray(entries)) {
+      partial = true
+      continue
+    }
+    for (const x of entries) {
+      if (x?.key !== keys[i] || !Number.isSafeInteger(x.at) || typeof x.message !== 'string') continue
+      const id = JSON.stringify([x.key, x.at, x.id || x.message, x.kind])
+      if (seen.has(id)) continue
+      seen.add(id)
+      alerts.push(x)
+    }
+  }
+  return (
+    alerts
+      .sort((a, b) => b.at - a.at)
+      .slice(0, 50)
+      .map((x) =>
+        line(
+          (x.key === group ? '当前分组 ' + group.slice(2) : '设备 ' + x.key.slice(2)) + ' · ' + when(x.at),
+          x.message
+        )
+      )
+      .join('') + (partial ? '<p>部分告警不可用</p>' : '')
+  )
+}
+
 export function mount(root, ctx) {
   const detail = keyOK(ctx.target)
-  const writable = ctx.writable && !ctx.privacy
+  let writable,
+    privacy,
+    openKeys = []
   root.innerHTML = `<section class="dv-panel"><div role="status">正在读取设备…</div><div class="dv-tools"></div><div class="dv-content"></div><div class="dv-related"></div><div class="dv-edit"></div></section>`
   const find = (s) => root.querySelector(s),
     tools = find('.dv-tools'),
@@ -172,6 +240,7 @@ export function mount(root, ctx) {
     }
   }
   const dead = () => closed || ctx.signal?.aborted
+  const canWrite = () => !!ctx.writable && !ctx.privacy && !dead()
   function draw() {
     const q = find('[name=query]').value.trim().toLowerCase(),
       filter = find('[name=filter]').value,
@@ -205,6 +274,7 @@ export function mount(root, ctx) {
         Number(!!b.profile.pinned) - Number(!!a.profile.pinned) ||
         (sort === 'name' ? a.name.localeCompare(b.name) : b[sort] - a[sort])
     )
+    openKeys = shown.map((d) => d.key)
     const names = {},
       pinned = [],
       visible = []
@@ -225,13 +295,25 @@ export function mount(root, ctx) {
         .map(
           (d, i) => `<div class="dv-row">
  ${writable ? `<input type="checkbox" data-key="${d.key}" aria-label="选择 ${esc(d.name)}" ${selected.has(d.key) ? 'checked' : ''}>` : ''}
- <button data-open="${d.key}">${glyph(d)}<span>${esc(ctx.privacy ? '设备 ' + (i + 1) : d.name)}${d.profile.pinned ? ' ★' : ''}${d.fresh ? ' · 新' : ''}<small>${esc(ctx.privacy ? '' : [d.group, ...(d.profile.tags || []), d.vendor, d.members.length > 1 ? d.members.length + ' 个地址' : d.key.slice(2)].filter(Boolean).join(' · '))}</small></span><small>${states[d.state]}</small></button></div>`
+ <button data-open="${i}">${glyph(d)}<span>${esc(ctx.privacy ? '设备 ' + (i + 1) : d.name)}${d.profile.pinned ? ' ★' : ''}${d.fresh ? ' · 新' : ''}<small>${esc(ctx.privacy ? '' : [d.group, ...(d.profile.tags || []), d.vendor, d.members.length > 1 ? d.members.length + ' 个地址' : d.key.slice(2)].filter(Boolean).join(' · '))}</small></span><small>${states[d.state]}</small></button></div>`
         )
         .join('') || `<p>${rows.length ? '没有匹配的设备' : '尚未发现设备，等待下一次采样。'}</p>`
     if (focus && keyOK(focus)) find(`[data-key="${focus}"]`)?.focus({ preventScroll: true })
     if (writable) find('output').textContent = '已选 ' + selected.size
   }
-  if (!detail) {
+  function resetAccess() {
+    privacy = !!ctx.privacy
+    writable = canWrite()
+    rows = []
+    openKeys = []
+    primary = undefined
+    baseline.clear()
+    selected.clear()
+    edit.replaceChildren()
+    related.replaceChildren()
+    content.replaceChildren()
+    if (detail) return
+    if (privacy) ctx.updateDevices?.({ names: {}, pinned: [], visible: null })
     tools.innerHTML = `<h3>设备档案</h3><div class="dv-controls"><input type="search" name="query" placeholder="搜索名称、地址或标签" aria-label="搜索设备" ${ctx.privacy ? 'hidden' : ''}><select name="filter" aria-label="筛选">${opts({ all: '未归档', ...states, fresh: '新设备', pinned: '已收藏', archived: '已归档' })}</select><select name="sort" aria-label="排序">${opts({ last: '最近发现', first: '最新加入', online: '累计在线', name: '名称' })}</select></div>
  ${writable ? `<details><summary>批量管理 · <output>已选 0</output></summary><div class="dv-controls"><select name="action" aria-label="操作">${opts({ pinned: '收藏置顶', unpin: '取消置顶', archived: '归档', restore: '恢复', group: '移入分组', tags: '替换标签', merge: '合并到首选设备', split: '拆分所有成员' })}</select><input hidden name="value" aria-label="分组或标签" placeholder="分组或逗号分隔标签"><button data-apply>执行</button><button data-clear>清空选择</button></div></details>` : ''}`
     tools.oninput = () => {
@@ -246,8 +328,10 @@ export function mount(root, ctx) {
     el.querySelectorAll('details').forEach((x, i) => (x.open = !!opens[i]))
   }
   async function refresh() {
+    if (dead()) return
     const seq = ++generation
-    const stale = () => dead() || seq !== generation
+    if (privacy !== !!ctx.privacy || writable !== canWrite()) resetAccess()
+    const stale = () => dead() || seq !== generation || privacy !== !!ctx.privacy || writable !== canWrite()
     try {
       const { from, to, zone } = ctx
       if (!detail) {
@@ -268,36 +352,23 @@ export function mount(root, ctx) {
       status.textContent = ''
       if (writable) syncEditor(d)
       if (ctx.privacy) return
-      const results = await Promise.allSettled([
-        ...[...d.members].map((key) => Promise.resolve().then(() => ctx.read('alerts.history', { key }))),
-        Promise.resolve().then(() => ctx.read('traffic.services', { from, to }))
-      ])
+      const group = d.group ? 'g:' + d.group : ''
+      const keys = [...new Set(group ? [...d.members, group] : d.members)]
+      const jobs = [
+        () => ctx.read('traffic.services', { from, to }),
+        ...keys.map((key) => () => ctx.read('alerts.history', { key }))
+      ]
+      const results = []
+      for (let i = 0; i < jobs.length; i += 2) {
+        if (stale()) return
+        results.push(...(await Promise.allSettled(jobs.slice(i, i + 2).map(async (fn) => fn()))))
+      }
       if (stale()) return
-      const services = results.pop().value?.services
-      const alerts = results
-        .flatMap((x) => x.value?.alerts || [])
-        .filter((x) => d.members.includes(x.key))
-        .sort((a, b) => b.at - a.at)
+      const services = results.shift().value?.services
       replace(
         related,
-        section(
-          '关联告警',
-          alerts
-            .slice(0, 50)
-            .map((x) => line(when(x.at), x.message))
-            .join('') +
-            (results.some((x) => !Array.isArray(x.value?.alerts)) ? '<p>部分告警不可用</p>' : '')
-        ) +
-          section(
-            '所选时段服务',
-            Array.isArray(services)
-              ? services
-                  .filter((x) => d.members.includes(x.key))
-                  .slice(0, 50)
-                  .map((x) => line([x.name || x.ip, x.proto, x.port].join(' · '), format(x.down + x.up)))
-                  .join('')
-              : '<p>服务统计不可用</p>'
-          )
+        section('关联告警', alertRows(results, keys, group)) +
+          section('所选时段服务', serviceRows(services, data.serviceEvidence))
       )
     } catch {
       if (!stale()) status.innerHTML = '读取失败，当前数据可能已过期。 <button data-retry>重试</button>'
@@ -309,11 +380,11 @@ export function mount(root, ctx) {
       .map((t) => t.trim())
       .filter(Boolean)
   async function save(op, keys, profile, submitted) {
-    if (dead() || busy || !writable || !keys.length) return
+    if (busy || !canWrite() || !keys.length) return
     busy = true
     try {
       await ctx.write('devices.' + op, profile ? { keys, profile } : { keys })
-      if (dead()) return
+      if (!canWrite()) return
       if (submitted && keys[0] === primary) {
         for (const [k, value] of submitted) baseline.set(k, value)
       }
@@ -321,20 +392,21 @@ export function mount(root, ctx) {
       ctx.toast('设备档案已更新')
       await refresh()
     } catch {
-      if (!dead()) ctx.toast('保存失败，请检查字段长度、选择数量或写入权限。')
+      if (canWrite()) ctx.toast('保存失败，请检查字段长度、选择数量或写入权限。')
     } finally {
       busy = false
     }
   }
   content.onchange = (e) => {
     const k = e.target.dataset.key
-    if (!writable || !keyOK(k)) return
+    if (!canWrite() || !keyOK(k)) return
     if (e.target.checked) selected.add(k)
     else selected.delete(k)
     find('output').textContent = '已选 ' + selected.size
   }
   edit.onsubmit = (e) => {
     e.preventDefault()
+    if (!canWrite()) return
     const profile = {}
     const submitted = new Map()
     for (const field of e.target.querySelectorAll('[name]')) {
@@ -351,8 +423,9 @@ export function mount(root, ctx) {
     const btn = e.target.closest('button')
     if (!btn) return
     if (btn.hasAttribute('data-retry')) return refresh()
-    if (keyOK(btn.dataset.open)) return ctx.go('devices', btn.dataset.open)
-    if (!writable) return
+    if (btn.hasAttribute('data-open') && keyOK(openKeys[btn.dataset.open]))
+      return ctx.go('devices', openKeys[btn.dataset.open])
+    if (!canWrite()) return
     if (btn.hasAttribute('data-clear')) {
       selected.clear()
       draw()
@@ -388,10 +461,18 @@ export function mount(root, ctx) {
     )
   }
   root.addEventListener('click', click)
-  ctx.refresh(refresh)
+  const unsubscribe = ctx.refresh(refresh)
   refresh()
   return () => {
     closed = true
+    if (typeof unsubscribe === 'function') unsubscribe()
+    primary = undefined
+    baseline.clear()
+    selected.clear()
+    rows = []
+    openKeys = []
+    edit.onsubmit = tools.oninput = content.onchange = null
     root.removeEventListener('click', click)
+    root.replaceChildren()
   }
 }
