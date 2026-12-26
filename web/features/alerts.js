@@ -87,7 +87,11 @@ function rule(v) {
  <div class="al-actions">${action('addCondition', '添加条件')}${action('delete', '删除规则')}</div></details>`
 }
 function channel(kind, v = {}) {
-  return `<details class="al-channel" data-id="${kind}"><summary>${channels[kind]} · ${v.enabled ? '已启用' : '关闭'}</summary><div class="al-grid">${toggle(v.enabled)}
+  const help =
+    kind === 'telegram'
+      ? '<p id="al-chat-hint">私聊请先向机器人发送 /start，再填这段对话的数字 ID（chat.id）。群聊请先添加机器人，填写群 ID 并保留负号。公开频道可填 @频道用户名，机器人须有发消息权限。填写后先保存，再测试。</p>'
+      : ''
+  return `<details class="al-channel" data-id="${kind}" data-enabled="${!!v.enabled}"><summary>${channels[kind]} · ${v.enabled ? '已启用' : '关闭'}</summary><div class="al-grid">${toggle(v.enabled)}
  ${fields[kind]
    .map((k) => {
      let label = labels[k]
@@ -100,10 +104,14 @@ function channel(kind, v = {}) {
        label,
        secret && v[k] ? '********' : v[k] || '',
        secret ? 'password' : 'text',
-       'maxlength="2048"'
+       'maxlength="2048"' +
+         (k === 'chat'
+           ? ' aria-describedby="al-chat-hint" pattern="-?[0-9]+|@[a-zA-Z0-9_]+" title="填写聊天数字 ID，保留群组负号，或填写公开频道的 @用户名"'
+           : '') +
+         (kind === 'telegram' && v.enabled ? ' required' : '')
      )
    })
-   .join('')}</div>${v.enabled ? action('test', '测试已保存的渠道', kind) : ''}</details>`
+   .join('')}</div>${help}${v.enabled ? action('test', '测试已保存的渠道', kind) : ''}</details>`
 }
 const all = (node, s) => [...node.querySelectorAll(s)]
 const field = (node, k) => node.querySelector('[name="' + k + '"]')
@@ -489,6 +497,17 @@ export async function mount(root, ctx) {
     }
   }
   page.onchange = (e) => {
+    const ch = e.target.closest('.al-channel')
+    if (ch && e.target.name === 'enabled') {
+      const enabled = e.target.value === 'true'
+      const draft = e.target.value !== ch.dataset.enabled
+      const label = draft ? (enabled ? '启用' : '关闭') + '（待保存）' : enabled ? '已启用' : '关闭'
+      ch.querySelector('summary').textContent = channels[ch.dataset.id] + ' · ' + label
+      if (ch.dataset.id === 'telegram') {
+        for (const input of all(ch, 'input')) input.required = enabled
+      }
+      return
+    }
     const row = e.target.closest('.al-rule')
     if (!row) return
     if (['metric', 'unit'].includes(e.target.name)) adapt(e.target.closest('.al-condition'))
