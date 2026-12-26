@@ -30,7 +30,7 @@ Other OpenWrt-based builds need compatible apk-tools, LuCI with ucode, nftables 
 
 ### 2. Download, verify and install
 
-Read and run the entire block in your router's SSH shell. It checks the architecture, uses the matching file in `/tmp` if present or downloads it from GitHub, verifies its SHA-256 digest and runs a dry run before installing.
+Read and run the entire block in your router's SSH shell. It checks the architecture, uses the matching file in `/tmp` if present or downloads it via the [GitHub release asset API](https://docs.github.com/en/rest/releases/assets#get-a-release-asset), verifies its SHA-256 digest and runs a dry run before installing.
 
 These APKs are unsigned. Run this only if you trust the project. The commands use `--allow-untrusted` for the verified local file and `--no-network` to prevent apk from fetching dependencies. See the [apk manual](https://man.archlinux.org/man/apk.8.en) and [SHA256SUMS](https://github.com/eater-altria/luci-app-wrtflow/releases/download/v1.0.1/SHA256SUMS).
 
@@ -39,8 +39,14 @@ These APKs are unsigned. Run this only if you trust the project. The commands us
   set -eu
   arch="$(cat /etc/apk/arch)"
   case "$arch" in
-    aarch64_generic) hash=eedebd8405cf336a32c1e78ad18e82520ad69095f497e8345f983fe672160ab7 ;;
-    x86_64) hash=deb9ea0f1d040f87890c89669a69b4d3d3cead93160d196426bb41bae269a709 ;;
+    aarch64_generic)
+      asset=945520957
+      hash=eedebd8405cf336a32c1e78ad18e82520ad69095f497e8345f983fe672160ab7
+      ;;
+    x86_64)
+      asset=945520951
+      hash=deb9ea0f1d040f87890c89669a69b4d3d3cead93160d196426bb41bae269a709
+      ;;
     *) echo "Unsupported apk architecture: $arch" >&2; exit 1 ;;
   esac
   pkg="luci-app-wrtflow-1.0.1-r1.$arch.apk"
@@ -49,7 +55,8 @@ These APKs are unsigned. Run this only if you trust the project. The commands us
   if [ -f "/tmp/$pkg" ]; then
     cp "/tmp/$pkg" "$dir/$pkg"
   else
-    wget -O "$dir/$pkg" "https://github.com/eater-altria/luci-app-wrtflow/releases/download/v1.0.1/$pkg"
+    wget --header='Accept: application/octet-stream' -O "$dir/$pkg" \
+      "https://api.github.com/repos/eater-altria/luci-app-wrtflow/releases/assets/$asset"
   fi
   cd "$dir"
   printf '%s  %s\n' "$hash" "$pkg" | sha256sum -c -
@@ -60,7 +67,7 @@ These APKs are unsigned. Run this only if you trust the project. The commands us
 )
 ```
 
-If your router cannot reach GitHub, download the matching package on your computer, keep the original filename and copy it to `/tmp/`. For example, run the following command on your computer for ARM64, replacing the address with your router's IP. Then run the same installation block on the router.
+If the download times out or returns HTTP 403, open the download link in a browser on your computer, keep the original filename and copy it to `/tmp/`. For example, run the following command on your computer for ARM64, replacing the address with your router's IP. Then run the same installation block on the router.
 
 ```sh
 scp -O luci-app-wrtflow-1.0.1-r1.aarch64_generic.apk root@192.168.1.1:/tmp/

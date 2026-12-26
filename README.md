@@ -30,7 +30,7 @@ df -h / /tmp
 
 ### 2. 下载、校验并安装
 
-把下面的整段命令粘贴到路由器的 SSH 终端。它会选择安装包，优先读取 `/tmp` 下同名的文件，否则从 GitHub 下载。核对 SHA-256 并通过安装预演后才会安装。无需重启路由器。
+把下面的整段命令粘贴到路由器的 SSH 终端。它会选择安装包，优先读取 `/tmp` 下同名的文件，否则通过 [GitHub 发布附件接口](https://docs.github.com/en/rest/releases/assets#get-a-release-asset) 下载。核对 SHA-256 并通过安装预演后才会安装。无需重启路由器。
 
 发布包未签名。仅在信任本项目时执行这段命令。`--allow-untrusted` 仅用于已校验的本地文件，`--no-network` 让 apk 使用现有依赖。可查阅 [apk 参数说明](https://man.archlinux.org/man/apk.8.en) 和 [SHA256SUMS](https://github.com/eater-altria/luci-app-wrtflow/releases/download/v1.0.1/SHA256SUMS)。
 
@@ -39,8 +39,14 @@ df -h / /tmp
   set -eu
   arch="$(cat /etc/apk/arch)"
   case "$arch" in
-    aarch64_generic) hash=eedebd8405cf336a32c1e78ad18e82520ad69095f497e8345f983fe672160ab7 ;;
-    x86_64) hash=deb9ea0f1d040f87890c89669a69b4d3d3cead93160d196426bb41bae269a709 ;;
+    aarch64_generic)
+      asset=945520957
+      hash=eedebd8405cf336a32c1e78ad18e82520ad69095f497e8345f983fe672160ab7
+      ;;
+    x86_64)
+      asset=945520951
+      hash=deb9ea0f1d040f87890c89669a69b4d3d3cead93160d196426bb41bae269a709
+      ;;
     *) echo "Unsupported apk architecture: $arch" >&2; exit 1 ;;
   esac
   pkg="luci-app-wrtflow-1.0.1-r1.$arch.apk"
@@ -49,7 +55,8 @@ df -h / /tmp
   if [ -f "/tmp/$pkg" ]; then
     cp "/tmp/$pkg" "$dir/$pkg"
   else
-    wget -O "$dir/$pkg" "https://github.com/eater-altria/luci-app-wrtflow/releases/download/v1.0.1/$pkg"
+    wget --header='Accept: application/octet-stream' -O "$dir/$pkg" \
+      "https://api.github.com/repos/eater-altria/luci-app-wrtflow/releases/assets/$asset"
   fi
   cd "$dir"
   printf '%s  %s\n' "$hash" "$pkg" | sha256sum -c -
@@ -76,6 +83,7 @@ scp -O luci-app-wrtflow-1.0.1-r1.aarch64_generic.apk root@192.168.1.1:/tmp/
 
 | 现象 | 处理方法 |
 | --- | --- |
+| 下载超时或出现 HTTP 403 | 使用上面的 SCP 方法离线安装。部分固件自带的 `wget` 在访问 GitHub 网页下载链接时会超时，请在电脑浏览器中打开表格里的链接。 |
 | `sha256sum` 报 `FAILED` | 停止安装。检查版本和架构，移走 `/tmp` 下的错误文件，重新下载。 |
 | apk 提示依赖缺失 | 核对固件源后执行 `apk update`，再用 `apk add` 安装缺失的依赖。依赖列表见下文。 |
 | 登录后没有菜单 | 重新登录并刷新页面，检查 LuCI 账号权限和 `/etc/init.d/wrtflow status`。 |
