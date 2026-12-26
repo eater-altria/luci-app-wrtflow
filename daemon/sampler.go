@@ -625,21 +625,19 @@ func (s *Sampler) observeContext(ctx context.Context, now int64) (out Observatio
 	var relays []relayMatch
 	o.IgnoredRelays = s.relays.ignored
 	for _, r := range s.relays.entries {
-		found := false
-		for _, l := range lans {
-			if gw := l.gatewayFor(r.addr.Addr()); gw.IsValid() {
-				if excludedEndpoint(c.CIDRs, gw, r.addr.Addr()) {
-					o.issue("relay_excluded", "旧代理网关或后端命中排除网段", "检查网段排除设置，已跳过对应代理。")
-					continue
-				}
-				relays = append(relays, relayMatch{r, gw})
-				found = true
-				break
-			}
-		}
-		if !found {
+		ip := r.addr.Addr()
+		gw, _ := relayRoute(lans, ip, netip.Addr{})
+		if !gw.IsValid() {
 			o.IgnoredRelays++
+			continue
 		}
+		// Excluding the selected endpoint must not redirect the rule to a less specific LAN.
+		if excludedEndpoint(c.CIDRs, gw, ip) {
+			o.issue("relay_excluded", "旧代理网关或后端命中排除网段", "检查网段排除设置，已跳过对应代理。")
+			o.IgnoredRelays++
+			continue
+		}
+		relays = append(relays, relayMatch{r, gw})
 	}
 	deltas, fresh, status := s.meter.sample(lans, epoch, c.CIDRs, relays, peers...)
 	o.DeviceError = status

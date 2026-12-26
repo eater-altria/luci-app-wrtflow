@@ -63,8 +63,13 @@ func (c *relayConfig) add(value string) error {
 }
 
 func (n Network) gatewayFor(ip netip.Addr) netip.Addr {
+	gw, _ := n.relayGateway(ip)
+	return gw
+}
+
+func (n Network) relayGateway(ip netip.Addr) (netip.Addr, int) {
 	if !n.Up {
-		return netip.Addr{}
+		return netip.Addr{}, 0
 	}
 	addrs := n.IPv4
 	if ip.Is6() {
@@ -78,7 +83,7 @@ func (n Network) gatewayFor(ip netip.Addr) netip.Addr {
 			continue
 		}
 		if ip == gw {
-			return netip.Addr{}
+			return netip.Addr{}, 0
 		}
 		p, err := gw.Prefix(a.Mask)
 		if err != nil || a.Mask <= best || !p.Contains(ip) {
@@ -86,11 +91,11 @@ func (n Network) gatewayFor(ip netip.Addr) netip.Addr {
 		}
 		// Exclude IPv4 subnet and directed broadcast addresses except on /31.
 		if ip.Is4() && a.Mask < 31 && (ip == p.Addr() || !p.Contains(ip.Next())) {
-			return netip.Addr{}
+			return netip.Addr{}, 0
 		}
 		gateway, best = gw, a.Mask
 	}
-	return gateway
+	return gateway, best
 }
 
 func (c relayConfig) resolve(lan Network) (matches []relayMatch, ignored int) {
@@ -106,15 +111,28 @@ func (c relayConfig) resolve(lan Network) (matches []relayMatch, ignored int) {
 	return
 }
 
-// Match the sampler's first eligible LAN, including its choice of gateway
-// when multiple LANs have overlapping prefixes.
-func (m relayMatch) device(lans []Network) string {
+// Select the longest directly connected prefix; ties keep LAN order.
+// Rule generation must also honor the gateway already resolved by the
+// sampler, including when two LANs have the same gateway address.
+func relayRoute(lans []Network, ip, required netip.Addr) (netip.Addr, string) {
+	var gateway netip.Addr
+	var device string
+	best := 0
 	for _, lan := range lans {
-		if gw := lan.gatewayFor(m.addr.Addr()); gw.IsValid() && gw == m.gateway {
-			return lan.L3
+		gw, bits := lan.relayGateway(ip)
+		if bits > best && (!required.IsValid() || gw == required) {
+			gateway, device, best = gw, lan.L3, bits
 		}
 	}
-	return ""
+	return gateway, device
+}
+
+func (m relayMatch) device(lans []Network) string {
+	if !m.gateway.IsValid() {
+		return ""
+	}
+	_, dev := relayRoute(lans, m.addr.Addr(), m.gateway)
+	return dev
 }
 
 // Match the server port on both legs. Peer, transport and port must all
