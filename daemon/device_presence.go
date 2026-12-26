@@ -285,6 +285,11 @@ func (b *deviceBook) sample(r *Runtime, s Sample) {
 	if covered {
 		for k, e := range s.Entities {
 			if d := get(k, now); d != nil {
+				// Physical discovery may predate the first usable counter. It
+				// establishes lifetime only, never activity or address freshness.
+				if e.First > 0 && e.First <= now && (e.Seen == 0 || e.First <= e.Seen) && (e.Key == "" || e.Key == k) {
+					d.discovered(e.First)
+				}
 				if e.Name != "" && deviceText(e.Name, 96) {
 					d.Host = e.Name
 				}
