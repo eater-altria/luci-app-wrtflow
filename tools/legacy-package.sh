@@ -5,7 +5,13 @@ umask 022
 root=$(CDPATH='' cd "$(dirname "$0")/.." && pwd -P)
 rev=8339e9c5665723d80cf971588b6779d4198e20be
 out="$root/.work/legacy"
-file=luci-app-wrtflow-1.1.0-r3.aarch64_generic.apk
+arch=${ARCH:-aarch64_generic}
+case "$arch" in
+  aarch64_generic) machine=183 ;;
+  x86_64) machine=62 ;;
+  *) echo 'Expected ARCH=aarch64_generic or ARCH=x86_64' >&2; exit 2 ;;
+esac
+file="luci-app-wrtflow-1.1.0-r3.$arch.apk"
 case $# in
   0) source_dir= ;;
   1) source_dir=$(CDPATH='' cd "$1" && pwd -P) ;;
@@ -60,12 +66,20 @@ for (const name of ['esbuild', 'lucide-static']) {
     throw new Error('Expected locked ' + name)
 }
 JS
-export GOTOOLCHAIN=local GOPROXY=off GOENV=off GOWORK=off GOFLAGS= GOARM64=v8.0
+export GOTOOLCHAIN=local GOPROXY=off GOENV=off GOWORK=off GOFLAGS= GOARM64=v8.0 GOAMD64=v1
 export GOCACHE="$root/.work/gocache" npm_config_offline=true npm_config_update_notifier=false
 export npm_config_cache="$tmp/npm-cache" SOURCE_DATE_EPOCH=1704067200
-ARCH=aarch64_generic sh tools/build.sh
-test "$(cat build/arch)" = aarch64_generic
-test "$(od -An -tu1 -j18 -N2 build/root/usr/sbin/wrtflow | xargs)" = '183 0'
+ARCH="$arch" sh tools/build.sh
+test "$(cat build/arch)" = "$arch"
+python3 - "$arch" "$machine" <<'PY'
+import sys
+
+with open('build/root/usr/sbin/wrtflow', 'rb') as binary:
+    header = binary.read(64)
+if (len(header) != 64 or header[:7] != b'\x7fELF\x02\x01\x01'
+        or int.from_bytes(header[18:20], 'little') != int(sys.argv[2])):
+    raise SystemExit(f'Expected a little-endian ELF64 executable for {sys.argv[1]}')
+PY
 
 # The VM copies package/scripts independently of build/root. Run the original
 # mkpkg invocation there, without inheriting any new hooks or dependencies.
@@ -86,6 +100,6 @@ mkdir check
 apk --no-network --allow-untrusted extract --destination check "$2"
 diff -r build/root check
 GUEST
-PACKAGE_TEST=0 python3 "$root/tools/package-vm.py" "$file" luci-app-wrtflow 1.1.0-r3 aarch64_generic ''
+PACKAGE_TEST=0 python3 "$root/tools/package-vm.py" "$file" luci-app-wrtflow 1.1.0-r3 "$arch" ''
 mv -f "$file" "$out/$file"
 shasum -a 256 "$out/$file"
