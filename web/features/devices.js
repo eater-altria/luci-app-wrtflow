@@ -137,7 +137,9 @@ ${
 }
 export function mount(root, ctx) {
   const detail = keyOK(ctx.target)
-  const writable = ctx.writable && !ctx.privacy
+  let writable,
+    privacy,
+    openKeys = []
   root.innerHTML = `<section class="dv-panel"><div role="status">正在读取设备…</div><div class="dv-tools"></div><div class="dv-content"></div><div class="dv-related"></div><div class="dv-edit"></div></section>`
   const find = (s) => root.querySelector(s),
     tools = find('.dv-tools'),
@@ -172,6 +174,7 @@ export function mount(root, ctx) {
     }
   }
   const dead = () => closed || ctx.signal?.aborted
+  const canWrite = () => !!ctx.writable && !ctx.privacy && !dead()
   function draw() {
     const q = find('[name=query]').value.trim().toLowerCase(),
       filter = find('[name=filter]').value,
@@ -205,6 +208,7 @@ export function mount(root, ctx) {
         Number(!!b.profile.pinned) - Number(!!a.profile.pinned) ||
         (sort === 'name' ? a.name.localeCompare(b.name) : b[sort] - a[sort])
     )
+    openKeys = shown.map((d) => d.key)
     const names = {},
       pinned = [],
       visible = []
@@ -225,13 +229,25 @@ export function mount(root, ctx) {
         .map(
           (d, i) => `<div class="dv-row">
  ${writable ? `<input type="checkbox" data-key="${d.key}" aria-label="选择 ${esc(d.name)}" ${selected.has(d.key) ? 'checked' : ''}>` : ''}
- <button data-open="${d.key}">${glyph(d)}<span>${esc(ctx.privacy ? '设备 ' + (i + 1) : d.name)}${d.profile.pinned ? ' ★' : ''}${d.fresh ? ' · 新' : ''}<small>${esc(ctx.privacy ? '' : [d.group, ...(d.profile.tags || []), d.vendor, d.members.length > 1 ? d.members.length + ' 个地址' : d.key.slice(2)].filter(Boolean).join(' · '))}</small></span><small>${states[d.state]}</small></button></div>`
+ <button data-open="${i}">${glyph(d)}<span>${esc(ctx.privacy ? '设备 ' + (i + 1) : d.name)}${d.profile.pinned ? ' ★' : ''}${d.fresh ? ' · 新' : ''}<small>${esc(ctx.privacy ? '' : [d.group, ...(d.profile.tags || []), d.vendor, d.members.length > 1 ? d.members.length + ' 个地址' : d.key.slice(2)].filter(Boolean).join(' · '))}</small></span><small>${states[d.state]}</small></button></div>`
         )
         .join('') || `<p>${rows.length ? '没有匹配的设备' : '尚未发现设备，等待下一次采样。'}</p>`
     if (focus && keyOK(focus)) find(`[data-key="${focus}"]`)?.focus({ preventScroll: true })
     if (writable) find('output').textContent = '已选 ' + selected.size
   }
-  if (!detail) {
+  function resetAccess() {
+    privacy = !!ctx.privacy
+    writable = canWrite()
+    rows = []
+    openKeys = []
+    primary = undefined
+    baseline.clear()
+    selected.clear()
+    edit.replaceChildren()
+    related.replaceChildren()
+    content.replaceChildren()
+    if (detail) return
+    if (privacy) ctx.updateDevices?.({ names: {}, pinned: [], visible: null })
     tools.innerHTML = `<h3>设备档案</h3><div class="dv-controls"><input type="search" name="query" placeholder="搜索名称、地址或标签" aria-label="搜索设备" ${ctx.privacy ? 'hidden' : ''}><select name="filter" aria-label="筛选">${opts({ all: '未归档', ...states, fresh: '新设备', pinned: '已收藏', archived: '已归档' })}</select><select name="sort" aria-label="排序">${opts({ last: '最近发现', first: '最新加入', online: '累计在线', name: '名称' })}</select></div>
  ${writable ? `<details><summary>批量管理 · <output>已选 0</output></summary><div class="dv-controls"><select name="action" aria-label="操作">${opts({ pinned: '收藏置顶', unpin: '取消置顶', archived: '归档', restore: '恢复', group: '移入分组', tags: '替换标签', merge: '合并到首选设备', split: '拆分所有成员' })}</select><input hidden name="value" aria-label="分组或标签" placeholder="分组或逗号分隔标签"><button data-apply>执行</button><button data-clear>清空选择</button></div></details>` : ''}`
     tools.oninput = () => {
@@ -246,8 +262,10 @@ export function mount(root, ctx) {
     el.querySelectorAll('details').forEach((x, i) => (x.open = !!opens[i]))
   }
   async function refresh() {
+    if (dead()) return
     const seq = ++generation
-    const stale = () => dead() || seq !== generation
+    if (privacy !== !!ctx.privacy || writable !== canWrite()) resetAccess()
+    const stale = () => dead() || seq !== generation || privacy !== !!ctx.privacy || writable !== canWrite()
     try {
       const { from, to, zone } = ctx
       if (!detail) {
@@ -309,11 +327,11 @@ export function mount(root, ctx) {
       .map((t) => t.trim())
       .filter(Boolean)
   async function save(op, keys, profile, submitted) {
-    if (dead() || busy || !writable || !keys.length) return
+    if (busy || !canWrite() || !keys.length) return
     busy = true
     try {
       await ctx.write('devices.' + op, profile ? { keys, profile } : { keys })
-      if (dead()) return
+      if (!canWrite()) return
       if (submitted && keys[0] === primary) {
         for (const [k, value] of submitted) baseline.set(k, value)
       }
@@ -321,20 +339,21 @@ export function mount(root, ctx) {
       ctx.toast('设备档案已更新')
       await refresh()
     } catch {
-      if (!dead()) ctx.toast('保存失败，请检查字段长度、选择数量或写入权限。')
+      if (canWrite()) ctx.toast('保存失败，请检查字段长度、选择数量或写入权限。')
     } finally {
       busy = false
     }
   }
   content.onchange = (e) => {
     const k = e.target.dataset.key
-    if (!writable || !keyOK(k)) return
+    if (!canWrite() || !keyOK(k)) return
     if (e.target.checked) selected.add(k)
     else selected.delete(k)
     find('output').textContent = '已选 ' + selected.size
   }
   edit.onsubmit = (e) => {
     e.preventDefault()
+    if (!canWrite()) return
     const profile = {}
     const submitted = new Map()
     for (const field of e.target.querySelectorAll('[name]')) {
@@ -351,8 +370,9 @@ export function mount(root, ctx) {
     const btn = e.target.closest('button')
     if (!btn) return
     if (btn.hasAttribute('data-retry')) return refresh()
-    if (keyOK(btn.dataset.open)) return ctx.go('devices', btn.dataset.open)
-    if (!writable) return
+    if (btn.hasAttribute('data-open') && keyOK(openKeys[btn.dataset.open]))
+      return ctx.go('devices', openKeys[btn.dataset.open])
+    if (!canWrite()) return
     if (btn.hasAttribute('data-clear')) {
       selected.clear()
       draw()
@@ -388,10 +408,18 @@ export function mount(root, ctx) {
     )
   }
   root.addEventListener('click', click)
-  ctx.refresh(refresh)
+  const unsubscribe = ctx.refresh(refresh)
   refresh()
   return () => {
     closed = true
+    if (typeof unsubscribe === 'function') unsubscribe()
+    primary = undefined
+    baseline.clear()
+    selected.clear()
+    rows = []
+    openKeys = []
+    edit.onsubmit = tools.oninput = content.onchange = null
     root.removeEventListener('click', click)
+    root.replaceChildren()
   }
 }
