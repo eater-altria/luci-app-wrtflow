@@ -1,0 +1,469 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"math"
+	"regexp"
+	"sort"
+	"strings"
+	"time"
+)
+
+func init() { register("analytics", func() Module { return Module{Read: analyticsRead} }) }
+
+var analyticsLimit = errors.New("analytics_limit")
+var analyticsZone = regexp.MustCompile("^[A-Za-z0-9_+/-]{1,80}$")
+
+type analyticsRange struct {
+	From int64 `json:"from"`
+	To   int64 `json:"to"`
+}
+
+func (q analyticsRange) valid() bool {
+	return q.From > 0 && q.To <= 4133980800 && q.To > q.From && q.To-q.From <= 366*day+2*hour
+}
+
+type analyticsArgs struct {
+	analyticsRange
+	Compare *analyticsRange
+	Zone    string
+	Keys    []string
+	Step    int64
+	BillDay int
+}
+type analyticsTriple struct {
+	Down  float64 `json:"down"`
+	Up    float64 `json:"up"`
+	Total float64 `json:"total"`
+}
+
+func analyticsRate(b Bytes, d float64) *analyticsTriple {
+	if d <= 0 {
+		return nil
+	}
+	x, y := float64(b.Down)/d, float64(b.Up)/d
+	return &analyticsTriple{x, y, x + y}
+}
+
+type analyticsCell struct {
+	Bytes
+	Covered int64 `json:"covered"`
+}
+
+func (c *analyticsCell) add(b Bytes, d int64) { c.Bytes.add(b); c.Covered += d }
+
+type analyticsSummary struct {
+	analyticsRange
+	Covered    int64              `json:"covered"`
+	Resolution int64              `json:"resolution"`
+	Amount     *analyticsTriple   `json:"bytes"`
+	Average    *analyticsTriple   `json:"average"`
+	Peak       *analyticsTriple   `json:"peak"`
+	P95        *analyticsTriple   `json:"p95"`
+	Windows    int                `json:"windows"`
+	Util       map[string]float64 `json:"utilPct"`
+}
+type analyticsRow struct {
+	Key         string           `json:"key"`
+	Name        string           `json:"name"`
+	Amount      *analyticsTriple `json:"bytes"`
+	Covered     int64            `json:"covered"`
+	Live        *analyticsTriple `json:"live"`
+	Share       *float64         `json:"sharePct"`
+	sum, recent Bytes
+	group       *analyticsRow
+}
+type analyticsLine struct {
+	Key    string      `json:"key"`
+	Name   string      `json:"name"`
+	Points [][5]uint64 `json:"points"`
+}
+type analyticsReport struct {
+	Current    analyticsSummary          `json:"current"`
+	Previous   *analyticsSummary         `json:"previous,omitempty"`
+	Devices    []*analyticsRow           `json:"devices"`
+	Groups     []*analyticsRow           `json:"groups"`
+	Interfaces []*analyticsRow           `json:"interfaces"`
+	Fallback   bool                      `json:"fallback"`
+	Step       int64                     `json:"step"`
+	Lines      []*analyticsLine          `json:"lines"`
+	Events     []Event                   `json:"events"`
+	Calendar   map[string]*analyticsCell `json:"calendar"`
+	Heat       [168]analyticsCell        `json:"heat"`
+	Billing    struct {
+		analyticsRange
+		Covered  int64            `json:"covered"`
+		Amount   *analyticsTriple `json:"bytes"`
+		Estimate *analyticsTriple `json:"estimate"`
+	} `json:"billing"`
+	Now  int64  `json:"now"`
+	Zone string `json:"zone"`
+}
+
+func analyticsBill(t time.Time, n int) analyticsRange {
+	y, m, _ := t.Date()
+	edge := func(m time.Month) time.Time {
+		last := time.Date(y, m+1, 0, 12, 0, 0, 0, t.Location()).Day()
+		return time.Date(y, m, min(n, last), 0, 0, 0, 0, t.Location())
+	}
+	if t.Before(edge(m)) {
+		m--
+	}
+	return analyticsRange{edge(m).Unix(), edge(m + 1).Unix()}
+}
+
+// Split at local hour boundaries and at offset changes, including half-hour DST.
+func (p *analyticsReport) calendar(f Frame, b Bytes, a, z int64, l *time.Location) {
+	for a < z {
+		t := time.Unix(a, 0).In(l)
+		end := min(z, a+hour-int64(t.Minute()*60+t.Second()))
+		if _, change := t.ZoneBounds(); !change.IsZero() && change.Unix() > a {
+			end = min(end, change.Unix())
+		}
+		v := b.part(a-f.Start, end-f.Start, f.End-f.Start)
+		key := t.Format("2006-01-02")
+		if p.Calendar[key] == nil {
+			p.Calendar[key] = new(analyticsCell)
+		}
+		p.Calendar[key].add(v, end-a)
+		p.Heat[(int(t.Weekday())+6)%7*24+t.Hour()].add(v, end-a)
+		a = end
+	}
+}
+
+type analyticsStats struct {
+	sum, window analyticsCell
+	start       int64
+	samples     [3][]float64
+	peak        analyticsTriple
+}
+
+func (s *analyticsStats) observe(f Frame, b Bytes, a, z int64) {
+	d := f.End - f.Start
+	s.sum.add(b.part(a-f.Start, z-f.Start, d), z-a)
+	rate := analyticsRate(b, float64(d))
+	s.peak.Down = max(s.peak.Down, rate.Down)
+	s.peak.Up = max(s.peak.Up, rate.Up)
+	s.peak.Total = max(s.peak.Total, rate.Total)
+	for a < z {
+		start := a / quarter * quarter
+		if s.start != start {
+			s.start = start
+			s.window = analyticsCell{}
+		}
+		end := min(z, start+quarter)
+		s.window.add(b.part(a-f.Start, end-f.Start, d), end-a)
+		if s.window.Covered == quarter {
+			r := analyticsRate(s.window.Bytes, float64(quarter))
+			for i, v := range []float64{r.Down, r.Up, r.Total} {
+				s.samples[i] = append(s.samples[i], v)
+			}
+		}
+		a = end
+	}
+}
+func (s *analyticsStats) finish(out *analyticsSummary, down, up float64) {
+	out.Covered = s.sum.Covered
+	if out.Covered == 0 {
+		return
+	}
+	out.Amount = analyticsRate(s.sum.Bytes, 1)
+	out.Average = analyticsRate(s.sum.Bytes, float64(out.Covered))
+	out.Peak = &s.peak
+	out.Util = map[string]float64{}
+	if down > 0 {
+		out.Util["down"] = min(100, out.Average.Down*8/10000/down)
+	}
+	if up > 0 {
+		out.Util["up"] = min(100, out.Average.Up*8/10000/up)
+	}
+	out.Windows = len(s.samples[0])
+	if out.Windows >= 20 {
+		nth := func(v []float64) float64 { sort.Float64s(v); return v[len(v)-1-len(v)/20] }
+		out.P95 = &analyticsTriple{nth(s.samples[0]), nth(s.samples[1]), nth(s.samples[2])}
+	}
+}
+
+func analyticsRows(rows map[string]*analyticsRow, clients int64, live float64) []*analyticsRow {
+	out := make([]*analyticsRow, 0, len(rows))
+	var total float64
+	for _, row := range rows {
+		if clients >= 0 {
+			row.Covered = clients
+			if live > 0 {
+				row.Live = analyticsRate(row.recent, live)
+			}
+		}
+		if row.Covered > 0 {
+			row.Amount = analyticsRate(row.sum, 1)
+			total += row.Amount.Total
+		}
+		out = append(out, row)
+	}
+	if clients >= 0 && total > 0 {
+		for _, r := range out {
+			pct := 100 * (r.Amount.Total / total)
+			r.Share = &pct
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		x, y := out[i], out[j]
+		if x.Amount != nil && y.Amount != nil && x.Amount.Total != y.Amount.Total {
+			return x.Amount.Total > y.Amount.Total
+		}
+		if (x.Amount == nil) != (y.Amount == nil) {
+			return x.Amount != nil
+		}
+		return x.Key < y.Key
+	})
+	return out
+}
+
+func analyticsRead(ctx context.Context, r *Runtime, op string, raw json.RawMessage) (any, error) {
+	if op != "report" {
+		return nil, errMethod
+	}
+	q := analyticsArgs{BillDay: 1}
+	if len(raw) > 4096 || decodeArgs(raw, &q) != nil || !q.valid() || q.Compare != nil && !q.Compare.valid() || q.Step < 0 || q.Step > day || q.BillDay < 1 || q.BillDay > 31 || len(q.Keys) > 6 || !analyticsZone.MatchString(q.Zone) || q.Zone == "Local" {
+		return nil, errInvalid
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	loc, err := time.LoadLocation(q.Zone)
+	if err != nil {
+		return nil, errInvalid
+	}
+	if r.history == nil {
+		return nil, errors.New("analytics_unavailable")
+	}
+	h := r.History()
+	if h == nil {
+		return nil, errors.New("analytics_unavailable")
+	}
+	now := r.now().In(loc)
+	p := &analyticsReport{Now: now.Unix(), Zone: q.Zone, Calendar: map[string]*analyticsCell{}, Events: []Event{}}
+	p.Current.analyticsRange = q.analyticsRange
+	if q.Compare != nil {
+		p.Previous = &analyticsSummary{analyticsRange: *q.Compare}
+	}
+	p.Billing.analyticsRange = analyticsBill(now, q.BillDay)
+	for _, e := range r.Events() {
+		if e.At >= q.From && e.At < q.To {
+			p.Events = append(p.Events, e)
+		}
+	}
+
+	devices, groups, links, owners := map[string]*analyticsRow{}, map[string]*analyticsRow{}, map[string]*analyticsRow{}, map[string]*analyticsRow{}
+	device := func(k, name, g string) *analyticsRow {
+		if name == "" {
+			name = k
+		}
+		if groups[g] == nil {
+			label := g
+			if label == "" {
+				label = "未分组"
+			}
+			groups[g] = &analyticsRow{Key: "g:" + g, Name: label}
+		}
+		row := &analyticsRow{Key: k, Name: name, group: groups[g]}
+		devices[k] = row
+		return row
+	}
+	catalog := r.Devices()
+	if len(catalog) > 4096 || len(h.entities) > 4096 {
+		return nil, analyticsLimit
+	}
+	members := 0
+	for _, d := range catalog {
+		members += len(d.Members)
+		if members > 4096 {
+			return nil, analyticsLimit
+		}
+		if !strings.HasPrefix(d.Key, "d:") || owners[d.Key] != nil {
+			continue
+		}
+		row := device(d.Key, d.Name, d.Group)
+		owners[d.Key] = row
+		for _, k := range d.Members {
+			if strings.HasPrefix(k, "d:") && owners[k] == nil {
+				owners[k] = row
+			}
+		}
+	}
+	p.Fallback = len(devices) == 0
+	discover := func(k string) {
+		if strings.HasPrefix(k, "d:") && owners[k] == nil {
+			owners[k] = device(k, h.entities[k].Name, "")
+			p.Fallback = true
+		}
+		if strings.HasPrefix(k, "i:") && links[k] == nil {
+			name := h.entities[k].Name
+			if name == "" {
+				name = k[2:]
+			}
+			links[k] = &analyticsRow{Key: k, Name: name}
+		}
+	}
+	for k := range h.entities {
+		discover(k)
+	}
+	var frames, values int
+	for _, tier := range h.tiers {
+		frames += len(tier)
+		if frames > maxFrames {
+			return nil, analyticsLimit
+		}
+		for _, f := range tier {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			values += len(f.Values)
+			if values > maxReadings || len(f.Values) > 4096 {
+				return nil, analyticsLimit
+			}
+			if f.End > q.From && f.Start < q.To {
+				p.Current.Resolution = max(p.Current.Resolution, f.End-f.Start)
+				for _, v := range f.Values {
+					discover(v.Key)
+				}
+				if len(owners) > 8192 || len(devices)+len(links) > 4096 {
+					return nil, analyticsLimit
+				}
+			}
+		}
+	}
+	p.Step = max(1, q.Step, p.Current.Resolution, (q.To-q.From+239)/240)
+	lines := map[string]*analyticsLine{}
+	for _, k := range append([]string{"wan"}, q.Keys...) {
+		name := "WAN"
+		if lines[k] != nil {
+			return nil, errInvalid
+		}
+		if k != "wan" {
+			row := devices[k]
+			if row == nil {
+				row = links[k]
+			}
+			if row == nil {
+				return nil, errInvalid
+			}
+			name = row.Name
+		}
+		line := &analyticsLine{Key: k, Name: name}
+		for a := q.From; a < q.To; a += p.Step {
+			line.Points = append(line.Points, [5]uint64{uint64(a), uint64(min(a+p.Step, q.To))})
+		}
+		lines[k] = line
+		p.Lines = append(p.Lines, line)
+	}
+	var current, previous analyticsStats
+	var bill analyticsCell
+	var clients int64
+	for _, tier := range h.tiers {
+		for _, f := range tier {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			a, z := max(q.From, f.Start), min(q.To, f.End)
+			d := f.End - f.Start
+			if a < z && f.Clients {
+				clients += z - a
+			}
+			if p.Previous != nil && f.End > p.Previous.From && f.Start < p.Previous.To {
+				p.Previous.Resolution = max(p.Previous.Resolution, d)
+			}
+			for _, v := range f.Values {
+				if v.Key == "wan" {
+					if x, y := max(f.Start, p.Billing.From), min(f.End, p.Now); x < y {
+						bill.add(v.part(x-f.Start, y-f.Start, d), y-x)
+					}
+					if c := q.Compare; c != nil {
+						if x, y := max(f.Start, c.From), min(f.End, c.To); x < y {
+							previous.observe(f, v.Bytes, x, y)
+						}
+					}
+					if a < z {
+						current.observe(f, v.Bytes, a, z)
+						p.calendar(f, v.Bytes, a, z, loc)
+					}
+				}
+				if a >= z {
+					continue
+				}
+				k := v.Key
+				b := v.part(a-f.Start, z-f.Start, d)
+				if row := owners[k]; row != nil && f.Clients {
+					row.sum.add(b)
+					row.group.sum.add(b)
+					k = row.Key
+				} else if row := links[k]; row != nil {
+					row.sum.add(b)
+					row.Covered += z - a
+				} else if k != "wan" {
+					continue
+				}
+				if line := lines[k]; line != nil {
+					for x := a; x < z; {
+						pt := &line.Points[(x-q.From)/p.Step]
+						y := min(z, int64(pt[1]))
+						part := v.part(x-f.Start, y-f.Start, d)
+						pt[2] += part.Down
+						pt[3] += part.Up
+						if !strings.HasPrefix(k, "d:") {
+							pt[4] += uint64(y - x)
+						}
+						x = y
+					}
+				}
+			}
+			if f.Clients && a < z {
+				for k, line := range lines {
+					if !strings.HasPrefix(k, "d:") {
+						continue
+					}
+					for x := a; x < z; {
+						pt := &line.Points[(x-q.From)/p.Step]
+						y := min(z, int64(pt[1]))
+						pt[4] += uint64(y - x)
+						x = y
+					}
+				}
+			}
+		}
+	}
+	down, up := r.Bandwidth()
+	current.finish(&p.Current, down, up)
+	if p.Previous != nil {
+		previous.finish(p.Previous, down, up)
+	}
+	p.Billing.Covered = bill.Covered
+	if bill.Covered > 0 {
+		p.Billing.Amount = analyticsRate(bill.Bytes, 1)
+	}
+	if bill.Covered >= day && bill.Covered*5 >= (p.Now-p.Billing.From)*4 {
+		p.Billing.Estimate = analyticsRate(bill.Bytes, float64(bill.Covered)/float64(p.Billing.To-p.Billing.From))
+	}
+	s := r.Latest()
+	var live float64
+	if s.Valid && s.End <= p.Now && s.End >= p.Now-30 && s.Seconds > 0 && !math.IsInf(s.Seconds, 0) && len(s.Values) <= 4096 {
+		if s.Clients {
+			live = s.Seconds
+		}
+		for _, v := range s.Values {
+			if row := owners[v.Key]; row != nil && s.Clients {
+				row.recent.add(v.Bytes)
+				row.group.recent.add(v.Bytes)
+			}
+			if row := links[v.Key]; row != nil {
+				row.Live = analyticsRate(v.Bytes, s.Seconds)
+			}
+		}
+	}
+	p.Devices = analyticsRows(devices, clients, live)
+	p.Groups = analyticsRows(groups, clients, live)
+	p.Interfaces = analyticsRows(links, -1, 0)
+	return p, ctx.Err()
+}
