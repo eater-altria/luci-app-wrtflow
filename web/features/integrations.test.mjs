@@ -199,3 +199,144 @@ for (const scheme of ['light', 'dark']) {
     assert.match(await page.locator('main').innerText(), /当前没有活跃连接/)
   })
 }
+
+for (const scheme of ['light', 'dark']) {
+  test('MQTT setup, masked edits and recovery at 320px ' + scheme, async (t) => {
+    const page = await fixture(t, scheme)
+    page.setDefaultTimeout(2500)
+    await page.evaluate(async () => {
+      controller.abort()
+      ctx.signal = new AbortController().signal
+      ctx.config = async () => ({})
+      ctx.toast = (message) => (window.feedback = message)
+      ctx.read = async () => ({ revision: server, ...window.extra })
+      ctx.save = async (_, c) => {
+        saved.push(c)
+        return { ...c, mqtt: { ...c.mqtt, url: '********', password: '********' } }
+      }
+      await feature.mount(document.querySelector('#root'), ctx)
+    })
+    const root = page.locator('#root')
+    const addr = page.locator('[name=mqttURL]')
+    const output = page.locator('[data-mqtt-note]')
+    const text = await root.innerText()
+    for (const phrase of [
+      'mqtt://',
+      ':1883',
+      'mqtts://',
+      ':8883',
+      '明文',
+      '8123',
+      'homeassistant',
+      'WRTFlow',
+      '独立',
+      '首次'
+    ])
+      assert.ok(text.includes(phrase), phrase)
+    assert.equal(await page.inputValue('[name=entities]'), 'wan')
+    assert.equal(await page.isChecked('[name=cleanup]'), false)
+    assert.equal(await page.isVisible('[name=cleanup]'), false)
+    assert.equal(await page.isChecked('[name=mqtt]'), false)
+    await page.check('[name=mqtt]')
+    await page.check('[name=discovery]')
+    await addr.fill('mqtt://example.invalid:1883')
+    assert.match(await page.locator('[data-transport]').innerText(), /明文/)
+    await page.fill('[name=username]', 'fixture-account')
+    await page.fill('[name=password]', 'fixture-value')
+    await page.evaluate(() => refresh())
+    assert.equal(await addr.inputValue(), 'mqtt://example.invalid:1883')
+    for (const field of ['mqttURL', 'password', 'username'])
+      assert.equal(await page.getAttribute('[name=' + field + ']', 'type'), 'password')
+    const save = page.locator('[data-mqtt-save]')
+    const summary = page.locator('[data-mqtt-cleanup] summary')
+    await summary.click()
+    await page.check('[name=cleanup]')
+    await summary.click()
+    assert.ok(await page.isVisible('[data-cleanup-alert]'))
+    await save.click()
+    assert.equal(await page.evaluate(() => saved.length), 0)
+    assert.match(await output.innerText(), /首次/)
+    await page.uncheck('[name=cleanup]')
+    await summary.click()
+    for (const invalid of [
+      'mqtt://example.invalid',
+      'mqtt://example.invalid:0',
+      'mqtt://example.invalid:1883/path',
+      'mqtt://example.invalid:1883?x',
+      'mqtt://user@example.invalid:1883',
+      'http://example.invalid:8123'
+    ]) {
+      await addr.fill(invalid)
+      await save.click()
+      assert.equal(await page.evaluate(() => saved.length), 0)
+      assert.match(await output.innerText(), /地址|端口/)
+      assert.doesNotMatch(await root.innerText(), /example.invalid|fixture-/)
+    }
+    await addr.fill('mqtts://example.invalid:8883')
+    assert.match(await page.locator('[data-transport]').innerText(), /TLS/)
+    for (const checkbox of await page.locator('[name^=metric_]').all()) await checkbox.uncheck()
+    await save.click()
+    assert.match(await output.innerText(), /至少.*指标/)
+    await page.check('[name=metric_traffic]')
+    await save.focus()
+    await page.keyboard.press('Enter')
+    await page.waitForFunction(() => saved.length === 1)
+    assert.deepEqual(await page.evaluate(() => [saved[0].mqtt, saved[0].entities, saved[0].metrics]), [
+      {
+        enabled: true,
+        url: 'mqtts://example.invalid:8883',
+        id: 'wrtflow',
+        username: 'fixture-account',
+        password: 'fixture-value',
+        discovery: true,
+        cleanup: false
+      },
+      ['wan'],
+      ['traffic']
+    ])
+    assert.match(await output.innerText(), /已保存.*自动发现/)
+    assert.equal(await addr.inputValue(), '********')
+    assert.doesNotMatch(await root.innerHTML(), /example.invalid|fixture-/)
+    await page.evaluate(async () => {
+      window.extra = { status: { mqtt: { ok: false, at: 1 } } }
+      await refresh()
+    })
+    assert.match(await page.innerText('[role=status]'), /证书/)
+    await addr.focus()
+    await page.keyboard.type('mqtt://[fd00::1]:1883')
+    await save.click()
+    assert.equal(await page.evaluate(() => saved.length), 1)
+    assert.match(await output.innerText(), /重新填写.*密码/)
+    await page.fill('[name=password]', 'fixture-replacement')
+    await save.click()
+    assert.deepEqual(
+      await page.evaluate(() => [saved[1].mqtt.url, saved[1].mqtt.password, saved[1].mqtt.username]),
+      ['mqtt://[fd00::1]:1883', 'fixture-replacement', 'fixture-account']
+    )
+    for (const key of ['username', 'password', 'mqttURL'])
+      assert.equal(await page.inputValue('[name=' + key + ']'), '********')
+    await save.click()
+    assert.deepEqual(
+      await page.evaluate(() => [saved[2].mqtt.url, saved[2].mqtt.password, saved[2].mqtt.username]),
+      ['********', '********', 'fixture-account']
+    )
+    await summary.focus()
+    await page.keyboard.press('Space')
+    assert.ok(await page.isVisible('[name=cleanup]'))
+    assert.ok(
+      await page.evaluate(
+        () =>
+          document.documentElement.scrollWidth <= innerWidth &&
+          [
+            ...document.querySelectorAll('[data-mqtt-save], [data-mqtt-cleanup] summary, [name=mqttURL]')
+          ].every((el) => el.offsetHeight >= 44 && el.offsetWidth >= 44)
+      )
+    )
+    await page.evaluate(async () => {
+      ctx.privacy = true
+      await refresh()
+    })
+    assert.equal(await addr.count(), 0)
+    assert.doesNotMatch(await root.innerHTML(), /fixture-|example.invalid|fd00|wrtflow/i)
+  })
+}

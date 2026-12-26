@@ -100,3 +100,55 @@
   outline: 2px solid var(--accent-text);
   outline-offset: 2px;
 }
+.wi-panel .wi-guide {
+  background: var(--fill-2);
+  padding: 12px;
+  border-radius: var(--radius-sm);
+  margin: 8px 0 16px;
+}
+.wi-panel .wi-guide p {
+  color: var(--label);
+}
+.wi-panel .wi-guide p:last-child {
+  margin-bottom: 0;
+}
+.wi-panel code {
+  font:
+    14px/1.5 ui-monospace,
+    monospace;
+  color: var(--label);
+}
+.wi-panel .wi-pair {
+  display: grid;
+  gap: 0 16px;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr));
+}
+.wi-panel [data-mqtt-cleanup] {
+  border-top: 1px solid var(--fill);
+  margin: 12px 0;
+}
+.wi-panel [data-mqtt-cleanup] summary {
+  cursor: pointer;
+  min-height: 44px;
+  padding: 12px 0;
+  font-size: 15px;
+  line-height: 1.5;
+}
+.wi-panel summary:focus-visible {
+  outline: 2px solid var(--accent-text);
+  outline-offset: 2px;
+}
+.wi-panel [data-cleanup-alert],
+.wi-panel [data-mqtt-note]:not(:empty) {
+  color: var(--label);
+  background: var(--fill-2);
+  border-left: 3px solid var(--accent-text);
+  padding: 10px;
+  margin: 12px 0;
+}
+.wi-panel [data-cleanup-alert] {
+  border-color: var(--red);
+}
+.wi-panel [data-mqtt-note]:empty {
+  margin: 0;
+}
