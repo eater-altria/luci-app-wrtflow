@@ -68,7 +68,7 @@ function render({ services }, ctx) {
     .join('')
 }
 export async function mount(root, ctx) {
-  root.innerHTML = `<div class="wf-svc"><h2>转发服务</h2><p>只统计经过 DNAT 的 TCP 和 UDP 连接。下载为后端收到的流量，上传为回复。外网按入口判断，路由器主动连接及反向代理重连不计入。流量卸载可能造成漏计。</p><section data-editor></section><div data-live>正在读取…</div></div>`
+  root.innerHTML = `<div class="wf-svc"><h2>转发服务</h2><p>只统计经过 DNAT 的 TCP 和 UDP 连接。下载为后端收到的流量，上传为回复。请求按入口、回复按出口分类。非对称路由可能使回复漏计或归入另一类。路由器主动连接及反向代理重连不计入。流量卸载可能造成漏计。</p><section data-editor></section><div data-live>正在读取…</div></div>`
   const config = root.querySelector('[data-editor]')
   config.onclick = (e) => {
     if (!ctx.writable || ctx.privacy) return

@@ -19,6 +19,16 @@ export function coverage(seconds, ctx) {
     ? duration(seconds) + ' · ' + ((seconds * 100) / (ctx.to - ctx.from)).toFixed(1) + '%'
     : '无覆盖'
 }
+// Serialise read/compare/write across same-origin tabs where Web Locks are
+// available. Older/insecure browsers still share a queue within this page.
+let pending = Promise.resolve()
+function saveExclusive(task, signal) {
+  if (globalThis.navigator?.locks?.request)
+    return navigator.locks.request('wrtflow.traffic.save', { signal }, task)
+  const next = pending.then(task)
+  pending = next.catch(() => {})
+  return next
+}
 export function connect(root, ctx, method, render, editor, parse) {
   const view = root.querySelector('[data-live]')
   const config = root.querySelector('[data-editor]')
@@ -63,18 +73,26 @@ export function connect(root, ctx, method, render, editor, parse) {
         fields.disabled = true
         status.textContent = '正在保存…'
         try {
-          const latest = await ctx.config('traffic')
-          if (Object.keys(patch).some((k) => JSON.stringify(latest[k]) !== JSON.stringify(initial[k]))) {
-            status.textContent = '配置已在别处更新，请重新打开页面后再编辑。'
-            return
-          }
-          const result = await ctx.save('traffic', { ...latest, ...patch })
-          if (ctx.signal.aborted) return
-          for (const k of Object.keys(patch)) initial[k] = result[k]
-          status.textContent = '已保存，新的统计从下一轮采样开始。'
+          await saveExclusive(async () => {
+            if (ctx.signal.aborted || !ctx.writable || ctx.privacy) return
+            const latest = await ctx.config('traffic')
+            if (Object.keys(patch).some((k) => JSON.stringify(latest[k]) !== JSON.stringify(initial[k]))) {
+              status.textContent = '配置已在别处更新，请重新打开页面后再编辑。'
+              return
+            }
+            if (ctx.signal.aborted || !ctx.writable || ctx.privacy) return
+            const revision = (latest.revision ?? 0) + 1
+            if (!Number.isSafeInteger(revision) || revision < 1) throw Error()
+            const result = await ctx.save('traffic', { ...latest, ...patch, revision })
+            if (ctx.signal.aborted) return
+            for (const k of Object.keys(patch)) initial[k] = result[k]
+            status.textContent = '已保存，新的统计从下一轮采样开始。'
+          }, ctx.signal)
           await refresh()
-        } catch {
-          status.textContent = '保存失败，请检查配置、权限和服务状态。'
+        } catch (err) {
+          status.textContent = [err?.code, err?.message].includes('config_conflict')
+            ? '配置已在别处更新，请重新打开页面后再编辑。'
+            : '保存失败，请检查配置、权限和服务状态。'
         } finally {
           fields.disabled = false
         }
@@ -97,19 +115,27 @@ const fields = [
   ['excludeCIDRs', '排除网段', '192.168.20.0/24']
 ]
 function editor(c) {
+  const counters = Object.entries(c.counterLimits || {})
+    .map(([name, v]) => name + ' ' + v.bits + ' ' + v.maxMbps)
+    .join('\n')
   const local = Object.entries(c.localCIDRs || {})
     .flatMap(([n, ps]) => ps.map((p) => n + ' ' + p))
     .join('\n')
   return `<details><summary>计量范围</summary><form><fieldset><p>名称和网段用空格分隔。外网、内网各限 8 个，留空沿用启动设置。网段排除不改变网卡原始字节。</p>
  ${fields.map(([k, label, hint]) => `<label>${label}<input name="${k}" placeholder="${hint}" maxlength="1600" value="${esc((c[k] || []).join(' '))}"></label>`).join('')}
  <label>附加本地网段，每行填写逻辑名称和网段<textarea name="local" rows="3" maxlength="3000" placeholder="guest 192.168.30.0/24">${esc(local)}</textarea></label>
+ <label>已知计数器，每行填写实际接口名、位宽、单向上限（Mbps）<textarea name="counters" rows="2" maxlength="1200" placeholder="eth0 32 1000">${esc(counters)}</textarea></label><p>只在确认位宽为 32 或 64 时填写。未知、增量超限或可能多次回绕的区间会留空。</p>
  <label class="wf-diag-check"><input type="checkbox" name="lanTotal" ${c.lanTotal ? 'checked' : ''}>统计可观测的局域网互传</label>
  <p>仅记录经过路由器转发的本地连接，原向为下载、回复为上传。排除 DNAT，桥内直通流量不可见。</p>
  <button type="submit">保存范围</button></fieldset><output role="status"></output></form></details>`
 }
 function parse(form) {
   const raw = new FormData(form)
-  const c = { localCIDRs: Object.create(null), lanTotal: raw.has('lanTotal') }
+  const c = {
+    counterLimits: Object.create(null),
+    localCIDRs: Object.create(null),
+    lanTotal: raw.has('lanTotal')
+  }
   const valid = /^[a-zA-Z0-9_]{1,32}$/
   const cidr = /^[a-fA-F0-9:.]+\/\d{1,3}$/
   const names = new Set()
@@ -125,6 +151,25 @@ function parse(form) {
         names.add(n)
       }
     c[k] = list
+  }
+  const counters = raw
+    .get('counters')
+    .split(/\n/)
+    .filter((s) => s.trim())
+  if (counters.length > 32) throw Error()
+  for (const line of counters) {
+    const [name, bits, rate, ...rest] = line.trim().split(/\s+/)
+    if (
+      rest.length ||
+      !/^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,14}$/.test(name) ||
+      c.counterLimits[name] ||
+      !['32', '64'].includes(bits) ||
+      !/^\d{1,7}$/.test(rate) ||
+      Number(rate) < 1 ||
+      Number(rate) > 1000000
+    )
+      throw Error()
+    c.counterLimits[name] = { bits: Number(bits), maxMbps: Number(rate) }
   }
   const lines = raw
     .get('local')
