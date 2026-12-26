@@ -29,6 +29,45 @@ func (n serviceCounts) report(o *Observation) {
 	}
 }
 
+// Omitted options retain their zero value. An explicit null must not
+// silently select the same defaults as an omitted UCI option.
+type redirectText string
+
+func (v *redirectText) UnmarshalJSON(data []byte) error {
+	var text string
+	if json.Unmarshal(data, &text) != nil || strings.TrimSpace(text) == "" {
+		return errInvalid
+	}
+	*v = redirectText(text)
+	return nil
+}
+
+type redirectProtocols []string
+
+func (p *redirectProtocols) UnmarshalJSON(data []byte) error {
+	var tokens []string
+	if data[0] == '[' {
+		if json.Unmarshal(data, &tokens) != nil || len(tokens) == 0 {
+			return errInvalid
+		}
+	} else {
+		var text string
+		if json.Unmarshal(data, &text) != nil {
+			return errInvalid
+		}
+		tokens = []string{text}
+	}
+	// Validate the entire array before counting even the first protocol.
+	// encoding/json also decodes null array elements as empty strings.
+	for _, token := range tokens {
+		if strings.TrimSpace(token) == "" {
+			return errInvalid
+		}
+	}
+	*p = tokens
+	return nil
+}
+
 // Redirects are hints only. A forward hook still has to see actual DNAT.
 func discoverServices(data []byte) ([]serviceSpec, int, error) {
 	var counts serviceCounts
@@ -80,17 +119,27 @@ func (counts *serviceCounts) discover(data []byte) ([]serviceSpec, error) {
 			}
 		}
 		var v struct {
-			Name, Target string
-			IP           string `json:"dest_ip"`
-			Port         string `json:"dest_port"`
-			External     string `json:"src_dport"`
-			Proto        any
+			Name, Target redirectText
+			IP           redirectText `json:"dest_ip"`
+			Port         redirectText `json:"dest_port"`
+			External     redirectText `json:"src_dport"`
+			Proto        redirectProtocols
 		}
 		if json.Unmarshal(raw, &v) != nil {
 			counts.invalid++
 			continue
 		}
-		if v.Target != "" && !strings.EqualFold(v.Target, "DNAT") {
+		if v.Target != "" && !strings.EqualFold(string(v.Target), "DNAT") {
+			continue
+		}
+		if v.Port == "" {
+			v.Port = v.External
+		}
+		port, portErr := strconv.ParseUint(string(v.Port), 10, 16)
+		external, externalErr := strconv.ParseUint(string(v.External), 10, 16)
+		ip, ipErr := netip.ParseAddr(string(v.IP))
+		if portErr != nil || externalErr != nil || ipErr != nil || port == 0 || external == 0 || ip.Zone() != "" || !ip.IsGlobalUnicast() || ip.Is4In6() {
+			counts.invalid++
 			continue
 		}
 		// Bound endpoint validation and name sanitisation independently of
@@ -107,11 +156,10 @@ func (counts *serviceCounts) discover(data []byte) ([]serviceSpec, error) {
 			}
 			protocols = append(protocols, proto)
 		}
-		invalidBefore := counts.invalid
-		switch p := v.Proto.(type) {
-		case nil:
+		if v.Proto == nil {
 			protocols = append(protocols, "tcp", "udp")
-		case string:
+		}
+		for _, p := range v.Proto {
 			// Scan tokens in place so a long list needs no slice of fields.
 			start := -1
 			for i, r := range p {
@@ -127,31 +175,14 @@ func (counts *serviceCounts) discover(data []byte) ([]serviceSpec, error) {
 			if start >= 0 {
 				add(p[start:])
 			}
-		case []any:
-			for _, v := range p {
-				proto, _ := v.(string)
-				add(proto)
-			}
 		}
-		if len(protocols) == 0 {
-			if counts.invalid == invalidBefore {
-				counts.invalid++
-			}
-			continue
-		}
-		label := cleanName(v.Name)
-		if v.Port == "" {
-			v.Port = v.External
-		}
-		port, _ := strconv.Atoi(v.Port)
-		external, _ := strconv.Atoi(v.External)
-		ip, _ := netip.ParseAddr(v.IP)
+		label := cleanName(string(v.Name))
 		for _, proto := range protocols {
 			name := label
 			if name == "" {
 				name = fmt.Sprintf("%s %d", strings.ToUpper(proto), external)
 			}
-			s := serviceSpec{name, ip.String(), proto, port, external}
+			s := serviceSpec{name, ip.String(), proto, int(port), int(external)}
 			if seen[s.key()] {
 				counts.duplicate++
 				continue
