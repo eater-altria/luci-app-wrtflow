@@ -187,6 +187,58 @@ test('settings in an offline browser', async (t) => {
       }
     }
   })
+  await t.test('kernel time sync and counter clock are independent', async () => {
+    for (const [state, stable, label] of [
+      ['synchronized', false, '已同步'],
+      ['unsynchronized', true, '未同步'],
+      ['unknown', true, '无法确认'],
+      [undefined, false, '无法确认'],
+      ['<img src=x>private', undefined, '无法确认']
+    ]) {
+      await page.evaluate(
+        ([timeSync, clockStable]) => Object.assign(sys, { timeSync, clockStable }),
+        [state, stable]
+      )
+      await update()
+      const text = await page.innerText('[data-system]')
+      assert.match(text, new RegExp('内核校时\\s*' + label))
+      assert.match(text, stable === undefined ? /时钟未知/ : stable ? /时钟稳定/ : /时钟未稳定/)
+      assert.equal(text.includes('NTP'), state !== 'synchronized')
+      assert.equal(await loc('#feature img').count(), 0)
+    }
+    await page.evaluate(() => Object.assign(sys, { timeSync: 'unknown', clockStable: true }))
+    await update()
+  })
+  await t.test('only empty and exactly full usage display their exact endpoints', async () => {
+    try {
+      for (const [used, label] of [
+        [0, '0%'],
+        [1, '<1%'],
+        [50, '1%'],
+        [1000, '20%'],
+        [4950, '99%'],
+        [4999, '>99%'],
+        [5000, '100%'],
+        [5001, '>100%'],
+        [5500, '110%']
+      ]) {
+        await page.evaluate((bytes) => (disk.bytes = bytes), used)
+        await update()
+        assert.ok((await page.innerText('[data-storage]')).includes('已用 ' + label), label)
+        assert.equal(await loc('progress').getAttribute('aria-valuetext'), label)
+        assert.equal(await loc('progress').evaluate((el) => el.value), Math.min(100, used / 50))
+      }
+      for (const limit of [null, 0, Infinity]) {
+        await page.evaluate((n) => (disk.limit = n), limit)
+        await update()
+        assert.equal(await loc('progress').count(), 0)
+        assert.doesNotMatch(await page.innerText('[data-storage]'), /已用/)
+      }
+    } finally {
+      await page.evaluate(() => Object.assign(disk, { bytes: 1000, limit: 5000 }))
+      await update()
+    }
+  })
   await t.test('profile preview, dirty form and independent saves', async () => {
     await page.selectOption('[name=profile]', 'advanced')
     assert.match(await page.innerText('[data-budget]'), /160 MiB/)
@@ -253,6 +305,8 @@ test('settings in an offline browser', async (t) => {
     ]) {
       await page.fill(mount, path)
       await save()
+      if (path === '/mnt/nas/archive/wrtflow')
+        assert.match(await loc(mount).evaluate((el) => el.validationMessage), /挂载点根目录.*专用子目录/)
       assert.equal(await page.evaluate(() => saves.length), before)
     }
     await page.fill(mount, '/mnt/nas')
@@ -406,6 +460,7 @@ test('settings in an offline browser', async (t) => {
     await update()
     assert.doesNotMatch(await page.innerHTML('#feature'), /private|usr\/lib\/disk/)
     assert.match(await page.innerText('[data-access]'), /隐私模式/)
+    assert.match(await page.innerText('[data-system]'), /内核校时\s*无法确认[\s\S]*NTP/)
     assert.equal(await page.inputValue('[name=backupDir]'), '')
     assert.equal(await page.inputValue('[name=backupMount]'), '')
     assert.ok(await loc('[data-op=restore]').isDisabled())

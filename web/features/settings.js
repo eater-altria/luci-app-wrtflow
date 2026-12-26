@@ -107,7 +107,7 @@ const layout = `<div class="ws-top"><p data-access></p><button type="button" dat
       <p>先达到的时间或容量上限会缩短保留期。备份另占空间，手动备份不参与定时轮换。备份间隔填 0 可停用定时备份。</p>
       <label data-dir>备份目录<input name="backupDir" autocomplete="off" spellcheck="false" placeholder="留空使用历史目录"></label>
       <label data-dir>备份挂载点（可选）<input name="backupMount" autocomplete="off" spellcheck="false" placeholder="例如 /mnt/nas" aria-describedby="ws-mount-help"></label>
-      <p id="ws-mount-help">使用 /mnt 下的目录时，留空要求备份目录的直接父目录已挂载。若备份到 /mnt/nas/archive/wrtflow，实际挂载点为 /mnt/nas，请填写 /mnt/nas。</p>
+      <p id="ws-mount-help">请在挂载点下使用专用的 wrtflow 子目录。使用 /mnt 下的目录时，留空要求备份目录的直接父目录已挂载。若备份到 /mnt/nas/archive/wrtflow，实际挂载点为 /mnt/nas，请填写 /mnt/nas。</p>
       <p>备份目录留空或位于 /tmp、/etc、/usr/lib 下时，挂载点请留空。临时目录重启后可能丢失，建议将重要备份另存。</p>`
     )}
   </div>
@@ -133,6 +133,8 @@ function systemHTML(st, privacy) {
   if (!st) return '<p class="ws-danger">运行状态暂不可用，请刷新重试。</p>'
   const uptime = st.started > 0 && st.now >= st.started ? duration(st.now - st.started) : '—'
   const clock = st.clockStable === true ? '时钟稳定' : st.clockStable === false ? '时钟未稳定' : '时钟未知'
+  const sync =
+    st.timeSync === 'synchronized' ? '已同步' : st.timeSync === 'unsynchronized' ? '未同步' : '无法确认'
   const issues = Array.isArray(st.issues) ? st.issues : []
   const used = st.historyUsage
   const ratio = (n, limit) =>
@@ -140,6 +142,7 @@ function systemHTML(st, privacy) {
   return (
     `<div class="ws-highlight"><strong>${lookup(profiles, st.profile)}</strong><span>${clock}</span></div>` +
     facts([
+      ['内核校时', sync],
       ['已运行', uptime],
       ['最近采样', time(st.last)],
       ['采样间隔', st.interval > 0 ? number(st.interval) + ' 秒' : '—'],
@@ -147,18 +150,30 @@ function systemHTML(st, privacy) {
       ['内存读数', ratio(used?.readings, used?.readingLimit)],
       ['历史帧数', ratio(used?.frames, used?.frameLimit)]
     ]) +
+    (st.timeSync === 'synchronized'
+      ? ''
+      : '<p>请核对路由器时间，检查 NTP 服务和时间服务器连接。时钟稳定性用于判断能否安全计算流量增量。</p>') +
     (used?.reservedFrames > 0 ? `<p>另有 ${number(used.reservedFrames)} 帧等待持久化。</p>` : '') +
     (privacy && issues.length
       ? `<p>有 ${issues.length} 项提示，隐私模式已隐藏详情。</p>`
       : issues.map((i) => `<p class="ws-alert">${esc(i.message)} ${esc(i.advice)}</p>`).join(''))
   )
 }
+function usageLabel(pct) {
+  if (pct > 0 && pct < 1) return '<1%'
+  if (pct > 99 && pct < 100) return '>99%'
+  if (pct > 100 && pct < 101) return '>100%'
+  return number(Math.round(pct)) + '%'
+}
 function storageHTML(st, privacy, policy) {
   if (!st) return '<p class="ws-danger">无法读取存储状态，已暂停管理操作。请刷新重试。</p>'
   const pct =
-    Number.isFinite(st.bytes) && st.bytes >= 0 && st.limit > 0 ? (100 * st.bytes) / st.limit : null
-  return `<div class="ws-highlight"><strong>${bytes(st.bytes)}</strong><span>上限 ${bytes(st.limit)}${pct == null ? '' : ' · 已用 ' + number(Math.round(pct)) + '%'}</span></div>
-    ${pct == null ? '' : `<progress aria-label="历史空间使用率" value="${Math.min(100, pct)}" max="100"></progress>`}
+    Number.isFinite(st.bytes) && st.bytes >= 0 && Number.isFinite(st.limit) && st.limit > 0
+      ? (100 * st.bytes) / st.limit
+      : null
+  const usage = pct == null ? '' : esc(usageLabel(pct))
+  return `<div class="ws-highlight"><strong>${bytes(st.bytes)}</strong><span>上限 ${bytes(st.limit)}${pct == null ? '' : ' · 已用 ' + usage}</span></div>
+    ${pct == null ? '' : `<progress aria-label="历史空间使用率" aria-valuetext="${usage}" value="${Math.min(100, pct)}" max="100"></progress>`}
     ${facts([
       ['磁盘最早记录', time(st.earliest)],
       ['内存最早记录', time(st.memoryEarliest)],
@@ -459,9 +474,11 @@ export function mount(root, ctx) {
         const mount = form.elements.namedItem('backupMount')
         if (mount.value && (!mount.value.startsWith('/mnt/') || !dir.value.startsWith(mount.value + '/'))) {
           mount.setCustomValidity(
-            dir.value.startsWith('/mnt/')
-              ? '挂载点须为 /mnt 下覆盖备份目录的父路径。'
-              : '此备份目录无需指定挂载点，请留空。'
+            mount.value.startsWith('/mnt/') && mount.value === dir.value
+              ? '请勿直接备份到挂载点根目录，请在挂载点下使用专用子目录，例如 /mnt/nas/wrtflow。'
+              : dir.value.startsWith('/mnt/')
+                ? '挂载点须为 /mnt 下覆盖备份目录的父路径。'
+                : '此备份目录无需指定挂载点，请留空。'
           )
           mount.reportValidity()
           return
