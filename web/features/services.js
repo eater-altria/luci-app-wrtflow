@@ -58,17 +58,19 @@ function render({ services }, ctx) {
     if (!Number.isSafeInteger(t) || t < 0 || d < 0 || u < 0) throw Error()
     return `<div><strong>${label}</strong>${t ? `<div>↓ ${measured(d)}　↑ ${measured(u)}</div>` : ''}<small>${coverage(t, ctx)}</small></div>`
   }
-  return services
-    .map((s, i) => {
-      if (!valid(s)) throw Error()
-      return `<section><h3>${ctx.privacy ? '服务 ' + (i + 1) : esc(s.name)}</h3>
+  const groups = { tcp: [], udp: [] }
+  services.forEach((s, i) => {
+    if (!valid(s)) throw Error()
+    groups[s.proto].push(`<section><h4>${ctx.privacy ? '服务 ' + (i + 1) : esc(s.name)}</h4>
  <p>${s.proto.toUpperCase()} ${ctx.privacy ? '' : s.external + ' → ' + esc(s.ip.includes(':') ? '[' + s.ip + ']' : s.ip) + ':' + s.port}</p>
- <div class="wf-svc-grid">${pair('外网入站', s.down, s.up, s.seconds)}${pair('内网回流', s.hairpinDown, s.hairpinUp, s.hairpinSeconds)}</div></section>`
-    })
-    .join('')
+ <div class="wf-svc-grid">${pair('外网入站', s.down, s.up, s.seconds)}${pair('内网回流', s.hairpinDown, s.hairpinUp, s.hairpinSeconds)}</div></section>`)
+  })
+  const protocols = Object.keys(groups).filter((p) => groups[p].length)
+  return `<div class="wf-svc-tabs" role="group" aria-label="筛选服务协议">${['all', ...protocols].map((p) => `<button type="button" data-keep="${p}" data-filter="${p}">${p === 'all' ? '全部' : p.toUpperCase()}</button>`).join('')}</div>
+ ${protocols.map((p) => `<div data-protocol="${p}"><h3>${p.toUpperCase()} · ${groups[p].length} 项</h3>${groups[p].join('')}</div>`).join('')}`
 }
 export async function mount(root, ctx) {
-  root.innerHTML = `<div class="wf-svc"><h2>转发服务</h2><p>只统计经过 DNAT 的 TCP 和 UDP 连接。下载为后端收到的流量，上传为回复。请求按入口、回复按出口分类。非对称路由可能使回复漏计或归入另一类。路由器主动连接及反向代理重连不计入。流量卸载可能造成漏计。</p><section data-editor></section><div data-live>正在读取…</div></div>`
+  root.innerHTML = `<div class="wf-svc"><div class="wf-svc-head"><h2>转发服务</h2><button type="button" data-diag>查看计量诊断</button></div><p>只统计经过 DNAT 的 TCP 和 UDP 连接。下载为后端收到的流量，上传为回复。请求按入口、回复按出口分类。非对称路由可能使回复漏计或归入另一类。路由器主动连接及反向代理重连不计入。流量卸载可能造成漏计。</p><section data-editor></section><div data-live>正在读取…</div></div>`
   const config = root.querySelector('[data-editor]')
   config.onclick = (e) => {
     if (!ctx.writable || ctx.privacy) return
@@ -83,5 +85,17 @@ export async function mount(root, ctx) {
     }
     if (e.target.closest('[data-remove]')) e.target.closest('.wf-svc-fields').remove()
   }
-  await connect(root, ctx, 'traffic.services', render, editor, parse)
+  root.querySelector('[data-diag]').onclick = () => ctx.go('diagnostics')
+  let selected = 'all'
+  await connect(root, ctx, 'traffic.services', render, editor, parse, (view) => {
+    const tabs = view.querySelectorAll('[data-filter]')
+    const apply = (proto) => {
+      selected = proto
+      for (const tab of tabs) tab.setAttribute('aria-pressed', String(tab.dataset.filter === proto))
+      for (const group of view.querySelectorAll('[data-protocol]'))
+        group.hidden = proto !== 'all' && group.dataset.protocol !== proto
+    }
+    for (const tab of tabs) tab.onclick = () => apply(tab.dataset.filter)
+    apply([...tabs].some((tab) => tab.dataset.filter === selected) ? selected : 'all')
+  })
 }
