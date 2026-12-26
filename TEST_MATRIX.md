@@ -21,7 +21,7 @@
 
 ### 环境与输入
 
-安装 Go 1.23 或更新版本、Node.js 22、npm、Python 3.9+、Chrome、curl、shasum、Git、cpio、bsdtar、find、hexdump、`qemu-system-x86_64` 与 `qemu-system-aarch64`。若默认 tar 是 GNU tar，另装 bsdtar。生命周期与探测工具可按宿主使用 HVF 或 TCG。多机网络与 PPPoE 脚本明确使用 ARM64 macOS 的 HVF。实际版本及测量条件见[测试报告](TEST_REPORT.md)。
+安装 Go 1.23 或更新版本、Node.js 22、npm、Python 3.9+、Chrome、curl、shasum、Git、cpio、bsdtar、find、hexdump、`qemu-system-x86_64` 与 `qemu-system-aarch64`。`backend` 和 `ha` 需要支持 Go `-race` 的宿主平台、CGO 和本机 C 编译器。macOS 可安装 Command Line Tools。若默认 tar 是 GNU tar，另装 bsdtar。生命周期与探测工具可按宿主使用 HVF 或 TCG。多机网络与 PPPoE 脚本明确使用 ARM64 macOS 的 HVF。实际版本及测量条件见[测试报告](TEST_REPORT.md)。
 
 ```sh
 npm ci
@@ -53,14 +53,16 @@ sh tools/verify.sh bench
 | package | 两种架构各构建两次 APK 和 IPK 并比较哈希。测试真实包管理器的安装、升级、配置保留和卸载。最后重新构建 ARM64，`build/arch` 必须为 `aarch64_generic`。`.work/checks/current.sha256` 绑定两份 APK 和网络测试用守护程序 |
 | router | 检查两套固件、两个旧包、两个新包与 ARM64 程序。两架构在 256 MiB 下跑新装、带历史升级、重启、挂载和回退。ARM64 另测 LuCI、会话和回环探测。四机双栈、VLAN、DNAT、排除规则及三机 PPPoE 每台使用 384 MiB。`--speed` 只在无网卡客机执行 |
 | minor | 先提供摘要固定的 r1 双架构包。另设 `R2_DIR` 增加 r2 两条链。逐次核验 v1、前版、当前版、插件重启与回退。核对 WAN、地址观测连续起点、主档和扩展证据 |
-| ha | 独立 Python 虚拟环境、Home Assistant Core、Mosquitto、mosquitto_passwd。使用合成账号和临时目录，仅连接回环。检查独立实体和设备、遗嘱、版本更新、定时发布、部分撤销和完整清理 |
+| ha | 预装 Home Assistant Core、MQTT 集成及其全部依赖的独立 Python 虚拟环境，另需 Mosquitto 和 mosquitto_passwd。Paho MQTT 必须支持 v2 回调。测试时禁止在线安装依赖。使用合成账号和临时目录，仅连接回环。检查独立实体和设备、遗嘱、版本更新、定时发布、部分撤销和完整清理 |
 | bench | 固定查询、空闲写、活动写、每 15 分钟保存和四档规模。保存 `.work/checks/scale.jsonl` 和 `.work/browser-benchmark.json`，确认四档恢复成功和全部已发起的页面均有结果 |
 
 **独立的宿主转发诊断** 使用 `python3 tests/router-transport-http.py --ram 256 --single-forward`。它保留原始同一个 QEMU 监听端口的并发验收，连接丢失即失败。该路径与双转发、同一个客机 HTTP 服务的回环并发分别报告。处理失败时，先区分静态请求、业务请求、会话和客机进程证据。详见[传输契约](contracts/router-transport.md)。
 
 ### 验收范围
 
-增补的隔离场景可分别复验。双架构 `minor` 命令假定已将 r1 和 r2 原包放在相应目录，使用 `all` 时设置相同变量即可包含这些场景。只做 PPPoE 固件、发现握手和交叉编译预检时，将 `--run` 换成 `--check`。
+单独运行 `minor` 前先跑 `sh tools/verify.sh package`，保留两份当前 APK、摘要和 ARM64 程序，准备固件及 v1 包。下例还需将 r1 和 r2 原包放入指定目录。运行 `all` 时设置相同变量即可纳入这些场景。
+
+`ha` 本次使用 Home Assistant Core 2026.12.3 和 Paho MQTT 2.2.0。macOS 需有 `/usr/bin/sandbox-exec`。Linux 可在仅有回环接口的容器内执行，或启用用户和网络命名空间并安装 `unshare` 与 iproute2。不要移除脚本的网络隔离。只做 PPPoE 固件、发现握手和交叉编译预检时，将 `--run` 换成 `--check`。
 
 ```sh
 R1_DIR=dist R2_DIR=dist/2.0.0-r2 sh tools/verify.sh minor
@@ -68,7 +70,7 @@ HA_PYTHON=/path/to/ha-venv/bin/python sh tools/verify.sh ha
 python3 -B tests/router-pppoe.py --run --images .work/vm --daemon build/wrtflow
 ```
 
-PPPoE 使用客户端、拨号路由器和上游三台私有虚拟机。上游只用测试助手完成发现，由固件的 pppd 接手会话。五个窗口各发 768 次 UDP 请求，检查每次应答、普通转发命中、两层独立字节范围、WAN 选源、覆盖与告警。额外测试网卡重建、失效索引、共享成员、身份重名、VLAN 和撤销后旧历史不变。
+PPPoE 使用客户端、拨号路由器和上游三台私有虚拟机。上游只用测试助手完成发现，由固件的 pppd 接手会话。五个窗口各发 768 次 UDP 请求，检查每次应答、普通转发命中、两层独立字节范围、WAN 选源、覆盖、卸载与差异诊断、绑定冲突和撤销后旧历史不变。网卡重建、失效索引、共享成员和身份重名等反例另由[宿主夹具](daemon/traffic_carrier_test.go)验证。告警中心的消息投递另测。
 
 - 10 个页面和 9 个详情、展开、确认状态分别在 8 档宽度与两种配色运行。除自动检查外，复核图表缺测、热图强度、键盘焦点、窄屏排序与操作反馈。多标签及动态刷新另行跑，热图颜色与可访问性名称对照时暂停页面刷新。
 - 历史文件损坏、目录同步失败、挂载更换、进程中断通过故障注入验证。实际电源中断、硬件卸载、真实拨号和家用设备休眠另由目标环境验收。

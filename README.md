@@ -45,7 +45,7 @@ sh tools/build.sh
 FORMAT=ipk sh tools/package.sh
 ```
 
-APK 可用独立 Linux 环境中的 apk-tools v3，也可用下列隔离制包流程。宿主机需另装 QEMU、bsdtar、cpio 和 find。首次联网下载镜像后，脚本会按固定 SHA-256 校验，随后可以离线构建。更换架构后先重新执行 `tools/build.sh`。
+直接制 APK 需要在独立的临时 Linux 环境中以 root 运行 apk-tools v3。下列隔离流程可用普通宿主账户，需另装 `qemu-system-x86_64`、curl、bsdtar、cpio 和 find。首次联网下载镜像后，脚本会按固定 SHA-256 校验，随后可以离线构建。更换架构后先重新执行 `tools/build.sh`。
 
 ```sh
 python3 tools/package-fetch.py
@@ -59,7 +59,7 @@ APK_VM=1 FORMAT=both sh tools/package.sh
 ## 开发与验证
 
 - `npm run preview` 在 [127.0.0.1:33481](http://127.0.0.1:33481/) 打开合成数据预览。它运行本地测试服务，不采集开发机流量，不连接生产网络。
-- `sh tools/verify.sh host` 运行 Go 竞态、存储故障、协议、网页和浏览器回归。浏览器测试需要已安装的 Chrome。
+- `sh tools/verify.sh host` 运行 Go 竞态、存储故障、协议、网页和浏览器回归。宿主平台须支持 Go `-race`，启用 CGO 并安装本机 C 编译器。浏览器测试需要已安装的 Chrome。
 - `sh tools/verify.sh package` 检查双架构重复构建及安装脚本。准备对应历史包和固件后，`sh tools/verify.sh router` 运行隔离客机。准备方法见[验收矩阵](TEST_MATRIX.md)。
 - `sh tools/verify.sh bench` 运行四档合成负载及浏览器实测。设备数、内存和并发边界见[性能报告](PERFORMANCE.md)。
 
