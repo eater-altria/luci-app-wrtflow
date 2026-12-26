@@ -16,6 +16,7 @@ backend() {
     python3 tools/go_results.py
     python3 tools/test-storage-limits.py
     go run -race tests/router-quality.go --self-test
+    python3 tests/router-minor-checks.py
     python3 tests/router-network-checks.py
     python3 tests/router-transport-checks.py
     python3 tests/router-transport-fixed.py
@@ -29,6 +30,8 @@ backend() {
 browser() {
     npm test
     npm run test:features
+    node --test --test-concurrency=2 tests/preferences.mjs tests/chart-inspection.mjs \
+        tests/chart-gestures.mjs tests/panels-r2.mjs
     npm run test:ui
     FULL_AXE=1 REVIEW_CONTRAST=1 QUICK=0 npm run test:platform
     node tests/shell-history.mjs
@@ -65,6 +68,19 @@ routers() {
         --previous "$previous/luci-app-wrtflow-1.1.0-r3.x86_64.apk"
 }
 
+minor() {
+    for arch in aarch64_generic x86_64; do
+        python3 tests/router-minor.py --arch "$arch" --ram 256 \
+            --legacy "${PREVIOUS_DIR:-.work/legacy}/luci-app-wrtflow-1.1.0-r3.$arch.apk" \
+            --previous "${R1_DIR:-dist}/luci-app-wrtflow-2.0.0-r1.$arch.apk" \
+            --current "dist/luci-app-wrtflow-2.0.0-r2.$arch.apk"
+    done
+}
+
+ha() {
+    "${HA_PYTHON:-python3}" -I -B tests/home-assistant.py
+}
+
 benchmarks() {
     go test ./daemon -run '^$' -bench '^Benchmark90DayQuery$' -benchmem -count=3
     go test ./daemon -run '^$' -bench '^Benchmark(F07Idle|F07Active|StorageQuarterHourCheckpoints)$' -benchmem -benchtime=10x
@@ -81,7 +97,13 @@ case "${1:-host}" in
     package) packages ;;
     legacy) ARCH=aarch64_generic sh tools/legacy-package.sh; ARCH=x86_64 sh tools/legacy-package.sh ;;
     router) routers ;;
+    minor) minor ;;
+    ha) ha ;;
     bench) benchmarks ;;
-    all) backend; browser; packages; routers; benchmarks ;;
-    *) echo "Usage: $0 [host|backend|browser|package|legacy|router|bench|all]" >&2; exit 2 ;;
+    all)
+        backend; browser; packages; routers
+        if [ -n "${R1_DIR:-}" ]; then minor; fi
+        if [ -n "${HA_PYTHON:-}" ]; then ha; fi
+        benchmarks ;;
+    *) echo "Usage: $0 [host|backend|browser|package|legacy|router|minor|ha|bench|all]" >&2; exit 2 ;;
 esac
