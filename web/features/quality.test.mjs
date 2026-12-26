@@ -18,6 +18,7 @@ try {
   await page.setContent('<main></main>')
   for (const path of ['web/style.css', 'web/features/quality.css']) await page.addStyleTag({ path })
   await page.addScriptTag({ content: bundle.outputFiles[0].text })
+  await page.addScriptTag({ path: 'node_modules/axe-core/axe.min.js' })
   const hostBundle = await build({
     entryPoints: ['web/host.js'],
     bundle: true,
@@ -158,6 +159,87 @@ try {
         }
       })
       assert.deepEqual(result, { leak: false, readonly: true, cleared: true, fits: true, direct: true })
+      const history = await page.evaluate(async () => {
+        const root = document.querySelector('main')
+        let refresh,
+          saveCount = 0
+        const config = { interval: 60, targets: [], speed: { enabled: false } }
+        const days = [100, null, 92].map((onlinePct, i) => ({
+          date: '2026-01-0' + (1 + i),
+          onlinePct,
+          covered: onlinePct === null ? 0 : 100,
+          offline: i === 2 ? 8 : 0,
+          longest: i === 2 ? 8 : 0,
+          count: i === 2 ? 1 : 0
+        }))
+        const speeds = [100, null, 80].map((v, i) => ({
+          at: 1700000000 + i * 1200,
+          ok: v != null,
+          down: v,
+          up: v == null ? null : v / 2,
+          downBytes: v == null ? 0 : 2048,
+          upBytes: 1024
+        }))
+        let report = { wan: 'up', days, speeds, issues: [], probes: [], changes: [] }
+        await quality.mount(root, {
+          signal: {},
+          zone: 'UTC',
+          writable: true,
+          config: async () => config,
+          read: async () => report,
+          refresh: (f) => (refresh = f),
+          toast() {},
+          save: async (_, v) => {
+            if (++saveCount > 1) throw Error('save failed')
+            return v
+          }
+        })
+        const trends = root.querySelectorAll('.wq-trend').length
+        const gap = root.querySelectorAll('.wq-gap').length
+        const draft = root.querySelector('[name=interval]')
+        draft.value = '120'
+        const details = root.querySelector('details')
+        if (details) details.open = true
+        await refresh()
+        const retained =
+          root.querySelector('[name=interval]') === draft &&
+          draft.value === '120' &&
+          !!root.querySelector('details[open]')
+        const form = root.querySelector('form')
+        form.requestSubmit()
+        form.requestSubmit()
+        await new Promise((resolve) => setTimeout(resolve, 10))
+        const saved = saveCount === 1 && root.querySelector('[name=interval]').value === '120'
+        const retry = root.querySelector('[name=interval]')
+        retry.value = '130'
+        form.requestSubmit()
+        await new Promise((resolve) => setTimeout(resolve, 10))
+        await refresh()
+        if (
+          saveCount !== 2 ||
+          form.inert ||
+          root.querySelector('[name=interval]') !== retry ||
+          retry.value !== '130'
+        )
+          throw Error('draft lost after failed save')
+        const findings = await axe.run(root, {
+          runOnly: { type: 'tag', values: ['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa'] }
+        })
+        if (findings.violations.length)
+          throw Error(
+            JSON.stringify(
+              findings.violations.map((v) => [
+                v.id,
+                v.nodes.slice(0, 3).map((n) => [n.target, n.failureSummary])
+              ])
+            )
+          )
+        const fit = document.documentElement.scrollWidth <= innerWidth
+        report = { ...report, days: days.slice(0, 1), speeds: [] }
+        await refresh()
+        return { trends, gap, retained, saved, fit, empty: !root.querySelector('.wq-trend') }
+      })
+      assert.deepEqual(history, { trends: 2, gap: 2, retained: true, saved: true, fit: true, empty: true })
       console.log(width, colorScheme, 'pass')
     }
 } finally {
