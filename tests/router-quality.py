@@ -1,0 +1,100 @@
+#!/usr/bin/env python3
+"""Offline regression against a disposable, NIC-less ImmortalWrt guest."""
+import argparse
+import gzip
+import hashlib
+import io
+import os
+from pathlib import Path
+import platform
+import runpy
+import shutil
+import subprocess
+import tarfile
+import tempfile
+import time
+
+ROOT = Path(__file__).resolve().parents[1]
+REV = '071d8acc96900759153016d9954f71c231f938ca'
+
+
+def build(tmp):
+    src = tmp / 'src'
+    src.mkdir()
+    archive = subprocess.check_output(
+        ['git', 'archive', REV, 'daemon', 'go.mod', 'tests/router-lifecycle.py'], cwd=ROOT)
+    with tarfile.open(fileobj=io.BytesIO(archive)) as files:
+        for member in files:
+            if member.isfile():
+                target = src / member.name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(files.extractfile(member).read())
+    env = dict(os.environ, CGO_ENABLED='0', GOOS='linux', GOARCH='arm64',
+               GOMAXPROCS='2', GOPROXY='off', GOSUMDB='off', GOTOOLCHAIN='local',
+               GOWORK='off', GOFLAGS='', GOENV='off', GOCACHE=str(ROOT / '.work/j07-gocache'))
+    with tarfile.open(tmp / 'inputs.tar', 'w', format=tarfile.USTAR_FORMAT) as disk:
+        for name, target in [('wrtflow', './daemon'), ('probe-test', str(ROOT / 'tests/router-quality.go'))]:
+            subprocess.run(['go', 'build', '-mod=readonly', '-buildvcs=false', '-trimpath',
+                            '-ldflags=-s -w', '-o', tmp / name, target], cwd=src,
+                           env=env, check=True, timeout=240)
+            disk.add(tmp / name, arcname=name)
+    return runpy.run_path(str(src / 'tests/router-lifecycle.py'))
+
+
+def run(tmp, args):
+    lifecycle = build(tmp)
+    prefix = lifecycle['PREFIX']
+    for name, digest in lifecycle['IMAGES'].items():
+        file = args.vm_dir / name
+        if not file.is_file() or hashlib.sha256(file.read_bytes()).hexdigest() != digest:
+            raise RuntimeError('Missing or invalid image: ' + str(file))
+    with gzip.open(args.vm_dir / (prefix + 'ext4-rootfs.img.gz')) as source:
+        with (tmp / 'root.img').open('wb') as root:
+            shutil.copyfileobj(source, root)
+    # Reuse only the serial console and shutdown helpers. No host sockets or SLIRP.
+    guest = object.__new__(lifecycle['Guest'])
+    fast = platform.system() == 'Darwin' and platform.machine() == 'arm64' and not args.tcg
+    command = ['qemu-system-aarch64', '-machine', 'virt,accel=' + ('hvf' if fast else 'tcg'),
+               '-cpu', 'host' if fast else 'cortex-a72', '-smp', '2', '-m', '256',
+               '-nodefaults', '-nic', 'none', '-display', 'none', '-monitor', 'none',
+               '-serial', 'stdio', '-no-reboot', '-kernel', str(args.vm_dir / (prefix + 'kernel.bin')),
+               '-append', 'console=ttyAMA0 root=/dev/vda rootwait rw wrtflow_j07=isolated',
+               '-drive', 'if=virtio,format=raw,file=root.img',
+               '-drive', 'if=virtio,format=raw,readonly=on,file=inputs.tar']
+    guest.qemu = subprocess.Popen(command, cwd=tmp, stdin=subprocess.PIPE,
+                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    try:
+        guest.until(b'Please press (Enter|ENTER)', 100)
+        time.sleep(3)
+        guest.send('')
+        guest.until(b'root@.*#', 30)
+        print(guest.shell('uname -rm; cat /etc/openwrt_release; ip addr show lo'), flush=True)
+        guest.shell('grep -q 25.12.2 /etc/openwrt_release && tar xf /dev/vdb -C /tmp')
+        guest.shell('mkdir -p /tmp/history; /tmp/wrtflow serve -history /tmp/history/wrtflow '
+                    '>/tmp/daemon.log 2>&1 </dev/null & echo $! >/tmp/daemon.pid')
+        print('Testing five loopback targets for six rounds, speed =', args.speed, flush=True)
+        result = guest.shell('/tmp/probe-test' + (' --speed' if args.speed else '') +
+                             ' || { tail /tmp/daemon.log; exit 1; }', timeout=150)
+        print(result, flush=True)
+        if 'J07 PASS' not in result:
+            raise RuntimeError('Guest checks failed')
+        guest.shell('kill -TERM $(cat /tmp/daemon.pid)')
+    finally:
+        guest.stop()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--vm-dir', type=Path, default=ROOT / '.work/vm')
+    parser.add_argument('--speed', action='store_true')
+    parser.add_argument('--tcg', action='store_true')
+    args = parser.parse_args()
+    args.vm_dir = args.vm_dir.resolve()
+    (ROOT / '.work').mkdir(exist_ok=True)
+    print('Building offline', REV, flush=True)
+    with tempfile.TemporaryDirectory(prefix='quality-', dir=ROOT / '.work') as path:
+        run(Path(path), args)
+
+
+if __name__ == '__main__':
+    main()
