@@ -102,7 +102,7 @@
 | J21 | E | G | J19 | tests/router-quality* | 质量客机 | 端点请求计数、时序和事件完整 | 17 项反例，30 个历史桶、4 MiB 双向 | 130e202 | INTEGRATED |
 | J22 | 主协调者 | RA | J18 | tools/browser-benchmark.mjs、tests/browser-benchmark.mjs | onlineVisible | 隐藏文字和零字号不能通过基准 | 7 个首屏可见性及异常用例 | 0de36c9、81160e4 | INTEGRATED |
 | J23 | I | 主协调者 | J02 | tests/platform-contrast.mjs、platform-browser.mjs | axe | 核对待复核节点与颜色 | 304 布局，14704 项补查及键盘复验 | 0215740、82e2baf | INTEGRATED |
-| J24 | 主协调者 | J | J20,J21,J22 | tools/verify.sh、package.json、reports | 宿主与客机 | 运行全量回归和基准，保留可追溯结果 | r1 分项实测已通过，r2 复跑见 TEST_REPORT.md | 27ed7e0、4340395、348584e、e82fcc4 | IN_PROGRESS |
+| J24 | 主协调者 | J | J20,J21,J22 | tools/verify.sh、package.json、reports | 宿主与客机 | 运行全量回归和基准，保留可追溯结果 | r1 与 r2 的全量验证均通过，r3 重新测试 | 27ed7e0、4340395、348584e、e82fcc4、561be8f、eed72c0 | IN_PROGRESS |
 | K06 | 主协调者 | J | K05 | MIGRATION.md | UCI 和历史目录 | 配置无法读取时保护旧档 | 13 个脚本块和 12 个异常用例 | eb4be0e | INTEGRATED |
 | K07 | F | 主协调者 | A13,F11 | ARCHITECTURE.md | 架构 | 记录运行链路、容量和权限 | 逐项核对各模块、归档与版本契约 | 03def9d | INTEGRATED |
 | K08 | E | 主协调者 | E06 | KNOWN_LIMITATIONS.md | 产品边界 | 区分功能、默认值和实机限制 | 核对默认值、探测及第三方依赖与上限 | 03def9d | INTEGRATED |
@@ -135,6 +135,65 @@
 | J31 | 主协调者 | RA | J27 | tests/router-transport*.py | 进程身份 | 分开判定 VmHWM 回退与进程更换 | 28 KiB、1 KiB、身份替换及回升用例 | b8b85ee | INTEGRATED |
 | J32 | 主协调者 | E | J30 | tools/router-inputs.py、tests/router-inputs.py | 包元数据 | 拒绝错版、错架构和损坏头部 | 两套输入各 18 个负例及正例 | 28c4377 | INTEGRATED |
 | J33 | 主协调者 | D | J29 | tests/router-host-queue* | 单端口对照 | 保持严格退出并清理异常进程组 | 监听队列 1 并发 8/16 失败、16 全通过，两个异常对照通过 | 1bf454e、5b60d11 | INTEGRATED |
-| B12 | B | H、主协调者 | B09 | daemon/traffic*、web/features/diagnostics* | commonWAN | 共同分母、未知与分族可见性 | 契约已冻结 | 9d0c2c2 | IN_PROGRESS |
-| J34 | J | RF、主协调者 | J30,J32 | tests/router-minor* | 2.x 覆盖升级 | 1.x 历史不变，r1 可升级回退 | — | — | IN_PROGRESS |
-| J35 | 主协调者 | F | J24 | package/VERSION、制包脚本、测试入口 | r2 | 所有校验入口与制包修订一致 | 传输 12 例通过，双架构校验随重建 | b431053 | IN_PROGRESS |
+| B12 | B | H、主协调者 | B09 | daemon/traffic*、web/features/diagnostics* | commonWAN | 共同分母、未知与分族可见性 | 共同覆盖、缺失分母、按方向有符号差异 | 9d0c2c2、e02308f | INTEGRATED |
+| J34 | J | RF、主协调者 | J30,J32 | tests/router-minor* | 2.x 覆盖升级 | 1.x 历史不变，r1 可升级回退 | 两个架构真实 APK 往返保留基线 | 3142a0e | INTEGRATED |
+| J35 | 主协调者 | F | J24 | package/VERSION、制包脚本、测试入口 | r2 | 所有校验入口与制包修订一致 | 两轮制包一致并完成隔离安装回退 | b431053 | INTEGRATED |
+| A17 | 主协调者 | B、G | A02 | daemon/system_evidence*、system*、main.go | 系统时间与启动身份 | 内核证据和单调时间分开，重启只记一次 | 中断、非法游标、回拨、启动告警 | 9f28fa7、01dc186、5495182、746e161、85c2150、3616924、7ce94ae | INTEGRATED |
+| A18 | 主协调者 | D、RA | A17 | daemon/api*、CONTRACTS.md | dashboard.events | 按查询区间裁剪事件，不在物理历史中混入事件 | 12 个实际下载、事件和时间边界 | 5133498、fd24827 | INTEGRATED |
+| A19 | 主协调者 | RF、B | A16 | CONTRACTS.md、contracts/traffic.md | r2 观测与展示契约 | 固定证据语义、兼容边界和未知值 | 消费方交叉核对与回退测试 | edd5172、6195a1b、9d0c2c2、b868efc | INTEGRATED |
+| A20 | 主协调者 | RA、E | C14,F21 | daemon/runtime_projection*、runtime_config.go | 主档摘要与补充记录 | 失效扩展不替换、破坏或隔离有效主档 | 缺失、摘要错误、陈旧、撤销、隔离均通过 | 91fd926 | INTEGRATED |
+| A21 | 主协调者 | RA、E | A20 | daemon/runtime_config.go、runtime_projection_test.go | 持久化去重 | 免写前检查文件，安全恢复丢失或损坏的档案 | 双文件删除、截断、等长改动和链接共 8 个反例 | 693efd1 | INTEGRATED |
+| A22 | 主协调者 | G | A17 | daemon/runtime_config.go、system_evidence* | 持久化事件游标 | 本次启动告警不扩大前次重启凭据上限 | 新服务加载实际损坏记录、临界偏移复验 | 7ce94ae | INTEGRATED |
+| B13 | B | H、J | B11 | daemon/traffic_counter.go、traffic_default_counter* | 计数器上限 | 未知位宽也拒绝异常跳增 | 未知位宽、热更新及上限反例 | d7693fb | INTEGRATED |
+| B14 | B | J、主协调者 | B13 | daemon/traffic_counter.go、sampler.go、main.go、traffic_hot* | 时间与位宽变化 | 保留调度边界，切换位宽重建基线 | 间隔变化、16 秒取整上限与热切换 | 374fa97 | INTEGRATED |
+| C09 | C | F | C08 | daemon/device*、web/features/devices* | lastOnline 和连接数量 | 区分最后出现、最后在线及连接截断 | 地址重现、未知、截断和时间回拨 | 46fb808 | INTEGRATED |
+| C10 | C | I | C09 | daemon/device*、web/panels.js | profile.icon | 当前所有者图标展示与隐私遮蔽 | 合并、拆分与匿名端到端 | 3462f14 | INTEGRATED |
+| C11 | I | 主协调者 | C10 | 独立设备审查归档 | 图标与地址视图 | 复现设备映射和匿名状态问题 | 原始复核及 C12 关闭记录 | 3462f14、cb59f1b | INTEGRATED |
+| C12 | C | F | C11 | daemon/device*、web/features/devices* | 地址共存与归档 | 恢复回拨快照，区分并存与重新分配 | IPv6 并存、匿名图标和两轮恢复 | cb59f1b | INTEGRATED |
+| C13 | C | RA | C12 | daemon/device* | 地址共享的时钟回拨 | 丢弃未来变化并恢复已知成员 | 16 条时间线，越界反例在 C15 关闭 | c412e6d | INTEGRATED |
+| C14 | C | RA | C13,A19 | daemon/device_projection* | splitDeviceState、joinDeviceState | 私有主档可供 r1 解码 | 实际 r1 读取 512 份档案与 256 个从属关系 | afc58fb | INTEGRATED |
+| C15 | C | H | C14 | daemon/device.go、device_shared_limit_test.go | 共享变化压缩 | 保留首次即共享的状态 | 第 5 次变化后回拨及重启 | b48e1e2 | INTEGRATED |
+| C16 | C | H | C15 | daemon/device.go、device_shared_limit_test.go | 共享变化边界 | 初始单地址也保留首次共享区间及最近变化 | 40 组跨状态反例，明确四次变化上限 | f8a579a | INTEGRATED |
+| D08 | D | H、主协调者 | D07 | daemon/analytics*、web/features/analytics* | groups[].deviceIndexes | 同份报告展开分组，日历同期和导出一致 | 跨月、分组、列、时区与实际下载 | 4b2850e | INTEGRATED |
+| D09 | D | 主协调者 | H06,I17 | 独立控制器和首页复核归档 | Mihomo、环图 | 检查空闲连接和点按 | H07 与首页交互验证 | 1fb558e、7460e16、3a31a2f | INTEGRATED |
+| D10 | D | 主协调者 | I15 | 独立偏好审查归档 | 跨标签时间 | 复现已打开弹窗的偏好残留 | I21 补充回归 | 0664caf、0ed341c | INTEGRATED |
+| D11 | D | 主协调者 | I15,C10 | 独立设备和时区审查归档 | 显示偏好 | 时间预算、隐私与图标一致 | 浏览器偏好及隐私切换 | ac0db19、cb59f1b、3462f14 | INTEGRATED |
+| D12 | D | 主协调者 | A18 | 独立诊断审查归档 | 图表触摸与匿名 | 复现触摸选点漂移、图例映射错位 | 两条反例在 I22 复验 | 344e518、0d59495 | INTEGRATED |
+| D13 | D | 主协调者 | A18,I19 | 独立浏览器下载审查归档 | 流量导出 | 事件不得进入流量 JSON | 3 视图 × 双主题 × 2 隐私状态 | d5ef55b | INTEGRATED |
+| D14 | D | 主协调者 | I21,I22 | 独立多标签页审查归档 | 日期切换及帮助 | 复核时间同步、图例及帮助过期 | 33 项浏览器测试，跨页问题由 I23 关闭 | 0ed341c、0d59495、5f2f05d | INTEGRATED |
+| E07 | E | RF、C | E06 | daemon/quality*、web/features/quality* | publicip 目标和 PPPoE | 区分接口、外部地址和端点历史 | IPv4/6、终端切换及协议判定 | ef7a175 | INTEGRATED |
+| E08 | RF | 主协调者 | E07 | 独立质量审查归档 | 重拨与告警 | 复现协议切换误报并验证边界 | E09 实测及闭环复核 | ef7a175、3049efc | INTEGRATED |
+| E09 | E | RF | E08 | daemon/quality* | 拨号前后证据 | 仅两端有 PPPoE 依据时确认 | DHCP 切换和多 WAN 测试 | 3049efc | INTEGRATED |
+| E10 | E | RF | E09 | daemon/quality* | 延迟确认 | 缓存恢复后等待新读数，重拨只记一次 | 8 种场景，实际 Server、告警和质量页面 | 28826c3 | INTEGRATED |
+| F19 | F | G | F18 | daemon/storage* | 归档追赶 | 补做逾期降采样并限制重试 | 跨日、过期分片与失败恢复 | fbc2806 | INTEGRATED |
+| F20 | F | G | F19 | daemon/storage*、runtime_storage* | 冷启动降采样 | 启动补齐、单遍聚合轮换列 | 冷启动及轮换列基准 | 724076a | INTEGRATED |
+| F21 | F | E | E10,A19 | daemon/quality_projection* | splitQualityState、joinQualityState | 保留 r1 可解码视图，分离历史端点 | 2048 个探测、3600 个重拨桶满载和 r1 回读 | afc58fb | INTEGRATED |
+| F22 | F | E | F21 | daemon/quality_projection* | 重拨计数关联 | 拒绝与已有重拨明细矛盾的扩展计数 | 同秒两次重连及告警误报回归 | ebf1f7c | INTEGRATED |
+| G06 | G | C | G05,E07 | daemon/alert*、web/features/alerts* | 基线、外网事件 | 呈现可追溯的基线及确认的外网变化 | 独立校时和事件反例 | b58ec96 | INTEGRATED |
+| G07 | E | C | G06 | daemon/quality_alert_link_test.go | 探测到告警 | 双栈及 WAN 恢复接入真实告警链 | 本地 HTTPS 和多 WAN 模拟 | aa9d0d4 | INTEGRATED |
+| G08 | G | C | G07 | daemon/alert* | 异常时间基线 | 时钟回拨后恢复采集判断并隐藏未来值 | 阈值、回拨及恢复专项 | c226da0 | INTEGRATED |
+| H06 | H | D、主协调者 | H05 | daemon/integration* | 设备与代理状态 | 拒绝未来状态及异常连接数 | 快照字段和接口夹具 | 1fb558e | INTEGRATED |
+| H07 | H | D、主协调者 | H06 | daemon/integration* | Mihomo 状态 | 处理空闲连接的真实表示并保留异常识别 | null、空集合及缺失字段 | 7460e16 | INTEGRATED |
+| H08 | H | E | H07 | web/features/integrations* | MQTT 首次设置 | 同时说明明文、TLS 和 HA 发现条件 | 320px 及双主题浏览器首配 | dde34a0 | INTEGRATED |
+| H09 | H | B | H08 | daemon/runtime_config.go、integration_username_test.go、web/features/integrations* | MQTT 掩码 | 读写隐藏用户名，更换地址禁止沿用旧身份 | 网关凭据、换址、清理及错误响应 | 49dee56 | INTEGRATED |
+| H10 | H | B | H09 | web/features/integrations* | 删除确认 | 每次保存清理需要新确认，失败不复用 | 两个保存入口、只读、冲突及范围扩大 | edc809f | INTEGRATED |
+| I14 | I | RA | I13 | web/chart*、tests/chart* | 多曲线 | 触摸、框选、键盘及导出 | 主图与移动手势离线测试 | 23257c6 | INTEGRATED |
+| I15 | RA | D | I13 | web/lib.js、web/app.js、tests/preferences* | 本地偏好 | 公制二进制、速率和时区持久化 | 跨年和闰年、时区、储存配额 | ac0db19 | INTEGRATED |
+| I16 | J | G | A17 | web/features/settings* | timeSync | 内核校时与精确容量边界 | 系统与设置回归 | 0652f78 | INTEGRATED |
+| I17 | RF | D | I13 | web/panels*、tests/panels-r2.mjs | 扇区导航 | 从占比图进入详情，说明当前政策 | 触屏、键盘、缺测与隐私 | 3a31a2f | INTEGRATED |
+| I18 | 主协调者 | D | I15,I16 | web、tests | 偏好消费 | 按需取实际采样设置，多页联动 | 实际刷新与时间格式校验 | 0664caf | INTEGRATED |
+| I19 | RA | D | A18,I15 | web、tests/preferences* | 主图事件 | 重复小时保留偏移，窗口标记联动 | 多主题多视图导出 | d5ef55b | INTEGRATED |
+| I20 | I | D | I14,I19 | web/chart*、tests/chart* | 图表点读 | 图例筛选后悬浮和断档事件一致 | 图例、缺失、指针导航 | 344e518 | INTEGRATED |
+| I21 | RA | D | I18 | web/app.js、tests/preferences* | 偏好刷新 | 跨标签页重绘已打开弹窗 | 保持输入与导出值 | 0ed341c | INTEGRATED |
+| I22 | I | D | I20 | web/chart*、tests/chart* | 图表缩放 | 同一时刻和匿名编号不漂移 | 检查点、鼠标和触摸缩放 | 0d59495 | INTEGRATED |
+| I23 | I | D | I21 | web/app.js、tests/preferences* | 说明隐私 | 隐私切换时废弃旧读数 | 双向切换与迟到响应 | 5f2f05d | INTEGRATED |
+| I24 | I | D | I22 | web/chart*、tests/chart* | SVG | 下载时过滤事件，页面保留可访问标记 | 浏览器验证原 SVG 和下载内容 | c671bb0 | INTEGRATED |
+| J36 | J | RF | J34 | tests/router-minor* | 跨版证据 | 非零 WAN 数据和所有客机包摘要 | 真实包跨版回退 | bcea4cd | INTEGRATED |
+| J37 | 主协调者 | G | J32 | tools/router-inputs.py、tests/router-inputs.py | APK 输入 | 拒绝截断和超限数据 | 构造不完整 ADB | fe612c9 | INTEGRATED |
+| J38 | J | RF | J36 | tests/router-minor* | 回滚 | 保留设备地址，不遗留损坏状态 | r1 与 r2 往返 | 0c002d4 | INTEGRATED |
+| J39 | G | 主协调者 | J37 | tools/router-inputs.py、tests/router-inputs.py | ADB 文件 | 逐项比对声明和实际文件内容 | 两组输入各 38 个负例 | aecd07f | INTEGRATED |
+| J40 | 主协调者 | RF | H08 | tests/home-assistant.py、daemon/integration_mosquitto_test.go | MQTT Discovery | 隔离认证、发现、可用性、清理 | HA Core 与 Mosquitto 本地实测 | 12468c4 | INTEGRATED |
+| J41 | RF | 主协调者 | J40 | tests/home-assistant.py、daemon/integration_mosquitto_test.go | 保留主题 | 逐条核对调度发布及清理 | 11、4、0 实体和 30、14、0 主题 | 0562fc3 | INTEGRATED |
+| J42 | J | RF | J38 | tests/router-minor* | 私有投影 | 降级前验证压缩文件和配对摘要 | 解压和持久化反例 | bafe9ac | INTEGRATED |
+| J43 | 主协调者 | RF | J41 | tests/home-assistant.py、daemon/integration_mosquitto_test.go | MQTT 周期 | 第二次定时发布必须有独立回执 | 隔离定时推送与撤销 | 2eb24d3 | INTEGRATED |
+| J44 | J | RF | J42 | tests/router-minor* | 恢复 | 升级后重启服务并核对地址证据 | ARM64、x86_64 真实 r2 APK 通过 | b597c4d | INTEGRATED |
