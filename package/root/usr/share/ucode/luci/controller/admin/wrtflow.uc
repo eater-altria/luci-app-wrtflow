@@ -154,7 +154,7 @@ return {
 			http.write_json({ error: 'invalid_query' });
 			return;
 		}
-		let result = query('history.query', { from: +from, to: +to, target });
+		let result = query('history.dashboard', { from: +from, to: +to, target });
 		if (!result)
 			return fail(503, 'Service Unavailable');
 		http.prepare_content('application/json; charset=UTF-8');

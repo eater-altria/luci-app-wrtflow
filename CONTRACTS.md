@@ -24,3 +24,9 @@
 - 业务前缀为 traffic、devices、analytics、quality、alerts、integrations、storage、system。通用 `events.list` 按序号读取。所有方法先在各自 `contracts/<name>.md` 声明输入、输出、限制、可用性，之后实现。未声明的跨模块依赖通过本文件修订。
 - 领域页面位于 `web/features/<name>.js`，同名 CSS 由构建机打包。导出 `mount(root, ctx)`，可异步，返回可选清理函数。容器由外壳管理，页面切换时取消，自动刷新不应破坏已编辑的表单。ctx 提供 `read(method,args={})`、`write(method,args={})`（解包 data 或抛错误）、`config(module)`、`save(module,config)`、`go(view,target?)`、`toast(text)`、`refresh(fn)`（注册刷新函数）、`signal`、`from,to,now`（已解析的正数）、`zone`、`target`、`privacy`、`bits`、`writable`、`data`（旧 Result）。复用 web/lib.js，所有外部文本转义。使用内置图标，无外部资源。各模块独立 CSS 前缀。
 - 页面名称为 analytics、quality、services、alerts、diagnostics、settings、integrations。devices 在既有列表和详情增加独立容器。settings 为系统/存储与偏好设置，链接到 integrations。保留 overview、devices、interfaces 和 LuCI 转发规则。
+
+## 联调补充
+
+history.dashboard 的参数与 history.query 相同，返回使用当前设备合并关系的行、当前速率及曲线，供 LuCI /data 使用。按原始键逐项裁剪后再求和，避免不同查询的小数舍入误差。单独的 history.query、裸套接字查询与 CLI query 仍按原始键读取。逻辑组中主键只有在线记录时也能打开详情。合并、拆分不重写存量文件。
+
+Runtime.Checkpoint(name) 允许外部发布模块先同步保存不含秘密的协议状态，防止重启遗留实体。调用方必须先释放模块锁。所有配置写入在合并掩码前递归检查重复字段。事件分发常备 128 项缓冲，突发时额外容纳 2048 项，超出上限记录 runtime.eventDrops。

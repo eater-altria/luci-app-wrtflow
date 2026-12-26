@@ -130,12 +130,15 @@ func (g *gateway) call(ctx context.Context, q apiRequest, write bool) (any, erro
 			return nil, errMethod
 		}
 		return g.events(ctx, q.Args)
-	case "history.query":
+	case "history.query", "history.dashboard":
 		var params Query
 		if write || decodeArgs(q.Args, &params) != nil {
 			return nil, errInvalid
 		}
-		return g.r.History().query(params, g.r.Status(), g.r.now().Unix())
+		if q.Method == "history.dashboard" {
+			return g.r.dashboard(ctx, params)
+		}
+		return g.r.History().queryContext(ctx, params, g.r.Status(), g.r.now().Unix(), nil)
 	}
 	name, op, _ := strings.Cut(q.Method, ".")
 	mod, exists := g.r.modules[name]
@@ -163,6 +166,9 @@ func (g *gateway) response(ctx context.Context, raw json.RawMessage, write bool)
 	var q apiRequest
 	var out any
 	err := decodeArgs(raw, &q)
+	if write && !uniqueJSON(raw) {
+		err = errInvalid
+	}
 	// Commands installed before v2 used a bare Query on data.sock.
 	legacy := false
 	if err != nil && !write {

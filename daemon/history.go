@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"maps"
 	"math"
@@ -462,6 +463,10 @@ func chartStep(span, resolution int64) int64 {
 }
 
 func (h *History) query(q Query, status Status, now int64) (Result, error) {
+	return h.queryContext(context.Background(), q, status, now, nil)
+}
+
+func (h *History) queryContext(ctx context.Context, q Query, status Status, now int64, idx *dashboardIndex) (Result, error) {
 	last := h.last()
 	if q.To == 0 {
 		q.To = last
@@ -514,7 +519,13 @@ func (h *History) query(q Query, status Status, now int64) (Result, error) {
 	}
 	clients := q.Target == "devices" || strings.HasPrefix(q.Target, "d:")
 	h.visit(q.From, q.To, func(f Frame) {
+		if ctx.Err() != nil {
+			return
+		}
 		visible := clients && f.Clients
+		if idx != nil && idx.first[q.Target] >= f.End {
+			visible = false
+		}
 		a, z := max(q.From, f.Start), min(q.To, f.End)
 		if f.Clients {
 			r.ClientSeconds += z - a
@@ -530,13 +541,18 @@ func (h *History) query(q Query, status Status, now int64) (Result, error) {
 			}
 		}
 		for _, v := range f.Values {
+			if idx != nil && len(idx.owner) > 0 {
+				if owner := idx.owner[v.Key]; owner != "" {
+					v.Key = owner
+				}
+			}
 			// Clip per entity first, including integer rounding, so that the
 			// device breakdown, graph and CSV always agree exactly.
 			clipped := v.part(a-f.Start, z-f.Start, f.End-f.Start)
 			if row := rows[v.Key]; row != nil {
 				row.add(clipped)
 				if recent {
-					row.Recent = v.Bytes
+					row.Recent.add(v.Bytes)
 				}
 			}
 			if (v.Key == q.Target && q.Target != "devices") || (q.Target == "devices" && strings.HasPrefix(v.Key, "d:")) {
@@ -564,6 +580,9 @@ func (h *History) query(q Query, status Status, now int64) (Result, error) {
 			a = end
 		}
 	})
+	if err := ctx.Err(); err != nil {
+		return Result{}, err
+	}
 	for _, row := range rows {
 		if row.Present || row.Up+row.Down > 0 || row.Key == q.Target || (row.Seen >= q.From && row.Seen <= q.To) {
 			r.Rows = append(r.Rows, *row)

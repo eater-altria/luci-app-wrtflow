@@ -262,3 +262,52 @@ func TestRejectManagementDuringClockChange(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestDashboardLogicalIdentityAndMissingCounters(t *testing.T) {
+	app, _ := isolatedService(t)
+	app.server.publish(app.r, serviceFrame(t0), 5, true)
+	wan := app.server.snapshot()
+	a, b, c := "d:02:00:00:00:00:02", "d:02:00:00:00:00:01", "d:02:00:00:00:00:03"
+	app.r.SetDevices([]DeviceInfo{{Key: a, Name: "Machine", State: "online", Members: []string{a, b}, First: t0}, {Key: c, Name: "New", State: "unknown", Members: []string{c}, First: t0 + 500}})
+	fetch := func(target string) Result {
+		args, _ := json.Marshal(Query{t0, t0 + 15, target})
+		out, err := app.api.call(t.Context(), apiRequest{1, "history.dashboard", args}, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out.(Result)
+	}
+	for _, target := range []string{a, b, "devices"} {
+		q := fetch(target)
+		if q.Target != target || q.Total.Down != 500 || q.Total.Up != 100 || q.Series[0][2] != 500 || q.Covered != 5 {
+			t.Error(target, q)
+		}
+	}
+	q := fetch("wan")
+	if q.Total.Down != 550 || len(q.Rows) == 0 || q.Rows[0].Key != a || q.Rows[0].Down != 500 {
+		t.Error(q)
+	}
+	if idle := fetch(c); idle.Covered != 0 {
+		t.Errorf("unknown pre-discovery interval counted %+v", idle)
+	}
+	if _, ok := wan.entities[a]; ok {
+		t.Error("rewrote archive")
+	}
+	if raw, err := wan.query(Query{t0, t0 + 15, b}, Status{}, t0+25); err != nil || raw.Total.Down != 500 {
+		t.Error(raw, err)
+	}
+}
+
+func TestGatewayRejectsDuplicateSettings(t *testing.T) {
+	app, _ := isolatedService(t)
+	for _, input := range []string{
+		`{"version":1,"method":"config.set","args":{"module":"integrations","config":{"webhook":{"enabled":false,"enabled":true,"url":"https://example.invalid"}}}}`,
+		`{"version":1,"method":"config.set","args":{"module":"system","config":{"interval":3,"inter\u0076al":4}}}`,
+		`{"version":1,"method":"config.set","args":{"module":"system","config":{"profile":"advanced"},"config":{}}}`,
+	} {
+		output := app.api.response(t.Context(), []byte(input), true)
+		if !strings.Contains(string(output), "invalid_arguments") {
+			t.Errorf("duplicate accepted %s", output)
+		}
+	}
+}

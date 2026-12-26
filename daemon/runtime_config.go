@@ -253,7 +253,7 @@ func openSettings(dir string, r *Runtime) *settings {
 			err = nil
 			rec.Data = json.RawMessage("{}")
 		} else if err == nil {
-			if decodeArgs(data, &rec) != nil || rec.Version != 1 {
+			if !uniqueJSON(data) || decodeArgs(data, &rec) != nil || rec.Version != 1 {
 				err = errInvalid
 			}
 		}
@@ -287,7 +287,7 @@ type configRequest struct {
 
 func (c *settings) handle(write bool, args json.RawMessage) (any, error) {
 	var req configRequest
-	if decodeArgs(args, &req) != nil || write != (len(req.Config) > 0) {
+	if write && !uniqueJSON(args) || decodeArgs(args, &req) != nil || write != (len(req.Config) > 0) {
 		return nil, errInvalid
 	}
 	m, ok := c.runtime.modules[req.Module]
@@ -466,4 +466,53 @@ func (ss *stateStore) load(r *Runtime) {
 	for _, key := range failed {
 		r.Emit("system.storage", key, "状态文件损坏或版本未知，已跳过", "warning")
 	}
+}
+
+// Inspect keys before Unmarshal or masking can erase repeated object members.
+// Decode escapes first and reject case aliases accepted by Go struct matching.
+func uniqueJSON(raw []byte) bool {
+	d := json.NewDecoder(bytes.NewReader(raw))
+	d.UseNumber()
+	var take func(int) bool
+	take = func(depth int) bool {
+		if depth > 24 {
+			return false
+		}
+		t, err := d.Token()
+		if err != nil {
+			return false
+		}
+		sep, ok := t.(json.Delim)
+		if !ok {
+			return true
+		}
+		if sep != '{' && sep != '[' {
+			return false
+		}
+		keys := make(map[string]bool)
+		for d.More() {
+			if sep == '{' {
+				k, err := d.Token()
+				name, ok := k.(string)
+				if err != nil || !ok {
+					return false
+				}
+				name = strings.ToLower(name)
+				if keys[name] {
+					return false
+				}
+				keys[name] = true
+			}
+			if !take(depth + 1) {
+				return false
+			}
+		}
+		_, err = d.Token()
+		return err == nil
+	}
+	if !take(0) {
+		return false
+	}
+	_, err := d.Token()
+	return err == io.EOF
 }

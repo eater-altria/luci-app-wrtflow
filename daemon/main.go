@@ -115,6 +115,7 @@ func newService(ctx context.Context, c serviceOptions, now func() time.Time) (*s
 	sys := &systemService{started: start.Unix()}
 	sys.clock.Store(start.Year() >= 2020 && start.Year() <= 2200)
 	state := &stateStore{dir: filepath.Join(c.config, "state")}
+	r.state = state
 	if err := ensurePrivate(state.dir); err != nil {
 		return nil, err
 	}

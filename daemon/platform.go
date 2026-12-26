@@ -126,6 +126,19 @@ type Runtime struct {
 	order     []string
 	bandwidth [2]float64
 	now       func() time.Time
+	state     *stateStore
+}
+
+// Checkpoint persists the module's public state before it performs an
+// irreversible remote publication. Call with no module locks held.
+func (r *Runtime) Checkpoint(name string) error {
+	if r.state == nil {
+		return nil
+	}
+	if r.modules[name].Snapshot == nil {
+		return errMethod
+	}
+	return r.state.save(r, name)
 }
 
 // A runtime belongs to a single process or isolated test. Registration runs at init only.
