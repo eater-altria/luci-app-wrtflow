@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"compress/gzip"
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -27,6 +28,7 @@ var errSync = errors.New("config_sync_uncertain")
 
 type settings struct {
 	write     func(string, []byte) error
+	writer    sync.Mutex
 	mu        sync.RWMutex
 	dir       string
 	runtime   *Runtime
@@ -299,10 +301,14 @@ func configNonce() string {
 	return hex.EncodeToString(nonce[:])
 }
 
-func (c *settings) revision(module string) string {
-	c.mu.RLock()
+// Configuration bytes are immutable once published. A reader can use the
+// previous record while flash sync is in progress without waiting on I/O.
+func (c *settings) record(ctx context.Context, module string) (json.RawMessage, string, error) {
+	if err := acquireUntil(ctx, c.mu.TryRLock); err != nil {
+		return nil, "", err
+	}
 	defer c.mu.RUnlock()
-	return c.revisions[module]
+	return c.values[module], c.revisions[module], nil
 }
 
 func needsRevision(obj any) bool {
@@ -326,6 +332,10 @@ func needsRevision(obj any) bool {
 }
 
 func (c *settings) handle(write bool, args json.RawMessage) (any, error) {
+	return c.handleContext(context.Background(), write, args)
+}
+
+func (c *settings) handleContext(ctx context.Context, write bool, args json.RawMessage) (any, error) {
 	var req configRequest
 	if write && !uniqueJSON(args) || decodeArgs(args, &req) != nil || write != (len(req.Config) > 0) {
 		return nil, errInvalid
@@ -335,15 +345,17 @@ func (c *settings) handle(write bool, args json.RawMessage) (any, error) {
 		return nil, errInvalid
 	}
 	if write {
-		c.mu.Lock()
-		defer c.mu.Unlock()
-	} else {
-		c.mu.RLock()
-		defer c.mu.RUnlock()
+		if err := queryLock(ctx, &c.writer); err != nil {
+			return nil, err
+		}
+		defer c.writer.Unlock()
 	}
-	current := c.values[req.Module]
+	current, revision, err := c.record(ctx, req.Module)
+	if err != nil {
+		return nil, err
+	}
 	if write {
-		if req.Revision != "" && req.Revision != c.revisions[req.Module] {
+		if req.Revision != "" && req.Revision != revision {
 			return nil, errors.New("config_changed")
 		}
 		if len(req.Config) > maxConfig {
@@ -371,7 +383,7 @@ func (c *settings) handle(write bool, args json.RawMessage) (any, error) {
 			return nil, err
 		}
 		if !bytes.Equal(current, buf) {
-			revision := configNonce()
+			revision = configNonce()
 			if revision == "" {
 				return nil, errors.New("unavailable")
 			}
@@ -384,6 +396,8 @@ func (c *settings) handle(write bool, args json.RawMessage) (any, error) {
 				return nil, errors.New("config_write_failed")
 			}
 			current = buf
+			c.mu.Lock()
+			defer c.mu.Unlock()
 			c.values[req.Module] = buf
 			c.revisions[req.Module] = revision
 			if m.Apply != nil {
@@ -402,7 +416,7 @@ func (c *settings) handle(write bool, args json.RawMessage) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	return map[string]any{"config": public, "revision": c.revisions[req.Module]}, nil
+	return map[string]any{"config": public, "revision": revision}, nil
 }
 
 // The state files contain no module preferences or notification credentials.

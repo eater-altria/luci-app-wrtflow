@@ -188,10 +188,14 @@ func (r *Runtime) View(ctx context.Context) (*History, Status, error) {
 // No goroutine remains queued on the lock after a query deadline. The
 // common uncontended case allocates no timer.
 func queryLock(ctx context.Context, lock interface{ TryLock() bool }) error {
+	return acquireUntil(ctx, lock.TryLock)
+}
+
+func acquireUntil(ctx context.Context, try func() bool) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if lock.TryLock() {
+	if try() {
 		return nil
 	}
 	tick := time.NewTicker(time.Millisecond)
@@ -201,7 +205,7 @@ func queryLock(ctx context.Context, lock interface{ TryLock() bool }) error {
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-tick.C:
-			if lock.TryLock() {
+			if try() {
 				return nil
 			}
 		}

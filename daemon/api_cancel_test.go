@@ -96,3 +96,74 @@ func TestReadHalfCloseReturnsFullReply(t *testing.T) {
 		t.Fatalf("partial response %s %v", out, e)
 	}
 }
+
+func TestCloseAfterHalfCloseCancelsPendingRead(t *testing.T) {
+	a, c := isolatedService(t)
+	addr := filepath.Join(filepath.Dir(c.history), "api")
+	closeSockets, err := a.api.listen(addr, addr+"-admin")
+	checkedF01(t, err)
+	defer closeSockets()
+	conn, err := net.DialUnix("unix", nil, &net.UnixAddr{Name: addr, Net: "unix"})
+	checkedF01(t, err)
+	defer conn.Close()
+	_, err = fmt.Fprintf(conn, "{\"version\":1,\"method\":\"events.list\",\"args\":{\"after\":%d,\"wait\":3}}\n", a.r.seq)
+	checkedF01(t, err)
+	until := time.Now().Add(500 * time.Millisecond)
+	for len(a.api.stream) == 0 && time.Now().Before(until) {
+		time.Sleep(time.Millisecond)
+	}
+	checkedF01(t, conn.CloseWrite())
+	time.Sleep(100 * time.Millisecond)
+	if len(a.api.stream) != 1 {
+		t.Fatal("half-close lost the requested reply")
+	}
+	checkedF01(t, conn.Close())
+	until = time.Now().Add(350 * time.Millisecond)
+	for len(a.api.stream) != 0 && time.Now().Before(until) {
+		time.Sleep(time.Millisecond)
+	}
+	if len(a.api.stream) != 0 {
+		a.r.Emit("system.start", "", "finish", "info")
+		t.Fatal("stream still held after full close")
+	}
+}
+
+func TestReadDeadlineDuringConfigSync(t *testing.T) {
+	a, _ := isolatedService(t)
+	entered, release := make(chan struct{}), make(chan struct{})
+	a.api.config.write = func(string, []byte) error { close(entered); <-release; return nil }
+	saved := make(chan []byte, 1)
+	go func() {
+		saved <- a.api.response(context.Background(), []byte(`{"version":1,"method":"config.set","args":{"module":"system","config":{"interval":6}}}`), true)
+	}()
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		t.Fatal("expected config write")
+	}
+	defer func() {
+		close(release)
+		if out := <-saved; !strings.Contains(string(out), `"revision"`) {
+			t.Error(string(out))
+		}
+	}()
+	for _, method := range []string{"config.get", "storage.status", "integrations.summary"} {
+		args := "{}"
+		if method == "config.get" {
+			args = `{"module":"storage"}`
+		}
+		req := fmt.Sprintf(`{"version":1,"method":%q,"args":%s}`, method, args)
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+		done := make(chan []byte, 1)
+		go func() { done <- a.api.response(ctx, []byte(req), false) }()
+		select {
+		case out := <-done:
+			if !strings.Contains(string(out), `"error":"timeout"`) && !strings.Contains(string(out), `"data"`) {
+				t.Error(method, string(out))
+			}
+		case <-time.After(220 * time.Millisecond):
+			t.Errorf("%s is still waiting for a write after the query deadline", method)
+		}
+		cancel()
+	}
+}

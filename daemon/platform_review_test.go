@@ -39,7 +39,10 @@ func TestConcurrentBurstBeforeConsumption(t *testing.T) {
 func TestNestedMaskedProbeRouting(t *testing.T) {
 	app, _ := isolatedService(t)
 	set := func(s string) string {
-		rev := app.api.config.revision("quality")
+		_, rev, err := app.api.config.record(context.Background(), "quality")
+		if err != nil {
+			t.Fatal(err)
+		}
 		return string(app.api.response(context.Background(), []byte(`{"version":1,"method":"config.set","args":{"module":"quality","revision":"`+rev+`","config":`+s+`}}`), true))
 	}
 	if v := set(`{"targets":[{"id":"probe","kind":"http","url":"http://probe.invalid/private?q=fixture"}]}`); !strings.Contains(v, "data") || strings.Contains(v, "fixture") {

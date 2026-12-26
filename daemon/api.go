@@ -125,7 +125,7 @@ func (g *gateway) call(ctx context.Context, q apiRequest, write bool) (any, erro
 		if write != (q.Method == "config.set") {
 			return nil, errors.New("forbidden")
 		}
-		return g.config.handle(write, q.Args)
+		return g.config.handleContext(ctx, write, q.Args)
 	case "events.list":
 		if write {
 			return nil, errMethod
@@ -160,7 +160,11 @@ func (g *gateway) call(ctx context.Context, q apiRequest, write bool) (any, erro
 	guarded := q.Method == "integrations.summary" || q.Method == "storage.status"
 	var revision string
 	if guarded && g.config != nil {
-		revision = g.config.revision(name)
+		var err error
+		_, revision, err = g.config.record(ctx, name)
+		if err != nil {
+			return nil, err
+		}
 	}
 	if write && (name == "storage" || q.Method == "integrations.confirmCleanup") {
 		var a map[string]json.RawMessage
@@ -168,7 +172,11 @@ func (g *gateway) call(ctx context.Context, q apiRequest, write bool) (any, erro
 			return nil, errInvalid
 		}
 		if _, ok := a["revision"]; ok || name == "integrations" {
-			if json.Unmarshal(a["revision"], &revision) != nil || revision == "" || revision != g.config.revision(name) {
+			_, current, err := g.config.record(ctx, name)
+			if err != nil {
+				return nil, err
+			}
+			if json.Unmarshal(a["revision"], &revision) != nil || revision == "" || revision != current {
 				return nil, errors.New("config_changed")
 			}
 			delete(a, "revision")
@@ -179,7 +187,11 @@ func (g *gateway) call(ctx context.Context, q apiRequest, write bool) (any, erro
 	if err == nil && guarded && g.config != nil {
 		// A revision crossing a read invalidates the entire result. Never
 		// pair a stale inventory with a newly fetched editor or vice versa.
-		if revision != g.config.revision(name) {
+		_, current, err := g.config.record(ctx, name)
+		if err != nil {
+			return nil, err
+		}
+		if revision != current {
 			return nil, errors.New("config_changed")
 		}
 		switch v := out.(type) {
@@ -239,15 +251,26 @@ func (g *gateway) response(ctx context.Context, raw json.RawMessage, write bool)
 
 // EOF can also mean a traditional one-shot client has half-closed its
 // request. An empty Unix write distinguishes EPIPE without sending data.
-func watchReadPeer(c *net.UnixConn, cancel context.CancelFunc) {
+func watchReadPeer(ctx context.Context, c *net.UnixConn, cancel context.CancelFunc) {
 	var extra [1]byte
 	_, err := c.Read(extra[:])
 	if errors.Is(err, io.EOF) {
 		raw, e := c.SyscallConn()
 		if e == nil {
-			var probe error
-			if raw.Control(func(fd uintptr) { _, probe = syscall.Write(int(fd), nil) }) == nil && probe == nil {
-				return
+			// A half-closed client can stop reading later. EOF is sticky so
+			// polling Read again would spin. Only these clients need a timer.
+			ticker := time.NewTicker(75 * time.Millisecond)
+			defer ticker.Stop()
+			for {
+				var probe error
+				if raw.Control(func(fd uintptr) { _, probe = syscall.Write(int(fd), nil) }) != nil || probe != nil {
+					break
+				}
+				select {
+				case <-ctx.Done():
+					return
+				case <-ticker.C:
+				}
 			}
 		}
 	}
@@ -279,7 +302,7 @@ func (g *gateway) reply(c net.Conn, write bool) {
 	ctx, cancel := context.WithDeadline(g.life, end.Add(-100*time.Millisecond))
 	defer cancel()
 	if conn, ok := c.(*net.UnixConn); ok && !write {
-		go watchReadPeer(conn, cancel)
+		go watchReadPeer(ctx, conn, cancel)
 	}
 	_, _ = c.Write(append(g.response(ctx, raw, write), '\n'))
 }
