@@ -117,7 +117,7 @@ uci -q get wrtflow.main.mount
 (
     set -eu
     cd /tmp
-    PKG="luci-app-wrtflow-2.0.0-r1.$(cat /etc/apk/arch).apk"
+    PKG="luci-app-wrtflow-2.0.0-r2.$(cat /etc/apk/arch).apk"
     SHA='替换为该文件的64位十六进制SHA256'
     printf '%s  %s\n' "$SHA" "$PKG" | sha256sum -c -
     apk --no-network add -s --allow-untrusted "./$PKG"
@@ -130,7 +130,7 @@ uci -q get wrtflow.main.mount
 (
     set -eu
     cd /tmp
-    PKG="luci-app-wrtflow-2.0.0-r1.$(cat /etc/apk/arch).apk"
+    PKG="luci-app-wrtflow-2.0.0-r2.$(cat /etc/apk/arch).apk"
     SHA='替换为该文件的64位十六进制SHA256'
     printf '%s  %s\n' "$SHA" "$PKG" | sha256sum -c -
     apk --no-network add --allow-untrusted "./$PKG"
@@ -143,7 +143,7 @@ uci -q get wrtflow.main.mount
 (
     set -eu
     cd /tmp
-    PKG='luci-app-wrtflow_2.0.0-r1_x86_64.ipk'
+    PKG='luci-app-wrtflow_2.0.0-r2_x86_64.ipk'
     SHA='替换为该文件的64位十六进制SHA256'
     printf '%s  %s\n' "$SHA" "$PKG" | sha256sum -c -
     opkg install "./$PKG"

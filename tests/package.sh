@@ -2,7 +2,8 @@
 set -eu
 cd "$(dirname "$0")/.."
 python3 tests/package-fetch.py
-export FORMAT=both VERSION=2.0.0-r1
+VERSION="$(cat package/VERSION)"
+export FORMAT=both VERSION
 name=luci-app-wrtflow
 for ARCH in aarch64_generic x86_64; do
   export ARCH

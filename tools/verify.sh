@@ -38,8 +38,9 @@ browser() {
 packages() {
     sh tests/package.sh
     ARCH=aarch64_generic sh tools/build.sh
-    shasum -a 256 dist/luci-app-wrtflow-2.0.0-r1.aarch64_generic.apk \
-        dist/luci-app-wrtflow-2.0.0-r1.x86_64.apk build/wrtflow >.work/checks/current.sha256
+    revision="$(cat package/VERSION)"
+    shasum -a 256 "dist/luci-app-wrtflow-$revision.aarch64_generic.apk" \
+        "dist/luci-app-wrtflow-$revision.x86_64.apk" build/wrtflow >.work/checks/current.sha256
 }
 
 routers() {

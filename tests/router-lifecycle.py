@@ -22,6 +22,7 @@ import time
 import urllib.parse
 
 ROOT = Path(__file__).resolve().parents[1]
+CURRENT = (ROOT / 'package/VERSION').read_text().strip()
 CACHE = ROOT / '.work' / 'vm'
 BASE = 'https://downloads.immortalwrt.org/releases/25.12.2/targets/armsr/armv8/'
 PREFIX = 'immortalwrt-25.12.2-armsr-armv8-generic-'
@@ -249,7 +250,7 @@ class Guest:
 
     def install(self, name='new'):
         self.new = name == 'new'
-        version = '2.0.0-r1' if self.new else '1.1.0-r3'
+        version = CURRENT if self.new else '1.1.0-r3'
         self.shell('apk --no-network add --allow-untrusted /tmp/'+name+'.apk')
         installed = self.shell('apk list -I luci-app-wrtflow 2>/dev/null')
         assert installed.split()[:2] == ['luci-app-wrtflow-' + version, self.arch], installed
@@ -575,7 +576,7 @@ def main():
     p.add_argument('--current',type=Path)
     p.add_argument('--previous',type=Path)
     args=p.parse_args()
-    args.current = args.current or ROOT / f'dist/luci-app-wrtflow-2.0.0-r1.{args.arch}.apk'
+    args.current = args.current or ROOT / f'dist/luci-app-wrtflow-{CURRENT}.{args.arch}.apk'
     args.previous = args.previous or ROOT / f'dist/luci-app-wrtflow-1.1.0-r3.{args.arch}.apk'
     for path in [args.current] + ([args.previous] if args.upgrade else []):
         if not path.is_file():

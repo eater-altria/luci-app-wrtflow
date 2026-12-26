@@ -6,6 +6,7 @@ import runpy
 import zlib
 
 ROOT = Path(__file__).resolve().parents[1]
+CURRENT = (ROOT / 'package/VERSION').read_text().strip()
 RELEASE = {
     'aarch64_generic': 'b6740df781bc3b0ea34cc460b9439dfa3eb869fcda11e69346789986593bc280',
     'x86_64': 'c72999170304361f5787911a88f68d34c57f21370871e920e7a5b6b2c3c3f1eb',
@@ -65,14 +66,14 @@ def check(previous):
     manifest = ROOT / '.work/checks/current.sha256'
     if not manifest.is_file():
         raise SystemExit('Run sh tools/verify.sh package first')
-    names = [f'dist/luci-app-wrtflow-2.0.0-r1.{arch}.apk' for arch in RELEASE] + ['build/wrtflow']
+    names = [f'dist/luci-app-wrtflow-{CURRENT}.{arch}.apk' for arch in RELEASE] + ['build/wrtflow']
     actual = [f'{digest(ROOT / name)}  {name}' for name in names]
     if actual != manifest.read_text().splitlines():
         raise SystemExit('Current APKs or ARM64 daemon differ from the verified package build')
     for arch, known in RELEASE.items():
-        current = ROOT / f'dist/luci-app-wrtflow-2.0.0-r1.{arch}.apk'
-        if not package_identity(read_input(current), arch, '2.0.0-r1'):
-            raise SystemExit(f'Expected ADBd luci-app-wrtflow 2.0.0-r1 for {arch}: {current}')
+        current = ROOT / f'dist/luci-app-wrtflow-{CURRENT}.{arch}.apk'
+        if not package_identity(read_input(current), arch, CURRENT):
+            raise SystemExit(f'Expected ADBd luci-app-wrtflow {CURRENT} for {arch}: {current}')
         path = previous / f'luci-app-wrtflow-1.1.0-r3.{arch}.apk'
         built = path.with_suffix('.apk.sha256')
         data = read_input(path)

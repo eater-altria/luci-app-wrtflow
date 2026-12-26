@@ -4,7 +4,8 @@ cd "$(dirname "$0")/.."
 umask 022
 name=luci-app-wrtflow
 arch=${ARCH:-aarch64_generic}
-version=${VERSION:-2.0.0-r1}
+version=${VERSION:-$(cat package/VERSION)}
+test -n "$version"
 format=${FORMAT:-apk}
 deps='luci-base luci-mod-status ucode-mod-fs nftables-json kmod-nft-core rpcd ucode-mod-ubus'
 export SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH:-1704067200}

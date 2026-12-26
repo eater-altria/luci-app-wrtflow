@@ -1,6 +1,6 @@
 # J01 离线制包契约
 
-先运行 `ARCH=aarch64_generic sh tools/build.sh`，再用相同 ARCH 运行 `sh tools/package.sh`。默认架构为 aarch64_generic，另支持 x86_64 和既有 ARM64 别名。构建需要 Go、Node 和锁定的前端依赖。制包读取 build/arch 和 build/root，架构不符时拒绝制包。默认生成 dist/luci-app-wrtflow-2.0.0-r1.<arch>.apk，FORMAT=ipk 生成 dist/luci-app-wrtflow_2.0.0-r1_<arch>.ipk，FORMAT=both 生成两者。保留 VERSION 和 APK_TOOL 覆盖。只替换同名成功产物。
+先运行 `ARCH=aarch64_generic sh tools/build.sh`，再用相同 ARCH 运行 `sh tools/package.sh`。默认架构为 aarch64_generic，另支持 x86_64 和既有 ARM64 别名。构建需要 Go、Node 和锁定的前端依赖。制包读取 build/arch 和 build/root，架构不符时拒绝制包。默认生成 dist/luci-app-wrtflow-2.0.0-r2.<arch>.apk，FORMAT=ipk 生成 dist/luci-app-wrtflow_2.0.0-r2_<arch>.ipk，FORMAT=both 生成两者。保留 VERSION 和 APK_TOOL 覆盖。只替换同名成功产物。
 
 两个格式使用相同的 Linux ELF、LuCI 文件、服务脚本和依赖清单。运行时配置和历史数据不随包分发。安装时启用并启动服务，升级和回退时保留启用状态，卸载时停止并禁用。设置 IPKG_INSTROOT 时跳过在线动作。包未签名，离线验证检查结构与内容，不提供发布者身份认证。
 

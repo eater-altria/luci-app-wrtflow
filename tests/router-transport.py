@@ -510,7 +510,7 @@ def exercise(g, ram, budget, counts, workload_only):
     return ok
 
 
-DEFAULT_APK = ROOT / 'dist/luci-app-wrtflow-2.0.0-r1.aarch64_generic.apk'
+DEFAULT_APK = ROOT / f'dist/luci-app-wrtflow-{life["CURRENT"]}.aarch64_generic.apk'
 
 
 def options(workload, argv=None):

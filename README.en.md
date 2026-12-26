@@ -8,7 +8,7 @@ WRTFlow collects traffic on an OpenWrt or ImmortalWrt router even when no browse
 
 ## Installation and upgrades
 
-The local build is `2.0.0-r1`. Choose APK for apk-tools or IPK for opkg and match the full architecture name. The build supports `aarch64_generic` and `x86_64`. This is a local build without a new public release. Verify the package and its SHA-256 against trusted build records before installing. The packages are unsigned.
+The local build is `2.0.0-r2`. Choose APK for apk-tools or IPK for opkg and match the full architecture name. The build supports `aarch64_generic` and `x86_64`. This is a local build without a new public release. Verify the package and its SHA-256 against trusted build records before installing. The packages are unsigned.
 
 1. Check the firmware, free space, clock and architecture. Dependencies are `luci-base`, `luci-mod-status`, `ucode-mod-fs`, `nftables-json`, `kmod-nft-core`, `rpcd` and `ucode-mod-ubus`. Kernel modules must match the firmware.
 2. Before upgrading, keep a working copy of the old package. Record a completed interval's WAN totals and coverage. Stop WRTFlow and save its UCI configuration, private state and entire history directory including hidden files off the router. Confirm the actual mount before copying any external directory.

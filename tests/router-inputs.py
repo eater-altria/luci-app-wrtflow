@@ -36,11 +36,11 @@ class RouterInputs(unittest.TestCase):
             for arch, other in [('aarch64_generic', 'x86_64'), ('x86_64', 'aarch64_generic')]:
                 opposite = (LEGACY / old(other)).read_bytes()
                 stage(previous, other, opposite)
-                current = (ROOT / f'dist/luci-app-wrtflow-2.0.0-r1.{arch}.apk').read_bytes()
+                current = (ROOT / f'dist/luci-app-wrtflow-2.0.0-r2.{arch}.apk').read_bytes()
                 valid = (LEGACY / old(arch)).read_bytes()
-                self.assertTrue(inputs['package_identity'](current, arch, '2.0.0-r1'))
-                self.assertFalse(inputs['package_identity'](current, other, '2.0.0-r1'))
-                self.assertFalse(inputs['package_identity'](valid, arch, '2.0.0-r1'))
+                self.assertTrue(inputs['package_identity'](current, arch, '2.0.0-r2'))
+                self.assertFalse(inputs['package_identity'](current, other, '2.0.0-r2'))
+                self.assertFalse(inputs['package_identity'](valid, arch, '2.0.0-r2'))
                 raw = zlib.decompressobj(-15).decompress(valid[4:], 64 << 10)
                 # Keep all identity strings intact but break the root reference.
                 bad_root = raw[:16] + b'\xff' * 4 + raw[20:]
