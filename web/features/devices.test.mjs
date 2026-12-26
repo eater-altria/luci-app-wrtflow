@@ -16,6 +16,7 @@ test('devices shell integration', async (t) => {
   try {
     const page = await browser.newPage({ offline: true, viewport: { width: 320, height: 780 } })
     await page.setContent('<main></main>')
+    await page.addStyleTag({ path: 'web/features/devices.css' })
     await page.addScriptTag({ content: src })
     await page.evaluate(() => {
       const key = 'd:02:00:00:00:00:01'
@@ -76,6 +77,33 @@ test('devices shell integration', async (t) => {
       await page.click('form button')
       assert.deepEqual(await page.evaluate(() => saved.profile), { note: 'draft' })
       assert.equal(await page.inputValue('[name=group]'), 'new')
+    })
+    await t.test('directional sample peaks and merged frame fallback', async () => {
+      await page.evaluate(async () => {
+        const selected = {
+          down: 510,
+          up: 305,
+          seconds: 10,
+          peak: 81.5,
+          peakAt: 120,
+          measuredDown: { rate: 100, at: 120 },
+          frameDown: { rate: 51, seconds: 10, at: 120 },
+          frameUp: { rate: 30.5, seconds: 10, at: 120 }
+        }
+        window.peakDevice = { ...device, members: [device.key] }
+        ctx.read = async () => ({ device: peakDevice, series: [], periods: { selected } })
+        ctx.target = device.key
+        await mount()
+      })
+      const text = () => page.locator('.dv-content').innerText()
+      assert.match(await text(), /下载实测峰值\s*100 B\/s/)
+      assert.match(await text(), /上传最高帧均速\s*31 B\/s/)
+      await page.evaluate(async () => {
+        peakDevice.members.push('d:02:00:00:00:00:02')
+        await refresh()
+      })
+      assert.doesNotMatch(await text(), /实测峰值/)
+      assert.match(await text(), /下载最高帧均速\s*51 B\/s/)
     })
     const shell = process.env.WRTFLOW_WEB || 'web'
     if (existsSync(shell + '/host.js')) {
