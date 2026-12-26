@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"encoding/json"
 	"fmt"
 	"net/netip"
@@ -61,7 +60,8 @@ func (counts *serviceCounts) redirectProtocols(raw json.RawMessage) ([]string, b
 		case slices.Contains(protocols, proto):
 			duplicate++
 		default:
-			protocols = append(protocols, proto)
+			// Keep a small token without retaining the full option.
+			protocols = append(protocols, strings.Clone(proto))
 		}
 	}
 	scan := func(p string) bool {
@@ -84,18 +84,48 @@ func (counts *serviceCounts) redirectProtocols(raw json.RawMessage) ([]string, b
 		}
 		return true
 	}
-	// The enclosing JSON has already been validated. Decode list elements
-	// incrementally so an invalid prefix never allocates a full []string.
+	// RawMessage already passed JSON validation. Walk only string boundaries
+	// so plain list items share one buffer. Leave JSON escapes to encoding/json.
 	if raw[0] == '[' {
-		dec := json.NewDecoder(bytes.NewReader(raw))
-		if _, err := dec.Token(); err != nil || !dec.More() {
+		items := strings.TrimSpace(string(raw[1 : len(raw)-1]))
+		if items == "" {
 			return nil, false
 		}
-		for dec.More() {
-			var token string
-			if dec.Decode(&token) != nil || !scan(token) {
+		// Bound reuse for alternating escaped spellings of TCP and UDP.
+		escapes := map[string]string{}
+		for items != "" {
+			if items[0] != '"' {
 				return nil, false
 			}
+			end := 1
+			escaped := false
+			for end < len(items) && items[end] != '"' {
+				if items[end] == '\\' {
+					escaped = true
+					end++
+				}
+				end++
+			}
+			if end >= len(items) {
+				return nil, false
+			}
+			token := items[1:end]
+			if escaped {
+				decoded, ok := escapes[token]
+				if !ok {
+					if json.Unmarshal([]byte(items[:end+1]), &decoded) != nil {
+						return nil, false
+					}
+					if len(escapes) < 8 {
+						escapes[token] = decoded
+					}
+				}
+				token = decoded
+			}
+			if !scan(token) {
+				return nil, false
+			}
+			items = strings.TrimLeft(items[end+1:], ", \t\r\n")
 		}
 	} else {
 		var value string

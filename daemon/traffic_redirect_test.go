@@ -181,3 +181,64 @@ func TestTrafficB08ValidLabelBoundary(t *testing.T) {
 		t.Fatal(list, counts, err)
 	}
 }
+
+func trafficB10Input(last string) []byte {
+	return []byte(`{"values":{"a":{"name":"first","dest_ip":"192.168.3.10","src_dport":"443","proto":[` + strings.Repeat(`"tcp",`, 340000) + last + `]},"b":{"name":"live","proto":"udp","dest_ip":"192.168.3.10","src_dport":"443"}}}`)
+}
+
+func TestTrafficB10ProtocolBudget(t *testing.T) {
+	for _, last := range []string{`false`, `"tcp"`} {
+		data := trafficB10Input(last)
+		want, n := serviceCounts{invalid: 1}, 1
+		if last == `"tcp"` {
+			want, n = serviceCounts{duplicate: 340000}, 2
+		}
+		allocs := testing.AllocsPerRun(2, func() {
+			var counts serviceCounts
+			list, err := counts.discover(data)
+			if err != nil || counts != want || len(list) != n || list[n-1].Name != "live" {
+				t.Fatal(list, counts, err)
+			}
+		})
+		if allocs > 200 {
+			t.Errorf("tail %s: %.0f allocations", last, allocs)
+		}
+	}
+}
+
+func BenchmarkTrafficB10Protocols(b *testing.B) {
+	for _, last := range []string{`false`, `"tcp"`} {
+		data := trafficB10Input(last)
+		b.Run(last, func(b *testing.B) {
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				var counts serviceCounts
+				if _, err := counts.discover(data); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+func TestTrafficB10ProtocolEscapes(t *testing.T) {
+	for _, tc := range []struct {
+		raw   string
+		valid bool
+	}{
+		{`[ "t\u0063p", "ud\u0070", "t\u0063p", "tcp\tudp", "a,b\"c", "x\\", "\/" ]`, true},
+		{`["t\u0063p","udp","\u3000"]`, false},
+		{`["tcp","tcp","udp",["udp"]]`, false},
+		{`["tcp","tcp","udp",{}]`, false},
+	} {
+		var c serviceCounts
+		list, err := c.discover([]byte(`{"values":{"a":{"dest_ip":"192.168.3.10","src_dport":"443","proto":` + tc.raw + `}}}`))
+		if tc.valid {
+			if err != nil || len(list) != 2 || list[0].Proto != "tcp" || list[1].Proto != "udp" || c != (serviceCounts{duplicate: 3, invalid: 3}) {
+				t.Fatal(tc.raw, list, c, err)
+			}
+		} else if err != nil || len(list) != 0 || c != (serviceCounts{invalid: 1}) {
+			t.Fatal(tc.raw, list, c, err)
+		}
+	}
+}
