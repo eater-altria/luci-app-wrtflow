@@ -38,6 +38,7 @@ async function inspect({ targets, shots, names }) {
   }
   const over = ([r, g, b, a], base) => [r, g, b].map((v, i) => a * v + (1 - a) * base[i])
   function luminance(rgb) {
+    if (rgb.length !== 3 || !rgb.every(Number.isFinite)) throw Error('invalid sRGB triplet')
     return rgb.reduce((sum, v, i) => {
       const c = v / 255
       return sum + [0.2126, 0.7152, 0.0722][i] * (c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4)
@@ -227,7 +228,7 @@ async function inspect({ targets, shots, names }) {
         const fillContrast = surface && contrast(rgba(background), surface)
         const mark = getComputedStyle(cell, '::after')
         const fraction = parseFloat(mark.width) / cell.clientWidth
-        const markContrast = contrast(rgba(mark.backgroundColor), rgba(background))
+        const markContrast = surface && contrast(rgba(mark.backgroundColor), over(rgba(background), surface))
         const visibleMark =
           parseFloat(mark.height) >= 3 &&
           markContrast >= 3 &&

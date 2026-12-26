@@ -76,6 +76,7 @@
   margin: 4px 0;
 }
 .an .an-list {
+  container-type: inline-size;
   max-height: 32rem;
   overflow: auto;
 }
@@ -85,6 +86,22 @@
 }
 .an .an-list p {
   margin-top: 5px;
+}
+.an .an-rates {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 12px;
+}
+.an .an-rates span {
+  max-width: 100%;
+}
+.an .an-rates .an-live {
+  margin-inline-start: auto;
+}
+@container (max-width: 540px) {
+  .an .an-rates .an-live {
+    margin-inline-start: 0;
+  }
 }
 .an [data-line] {
   margin-inline-start: auto;
@@ -204,6 +221,7 @@
   bottom: calc(50% - 2px);
 }
 .an .an-gap {
+  pointer-events: none;
   width: 0.65em;
   height: 1px;
   background: currentColor;

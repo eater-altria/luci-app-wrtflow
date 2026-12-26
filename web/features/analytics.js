@@ -553,7 +553,7 @@ export function mount(root, ctx) {
           const name = esc(label(r)) + (!ctx.privacy && r.key === 'g:' ? '（系统分类）' : '')
           return `<div><div class="an-flex"><b>${n + 1}</b>${tab === 'devices' ? `<button data-device="${i}">${name}</button>` : `<strong>${name}</strong>`} ${bytes(r.bytes?.total)} ${pct(r.sharePct)}
  ${tab === 'groups' ? '' : `<button data-line="${i}" aria-pressed="${chosen.has(r.key)}">${chosen.has(r.key) ? '移除' : '叠加'}</button>`}</div>
- <p>↓ ${bytes(r.bytes?.down)}　↑ ${bytes(r.bytes?.up)} · 实时 ${rate(r.live?.total)}（↓ ${rate(r.live?.down)}　↑ ${rate(r.live?.up)}）</p></div>`
+ <p class="an-rates"><span>↓ ${bytes(r.bytes?.down)}</span> <span>↑ ${bytes(r.bytes?.up)}</span> <span class="an-live">实时 ${rate(r.live?.total)}</span> <span>↓ ${rate(r.live?.down)}</span> <span>↑ ${rate(r.live?.up)}</span></p></div>`
         })
         .join('') || '暂无记录'
     if (key) {

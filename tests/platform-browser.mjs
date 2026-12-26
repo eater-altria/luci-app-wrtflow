@@ -80,7 +80,16 @@ async function visit(p, route) {
     }
   }
   if (target === 'settings') await p.waitForSelector('[data-config=storage] fieldset:enabled')
-  if (target === 'analytics') await p.waitForSelector('.an-summary .an-cards')
+  if (target === 'analytics') {
+    await p.waitForSelector('.an-summary .an-cards')
+    if (contrast) {
+      // A new live sample changes today's two accessible names. Measure the AX
+      // tree and the rendered DOM against the same report, including its heatmap.
+      await p.waitForSelector('.an-hours [data-hour]')
+      await p.click('#pause')
+      assert.equal(await p.getAttribute('#pause', 'title'), '恢复刷新')
+    }
+  }
   if (target === 'overview') await p.waitForSelector('#plot-area svg')
   if (target === 'diagnostics') await p.waitForSelector('.wf-diag-chart')
   if (mode === 'edit') {
