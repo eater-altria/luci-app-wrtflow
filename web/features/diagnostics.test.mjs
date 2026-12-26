@@ -151,9 +151,29 @@ test('traffic trend, gaps, paging, services and accessible mobile layout', async
       payload.history.forEach((b) => (b.seconds = 0))
       await reloadTraffic()
     })
+    await page.evaluate(() => {
+      payload.issues = [{ code: 'offload_unknown', message: '卸载配置未知', advice: '检查配置' }]
+      payload.hardwareOffload = true
+      payload.telemetry.softwareOffload = false
+      ctx.save = async (_, config) => config
+    })
+    await page.getByRole('button', { name: '保存范围' }).click()
+    await page.locator('output').filter({ hasText: '配置已保存' }).waitFor()
+    assert.match(await page.locator('output').innerText(), /连续两次有效采样/)
+    assert.match(await page.locator('[data-live]').innerText(), /软件卸载配置未知.*硬件卸载配置已开启/)
     assert.equal(await chart.count(), 0)
     assert.match(await page.locator('main').innerText(), /没有共同覆盖/)
-    await page.evaluate(() => features.services(root, ctx))
+    await page.evaluate(() => {
+      ctx.to = ctx.from + 86400
+      Object.assign(payload.services[0], { seconds: 86399, hairpinSeconds: 1 })
+      payload.services[1].seconds = 86400
+      return features.services(root, ctx)
+    })
+    const coverageText = await page.locator('.wf-svc-grid small').allTextContents()
+    assert.ok(coverageText.includes('86399 秒 · >99.9%'), coverageText.join(', '))
+    assert.ok(coverageText.includes('1 秒 · <0.1%'))
+    assert.ok(coverageText.some((v) => v.endsWith(' · 100.0%')))
+    assert.ok(coverageText.includes('无覆盖'))
     assert.equal(await page.locator('[data-protocol]').count(), 2)
     await page.getByRole('button', { name: 'UDP', exact: true }).click()
     await page.evaluate(() => reloadTraffic())
