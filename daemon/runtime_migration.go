@@ -1,101 +1,320 @@
 package main
 
 import (
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"regexp"
+	"runtime"
+	"syscall"
 )
 
 const upgradeDir = ".wrtflow-v2"
 
-type archiveOrigin struct {
-	Version int    `json:"version"`
-	Source  string `json:"source"`
-	Bytes   int64  `json:"bytes"`
+var (
+	migrationScratch    = regexp.MustCompile(`^\.wrtflow-write-[0-9]+$`)
+	errMigrationPath    = errors.New("invalid_migration_path")
+	errMigrationReceipt = errors.New("invalid_migration_receipt")
+	errMigrationSource  = errors.New("legacy_history_changed")
+)
+
+type migrationManifest struct {
+	Digest string `json:"digest"`
+	Count  int    `json:"count"`
+	Bytes  int64  `json:"bytes"`
 }
 
-func legacyStamp(files []segment) (archiveOrigin, error) {
+type archiveOrigin struct {
+	Version int               `json:"version"`
+	ID      string            `json:"id"`
+	Source  migrationManifest `json:"source"`
+	Journal string            `json:"journal,omitempty"`
+	Seed    migrationManifest `json:"seed"`
+}
+
+// A receipt on a removable volume alone cannot authorize a switch. This
+// record lives with the daemon's private state, keyed by configured path.
+type migrationProof struct {
+	ID        string `json:"id"`
+	Receipt   string `json:"receipt,omitempty"`
+	Committed bool   `json:"committed"`
+}
+
+func migrationHash(data []byte) string { return fmt.Sprintf("%x", sha256.Sum256(data)) }
+func validMigrationHash(s string) bool {
+	b, err := hex.DecodeString(s)
+	return err == nil && len(b) == sha256.Size && hex.EncodeToString(b) == s
+}
+func (m migrationManifest) valid() bool {
+	if m.Count == 0 {
+		return m.Bytes == 0 && m.Digest == migrationHash(nil)
+	}
+	// Fixed-width ten-digit names have fewer than 10^8 aligned slots.
+	return m.Count > 0 && m.Count < 100000000 && validMigrationHash(m.Digest) && m.Bytes%4096 == 0 &&
+		m.Bytes >= 4096*int64(m.Count) && m.Bytes <= 17*MiB*int64(m.Count)
+}
+
+func migrationDigest(path string, limit int64) (string, error) {
+	f, err := regular(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return "", err
+	}
+	if !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > limit {
+		return "", errMigrationPath
+	}
+	h := sha256.New()
+	n, err := io.Copy(h, io.LimitReader(f, limit+1))
+	if err != nil {
+		return "", err
+	}
+	now, err := os.Lstat(path)
+	if err != nil || !os.SameFile(info, now) || n != info.Size() || now.Size() != n || !now.ModTime().Equal(info.ModTime()) {
+		return "", errMigrationSource
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+func legacyStamp(files []segment) (migrationManifest, error) {
 	h := sha256.New()
 	var total int64
 	for _, f := range files {
-		st, err := os.Lstat(f.path)
+		digest, err := migrationDigest(f.path, 17*MiB)
 		if err != nil {
-			return archiveOrigin{}, err
+			return migrationManifest{}, err
 		}
-		if !st.Mode().IsRegular() {
-			return archiveOrigin{}, errInvalid
-		}
-		fmt.Fprintln(h, filepath.Base(f.path), st.Size(), st.ModTime().UnixNano())
+		fmt.Fprintln(h, filepath.Base(f.path), digest)
 		total += f.bytes
 	}
-	return archiveOrigin{1, hex.EncodeToString(h.Sum(nil)), total}, nil
+	return migrationManifest{hex.EncodeToString(h.Sum(nil)), len(files), total}, nil
+}
+
+func migrationJournal(dir string, limit int64) (string, error) {
+	path := filepath.Join(dir, journal)
+	if _, err := os.Lstat(path); os.IsNotExist(err) {
+		return "", nil
+	} else if err != nil {
+		return "", err
+	}
+	return migrationDigest(path, limit+limit/4096*20+40)
+}
+
+func migrationOwned(st os.FileInfo) bool {
+	stat, ok := st.Sys().(*syscall.Stat_t)
+	return ok && uint64(stat.Uid) == uint64(os.Geteuid()) && st.Mode().Perm()&0022 == 0
+}
+
+func migrationDir(path string) (os.FileInfo, error) {
+	st, err := os.Lstat(path)
+	if err != nil || !st.IsDir() || !migrationOwned(st) {
+		return nil, errMigrationPath
+	}
+	return st, nil
+}
+
+// On OpenWrt anchor creation, removal and publication to an open directory.
+// Other platforms still check the directory identity at transaction boundaries.
+func migrationRoot(s *Store) (*os.File, string, error) {
+	if err := s.check(); err != nil {
+		return nil, "", err
+	}
+	dir, err := os.OpenFile(s.dir, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return nil, "", err
+	}
+	info, err := dir.Stat()
+	if err != nil || !os.SameFile(info, s.identity) || !migrationOwned(info) {
+		dir.Close()
+		return nil, "", errMigrationPath
+	}
+	root := s.dir
+	if runtime.GOOS == "linux" {
+		root = fmt.Sprintf("/proc/self/fd/%d", dir.Fd())
+		if st, e := os.Stat(root); e != nil || !os.SameFile(info, st) {
+			dir.Close()
+			return nil, "", errMigrationPath
+		}
+	}
+	return dir, root, nil
+}
+
+func readMigrationProof(path string) (migrationProof, error) {
+	var p migrationProof
+	b, err := readPrivate(path, 1024)
+	if os.IsNotExist(err) {
+		return p, nil
+	}
+	if err != nil || decodeArgs(b, &p) != nil || !validMigrationHash(p.ID) || (p.Committed || p.Receipt != "") && !validMigrationHash(p.Receipt) {
+		return p, errMigrationReceipt
+	}
+	return p, nil
+}
+func (p migrationProof) save(path string) error {
+	b, err := json.Marshal(p)
+	if err != nil {
+		return err
+	}
+	return writePrivate(path, b)
 }
 
 func (d *diskWorker) prepare() error {
 	if d.prepared {
-		return nil
+		return d.store.check()
 	}
-	source := d.store
-	files, err := source.files()
+	err := d.prepareMigration()
+	if err != nil {
+		if d.r.Signals()["migration.failed"] == 0 {
+			d.r.Emit("system.migration", "failed", "历史迁移未完成，请检查目录权限、恢复日志和迁移回执", "warning")
+		}
+		d.r.SetSignals("migration", map[string]float64{"failed": 1})
+	}
+	return err
+}
+
+func (d *diskWorker) prepareMigration() error {
+	s := d.store
+	s.limit = int64(d.options.Load().LimitMiB) * MiB
+	dir, root, err := migrationRoot(s)
 	if err != nil {
 		return err
 	}
-	dst := filepath.Join(source.dir, upgradeDir)
-	active := filepath.Join(dst, "wrtflow")
-	existing, err := os.Lstat(dst)
-	switch {
-	case os.IsNotExist(err):
-		// A directory created by a fresh installation uses the configured path
-		// directly. Only an actual v1 installation requires an upgrade transaction.
-		legacy := false
-		for i := len(files) - 1; i >= 0; i-- {
-			a, e := readArchive(files[i])
-			if e == nil {
-				legacy = a.Version == 1
-				break
+	defer dir.Close()
+	if _, err = migrationDir(d.state.dir); err != nil {
+		return err
+	}
+	proofPath := filepath.Join(d.state.dir, "migration-"+migrationHash([]byte(s.dir))+".json")
+	proof, err := readMigrationProof(proofPath)
+	if err != nil {
+		return err
+	}
+	dst := filepath.Join(root, upgradeDir)
+	// A consumed journal may be larger than a subsequently reduced quota.
+	// Its identity still needs to be checked even though it will not be replayed.
+	pending, err := migrationJournal(root, 4096*MiB)
+	if err != nil {
+		return err
+	}
+	files, err := s.files()
+	if err != nil {
+		return err
+	}
+	_, err = os.Lstat(dst)
+	if os.IsNotExist(err) {
+		if proof.Committed {
+			return errMigrationReceipt
+		}
+		if proof.ID != "" {
+			if err = cleanupUpgrade(root, proof.ID); err != nil {
+				return err
 			}
 		}
-		if !legacy {
-			d.prepared = true
-			return nil
+		// A restore supersedes all old segments. Otherwise classify the entire
+		// directory before allowing in-place compaction or quota eviction.
+		if pending == "" {
+			legacy := false
+			for _, f := range files {
+				a, e := readArchive(f)
+				if e != nil {
+					return fmt.Errorf("migration_archive: %w", e)
+				}
+				legacy = legacy || a.Version == 1
+			}
+			if !legacy {
+				d.r.SetSignals("migration", nil)
+				d.prepared = true
+				return nil
+			}
 		}
-		if err = source.seedUpgrade(dst, files); err != nil {
+		proof, err = s.seedUpgrade(root, proofPath, files, pending, d.r.now().Unix())
+		if err != nil {
 			return err
 		}
-	case err != nil:
+	} else if err != nil {
 		return err
-	case !existing.IsDir():
-		return errors.New("invalid_migration_path")
 	}
-	st, err := os.Lstat(active)
-	if err != nil || !st.IsDir() {
-		return errors.New("invalid_migration_directory")
+	if _, err = migrationDir(dst); err != nil {
+		return err
+	}
+	active := filepath.Join(dst, "wrtflow")
+	st, err := migrationDir(active)
+	if err != nil {
+		return err
 	}
 	var origin archiveOrigin
-	data, err := readPrivate(filepath.Join(dst, "origin.json"), 1024)
-	if err != nil || decodeArgs(data, &origin) != nil || origin.Version != 1 || len(origin.Source) != 64 {
-		return errors.New("invalid_migration_receipt")
+	data, err := readPrivate(filepath.Join(dst, "origin.json"), 2048)
+	if err != nil || migrationHash(data) != proof.Receipt || decodeArgs(data, &origin) != nil || origin.Version != 2 || origin.ID != proof.ID ||
+		!origin.Source.valid() || !origin.Seed.valid() || origin.Journal != "" && !validMigrationHash(origin.Journal) ||
+		origin.Journal == "" && (origin.Seed != origin.Source || origin.Source.Count == 0) {
+		return errMigrationReceipt
+	}
+	if pending != "" && pending != origin.Journal {
+		return errors.New("migration_journal_changed")
+	}
+	marker, err := readPrivate(filepath.Join(active, ".migration-id"), 64)
+	if err != nil || string(marker) != proof.ID {
+		return errMigrationReceipt
+	}
+	next := s.stageStore(filepath.Join(s.dir, upgradeDir, "wrtflow"))
+	next.identity = st
+	next.limit = s.limit
+	current, err := next.files()
+	if err != nil {
+		return err
+	}
+	// Once committed the active history evolves independently through saves,
+	// compaction and restores. Only a pending publication must match exactly.
+	if !proof.Committed {
+		actual, e := legacyStamp(current)
+		if e != nil || actual != origin.Seed {
+			return errMigrationReceipt
+		}
+		if err = dir.Sync(); err != nil {
+			return err
+		}
+		proof.Committed = true
+		if err = proof.save(proofPath); err != nil {
+			return err
+		}
+	} else if _, e := os.Lstat(filepath.Join(active, journal)); os.IsNotExist(e) {
+		if len(current) == 0 && origin.Seed.Count != 0 {
+			return errMigrationReceipt
+		}
+		for _, file := range current {
+			if _, e = readArchive(file); e != nil {
+				return fmt.Errorf("migration_active: %w", e)
+			}
+		}
+	} else if e != nil {
+		return e
 	}
 	stamp, err := legacyStamp(files)
 	if err != nil {
 		return err
 	}
-	next := &Store{dir: active, identity: st, mountPoint: source.expectedMount(), mountID: source.mountID, limit: source.limit}
+	if err = s.check(); err != nil {
+		return err
+	}
 	if err = next.check(); err != nil {
 		return err
 	}
 	d.store = next
 	d.prepared = true
 	d.mu.Lock()
-	d.status.Path = active
+	d.status.Path = next.dir
 	d.status.LegacyBytes = stamp.Bytes
-	d.status.LegacyChanged = origin.Source != stamp.Source
+	d.status.LegacyChanged = origin.Source != stamp
 	d.mu.Unlock()
-	if origin.Source != stamp.Source {
+	if origin.Source != stamp {
 		d.r.Emit("system.migration", "", "旧版历史在升级后有变化，已分开保留，请核对回滚时段", "warning")
 		d.r.SetSignals("migration", map[string]float64{"diverged": 1})
 	} else {
@@ -104,69 +323,193 @@ func (d *diskWorker) prepare() error {
 	return nil
 }
 
-// Both versions always replace entire segments with rename. Hard links keep
-// old bytes intact when a new segment is installed, at low flash write cost.
-func (s *Store) seedUpgrade(dst string, files []segment) error {
-	original, err := legacyStamp(files)
+func migrationCopy(from, to string, limit int64) error {
+	out, err := os.OpenFile(to, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err != nil {
 		return err
 	}
-	staging, err := os.MkdirTemp(s.dir, ".upgrade-")
+	return copyDurable(from, out, limit)
+}
+
+func (s *Store) seedUpgrade(root, proofPath string, files []segment, pending string, now int64) (migrationProof, error) {
+	var p migrationProof
+	source, err := legacyStamp(files)
 	if err != nil {
-		return err
+		return p, err
 	}
+	var token [32]byte
+	if _, err = rand.Read(token[:]); err != nil {
+		return p, err
+	}
+	p.ID = hex.EncodeToString(token[:])
+	if err = p.save(proofPath); err != nil {
+		return p, err
+	}
+	name := ".upgrade-" + p.ID
+	staging := filepath.Join(root, name)
+	if err = os.Mkdir(staging, 0700); err != nil {
+		return p, err
+	}
+	published := false
 	defer func() {
-		if s.check() == nil {
-			_ = os.RemoveAll(staging)
+		if !published && s.check() == nil {
+			_ = cleanupUpgrade(root, p.ID)
 		}
 	}()
 	active := filepath.Join(staging, "wrtflow")
 	if err = os.Mkdir(active, 0700); err != nil {
-		return err
+		return p, err
 	}
-	copyMode := false
-	for _, f := range files {
-		to := filepath.Join(active, filepath.Base(f.path))
-		if !copyMode && os.Link(f.path, to) == nil {
-			continue
-		}
-		if !copyMode {
-			if err = freeSpace(s.dir, s.usage); err != nil {
-				return err
-			}
-			copyMode = true
-		}
-		out, e := os.OpenFile(to, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
-		if e != nil {
-			return e
-		}
-		if e = copyDurable(f.path, out, 17*MiB); e != nil {
-			return e
-		}
-	}
-	if err = syncDirectory(active); err != nil {
-		return err
-	}
-	receipt, err := json.Marshal(original)
+	seed := s.stageStore(filepath.Join(s.dir, name, "wrtflow"))
+	seed.limit = s.limit
+	seed.identity, err = migrationDir(active)
 	if err != nil {
-		return err
+		return p, err
+	}
+	if err = seed.check(); err != nil {
+		return p, err
+	}
+	if pending != "" {
+		// Replay into the empty seed. Never install or unlink a transaction
+		// against the rollback directory.
+		path := filepath.Join(staging, journal)
+		maxSize := s.limit + s.limit/4096*20 + 40
+		fi, e := os.Lstat(filepath.Join(root, journal))
+		if e != nil {
+			return p, e
+		}
+		if fi.Size() > maxSize {
+			return p, invalidBackup
+		}
+		if err = freeSpace(root, fi.Size()); err != nil {
+			return p, err
+		}
+		if err = migrationCopy(filepath.Join(root, journal), path, maxSize); err != nil {
+			return p, err
+		}
+		if sum, e := migrationDigest(path, maxSize); e != nil || sum != pending {
+			return p, errMigrationSource
+		}
+		if err = seed.unpack(path, seed.dir, now); err != nil {
+			return p, err
+		}
+		if err = os.Remove(path); err != nil {
+			return p, err
+		}
+	} else {
+		if err = freeSpace(root, source.Bytes); err != nil {
+			return p, err
+		}
+		for _, f := range files {
+			base := filepath.Base(f.path)
+			if err = migrationCopy(filepath.Join(root, base), filepath.Join(active, base), 17*MiB); err != nil {
+				return p, err
+			}
+		}
+	}
+	copied, err := seed.files()
+	if err != nil {
+		return p, err
+	}
+	manifest, err := legacyStamp(copied)
+	if err != nil {
+		return p, err
+	}
+	if pending == "" && manifest != source {
+		return p, errMigrationSource
+	}
+	// Validate the bytes actually copied, independently of the initial scan.
+	if pending == "" {
+		for _, file := range copied {
+			if _, e := readArchive(file); e != nil {
+				return p, e
+			}
+		}
+	}
+	if err = writePrivate(filepath.Join(active, ".migration-id"), []byte(p.ID)); err != nil {
+		return p, err
+	}
+	origin := archiveOrigin{2, p.ID, source, pending, manifest}
+	receipt, err := json.Marshal(origin)
+	if err != nil {
+		return p, err
 	}
 	if err = writePrivate(filepath.Join(staging, "origin.json"), receipt); err != nil {
-		return err
+		return p, err
 	}
-	if err = s.check(); err != nil {
-		return err
+	p.Receipt = migrationHash(receipt)
+	if err = p.save(proofPath); err != nil {
+		return p, err
 	}
 	current, err := s.files()
 	if err != nil {
-		return err
+		return p, err
 	}
 	check, err := legacyStamp(current)
-	if err != nil || check != original {
-		return errors.New("legacy_history_changed")
+	if err != nil || check != source {
+		return p, errMigrationSource
+	}
+	if hash, e := migrationJournal(root, s.limit); e != nil || hash != pending {
+		return p, errMigrationSource
+	}
+	if err = seed.check(); err != nil {
+		return p, err
+	}
+	dst := filepath.Join(root, upgradeDir)
+	if _, e := os.Lstat(dst); !os.IsNotExist(e) {
+		return p, errMigrationPath
 	}
 	if err = os.Rename(staging, dst); err != nil {
+		return p, err
+	}
+	published = true
+	return p, nil
+}
+
+// Only the private transaction nonce authorizes cleanup. Never recurse into
+// unknown entries or infer ownership solely from a filename prefix.
+func cleanupUpgrade(root, id string) error {
+	if !validMigrationHash(id) {
+		return errMigrationReceipt
+	}
+	staging := filepath.Join(root, ".upgrade-"+id)
+	if _, err := os.Lstat(staging); os.IsNotExist(err) {
+		return nil
+	}
+	if _, err := migrationDir(staging); err != nil {
 		return err
 	}
-	return syncDirectory(s.dir)
+	active := filepath.Join(staging, "wrtflow")
+	var remove []string
+	for _, path := range []string{active, staging} {
+		if _, err := os.Lstat(path); os.IsNotExist(err) && path == active {
+			continue
+		}
+		if _, err := migrationDir(path); err != nil {
+			return err
+		}
+		entries, err := os.ReadDir(path)
+		if err != nil {
+			return err
+		}
+		for _, e := range entries {
+			n := e.Name()
+			if path == staging && n == "wrtflow" {
+				continue
+			}
+			ok := migrationScratch.MatchString(n) || path == active && (segmentName.MatchString(n) || n == ".migration-id") || path == staging && (n == journal || n == "origin.json")
+			info, err := e.Info()
+			if !ok || err != nil || !info.Mode().IsRegular() || !migrationOwned(info) {
+				return errMigrationPath
+			}
+			remove = append(remove, filepath.Join(path, n))
+		}
+		remove = append(remove, path)
+	}
+	for _, path := range remove {
+		if err := os.Remove(path); err != nil {
+			return err
+		}
+	}
+	return syncDirectory(root)
 }
