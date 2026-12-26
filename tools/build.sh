@@ -1,6 +1,8 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")/.."
+umask 022
+export GOENV=off GOWORK=off GOFLAGS= GOAMD64=v1 GOARM64=v8.0
 mkdir -p build
 rm -f build/arch
 case "${ARCH:-aarch64_generic}" in
