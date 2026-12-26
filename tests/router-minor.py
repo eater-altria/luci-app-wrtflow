@@ -11,6 +11,10 @@ life = runpy.run_path(str(Path(__file__).with_name('router-lifecycle.py')))
 inputs = runpy.run_path(str(life['ROOT'] / 'tools/router-inputs.py'))
 V1, R1, R2 = '1.1.0-r3', '2.0.0-r1', '2.0.0-r2'
 MAC = '02:34:00:00:00:01'
+IP = '192.0.2.34'
+LEASE = f"echo '0 {MAC} {IP} minor-test *' >> /tmp/dhcp.leases"
+REMOVE_LEASE = f"sed -i '/ {MAC} /d' /tmp/dhcp.leases"
+STATE = '/etc/wrtflow.d/state'
 PROFILE = {'name': 'J34', 'note': 'r1 retained', 'pinned': True}
 
 
@@ -142,6 +146,56 @@ def profile(g):
     return next((d for d in g.api('devices.list')['devices'] if d['key'] == 'd:' + MAC), None)
 
 
+def address(device):
+    return next((row for row in device.get('addresses') or [] if row['ip'] == IP), {})
+
+
+def check_private_state(g):
+    damaged = g.shell(f'cd {STATE} || exit 1; for f in *.damaged; do '
+                      'if test -e "$f"; then echo damaged; fi; done')
+    assert not damaged, 'damaged private state'
+    for event in g.api('events.list')['events']:
+        if event['kind'] == 'system.storage':
+            assert event['level'] == 'info', 'system.storage reported a storage problem'
+
+
+def snapshot_digests(g):
+    # A pre-existing extension for another device is not proof of this write.
+    text = g.shell(f'cd {STATE} || exit 1; for f in devices.state.gz devices-extra.state.gz; do '
+                   'if test -s "$f"; then sha256sum "$f" || exit 1; else echo missing; fi; done')
+    rows = text.splitlines()
+    assert len(rows) == 2, 'invalid snapshot inventory'
+    return tuple(row.split()[0] for row in rows)
+
+
+def save_evidence(g, previous):
+    # The passive lease must be observed twice. It proves address continuity,
+    # not reachability. Remove it before downgrade so r1 cannot rediscover it.
+    before = snapshot_digests(g)
+    start = int(g.shell('date +%s'))
+    g.shell(LEASE)
+    try:
+        for _ in range(45):
+            device = profile(g)
+            assert device and PROFILE.items() <= device['profile'].items(), 'profile lost'
+            row = address(device)
+            at = row.get('at')
+            if (type(at) is int and type(row.get('since')) is int and
+                    row['since'] == previous < at and at >= start):
+                break
+            time.sleep(1)
+        else:
+            raise AssertionError('no continuous r2 address evidence')
+    finally:
+        g.shell(REMOVE_LEASE)
+    # The gateway synchronously checkpoints devices after a successful write.
+    g.api('devices.update', {'keys': [device['key']], 'profile': PROFILE.copy()}, True)
+    after = snapshot_digests(g)
+    assert all(len(new) == 64 and new != old for old, new in zip(before, after)), 'unchanged r2 private snapshot'
+    print('PASS r2 continuous address checkpoint', previous, at, flush=True)
+    return at
+
+
 def active_uci(g):
     # A locally edited /etc/config/wrtflow may coexist with wrtflow.apk-new.
     # Only the exported active package is authoritative.
@@ -171,7 +225,7 @@ def exercise(g):
         raise AssertionError('empty legacy history')
 
     # Seed a passive device inside the disposable guest, without network traffic.
-    g.shell(f"echo '0 {MAC} 192.0.2.34 minor-test *' >> /tmp/dhcp.leases")
+    g.shell(LEASE)
     windows = [old]
     for index, version in enumerate((R1, R2, R1)):
         pid = replace(g, version, pid)
@@ -185,13 +239,24 @@ def exercise(g):
                 time.sleep(1)
             assert device, 'lease not discovered'
             g.api('devices.update', {'keys': [device['key']], 'profile': PROFILE}, True)
-            g.shell(f"sed -i '/ {MAC} /d' /tmp/dhcp.leases")
+            g.shell(REMOVE_LEASE)
             g.api('config.set', {'module': 'system', 'config': SYSTEM.copy()}, True)
         assert g.effective() == '/usr/lib/wrtflow/.wrtflow-v2/wrtflow'
         fresh = sample(g, version == R2)
         verify_system(g.api('system.status'))
+        check_private_state(g)
         device = profile(g)
         assert device and PROFILE.items() <= device['profile'].items(), 'profile lost'
+        if index == 0:
+            first = device['first']
+            observed = address(device).get('at')
+            assert type(first) is int and type(observed) is int and 0 < first <= observed, 'initial address missing'
+        else:
+            assert device['first'] == first, 'device discovery time changed'
+            assert address(device).get('at') == observed, 'saved address lost'
+            if version == R2:
+                observed = save_evidence(g, observed)
+                check_private_state(g)
         assert active_uci(g) == uci, 'UCI changed'
         assert life['v1_hashes'](g) == original
         for window in windows:

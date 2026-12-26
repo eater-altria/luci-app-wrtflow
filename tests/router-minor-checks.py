@@ -26,6 +26,18 @@ class Minor(unittest.TestCase):
             check(data, False)
 
     def test_online_chain(self):
+        self.online_chain()
+
+    def test_rollback_controls(self):
+        for fault, message in [('no repeat', 'continuous'), ('stale', 'continuous'),
+                               ('no save', 'snapshot'), ('stale extra', 'snapshot'), ('damaged', 'damaged'),
+                               ('warning', 'system.storage'), ('missing profile', 'profile lost'),
+                               ('old address', 'address'), ('policy', 'interval'),
+                               ('uci', 'UCI changed'), ('history', 'bytes changed')]:
+            with self.subTest(fault=fault), patch('time.sleep'), self.assertRaisesRegex(AssertionError, message):
+                self.online_chain(fault)
+
+    def online_chain(self, fault=None):
         g = Mock()
         g.install.return_value = 10
         g.json.return_value = dict(first=10, last=20, covered=10, total={'down': 1, 'up': 0})
@@ -33,17 +45,33 @@ class Minor(unittest.TestCase):
         g.expected = {minor['V1']: 'a'*64}
         g.running.side_effect = [11, 12, 13]
         windows = []
+        lease = False
 
         def query(start, end):
             if end == 20 + len(windows)*10 + 10:
                 windows.append((start, end))
-            return dict(covered=end-start, total={'down': start//10, 'up': 0})
+            lost = fault == 'history' and len(windows) == 3 and end == 40
+            return dict(covered=end-start, total={'down': 0 if lost else start//10, 'up': 0})
 
         def api(method, *args):
             if method == 'devices.list':
-                return {'devices': [{'key': 'd:'+minor['MAC'], 'profile': minor['PROFILE']}]}
+                if fault == 'missing profile' and len(windows) == 3:
+                    return {'devices': []}
+                addr = dict(ip='192.0.2.34', at=22)
+                if len(windows) == 2 and lease and fault != 'no repeat':
+                    addr.update(since=22, at=28 if fault == 'stale' else 42)
+                if len(windows) == 3 and fault != 'old address':
+                    addr['at'] = 42
+                return {'devices': [{'key': 'd:'+minor['MAC'], 'profile': minor['PROFILE'],
+                                    'first': 22, 'addresses': [addr]}]}
+            if method == 'events.list':
+                events = [dict(kind='system.storage', level='info', key='save')]
+                if fault == 'warning' and len(windows) == 3:
+                    events.append(dict(kind='system.storage', level='warning', key='devices'))
+                return {'events': events}
             if method == 'system.status':
-                return dict(last=30+10*len(windows), profile='lite', interval=2, saveMinutes=10)
+                interval = 5 if fault == 'policy' and len(windows) == 3 else 2
+                return dict(last=30+10*len(windows), profile='lite', interval=interval, saveMinutes=10)
             if method == 'traffic.diagnostics':
                 wan = dict(seconds=10, down=2+len(windows), up=0)
                 data = dict(difference=dict(seconds=10), meters={'wan': wan})
@@ -54,10 +82,22 @@ class Minor(unittest.TestCase):
         g.api.side_effect = api
         g.query.side_effect = query
         def shell(cmd):
+            nonlocal lease
+            if cmd == minor['LEASE']:
+                lease = True
+            if cmd == minor['REMOVE_LEASE']:
+                lease = False
             if 'sha256sum /tmp/old.apk' in cmd:
                 return 'a'*64 + '  /tmp/old.apk'
             if cmd.endswith('uci export wrtflow | sha256sum'):
-                return 'b'*64 + '  -'
+                return ('c' if fault == 'uci' and len(windows) == 3 else 'b')*64 + '  -'
+            if '.damaged' in cmd:
+                return 'devices.state.gz.damaged' if fault == 'damaged' and len(windows) == 3 else ''
+            if 'devices-extra.state.gz' in cmd:
+                saved = sum(c.args[0] == 'devices.update' for c in g.api.call_args_list) == 2
+                base = 'd' if saved else 'c'
+                extra = 'e' if fault == 'stale extra' or not saved else 'f'
+                return base*64 + '\n' + ('missing' if fault == 'no save' else extra*64)
             self.assertNotIn('.apk-new', cmd)
             return str(20+10*len(windows)) if cmd == 'date +%s' else 'h-original'
 
@@ -71,6 +111,10 @@ class Minor(unittest.TestCase):
                          [(20, 30), (10, 20), (30, 40), (10, 20), (20, 30),
                           (40, 50), (10, 20), (20, 30), (30, 40)])
         g.uninstall.assert_not_called()
+        self.assertFalse(lease)
+        updates = [c.args for c in g.api.call_args_list if c.args[0] == 'devices.update']
+        self.assertEqual(updates, [('devices.update', {'keys': ['d:'+minor['MAC']],
+                                                      'profile': minor['PROFILE']}, True)] * 2)
         self.assertEqual(sum(call.args[0].endswith('uci export wrtflow | sha256sum')
                              for call in g.shell.call_args_list), 4)
 
