@@ -31,6 +31,7 @@ const s = {
   paused: false
 }
 let data = null,
+  displayedRange,
   controller,
   timer,
   received = 0,
@@ -115,10 +116,11 @@ function ctx() {
   const now = currentTime()
   const [start, end] = datesFor(s.range, now, s.custom)
   const page = s.page
+  const history = s.view === 'devices' && data?.target === s.target ? data : null
   return {
     now,
-    from: start < 0 ? now + start : start,
-    to: end || now,
+    from: history?.from ?? (start < 0 ? now + start : start),
+    to: history?.to ?? (end || now),
     zone,
     target: s.target,
     privacy: s.privacy,
@@ -129,6 +131,14 @@ function ctx() {
     },
     toast: (text) => {
       if (page === s.page) toast(text)
+    },
+    invalidateHistory() {
+      if (page !== s.page || s.view !== 'devices') return
+      $('download').close()
+      exportData = exportSvg = null
+      // Never join the extension refresh queue from one of its own callbacks.
+      const frozen = s.paused && displayedRange === s.range && data ? [data.from, data.to] : null
+      void load(true, false, frozen)
     },
     updateDevices({ names, visible, pinned }) {
       if (page !== s.page || s.view !== 'devices') return
@@ -196,7 +206,7 @@ function schedule() {
   timer = setTimeout(() => load(false), period)
 }
 
-async function load(interactive = true, rangeChanged = false) {
+async function load(interactive = true, rangeChanged = false, frozen = null) {
   if (failure === 'session') return
   clearTimeout(timer)
   controller?.abort()
@@ -227,7 +237,7 @@ async function load(interactive = true, rangeChanged = false) {
         })
       : null
   const timeout = setTimeout(() => request.abort(), 9000)
-  const [from, to] = datesFor(s.range, currentTime(), s.custom)
+  const [from, to] = frozen ?? datesFor(s.range, currentTime(), s.custom)
   const params = new URLSearchParams({ from, to, target: s.target })
   const path = location.pathname.replace(/\/+$/, '') + '/data?' + params.toString()
   if (interactive) {
@@ -254,6 +264,7 @@ async function load(interactive = true, rangeChanged = false) {
       throw new Error('network')
     if (request !== controller) return
     data = next
+    displayedRange = s.range
     received = Date.now()
     failure = false
     container.hidden = false
