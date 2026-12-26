@@ -67,7 +67,7 @@ func (b *deviceBook) read(ctx context.Context, r *Runtime, op string, raw json.R
 	b.Lock()
 	var v deviceView
 	owners := map[string]string{}
-
+	ipOwners := map[string]string{}
 	var connections []string
 	if b.hints.connections && now-b.hints.at <= 45 {
 		connections = []string{}
@@ -75,6 +75,16 @@ func (b *deviceBook) read(ctx context.Context, r *Runtime, op string, raw json.R
 	for _, x := range b.views(now, true) {
 		for _, k := range x.Members {
 			owners[k] = x.Key
+		}
+		for _, addr := range x.Addresses {
+			if addr.At < a.From || addr.At > a.To {
+				continue
+			}
+			if owner, ok := ipOwners[addr.IP]; ok && owner != x.Key {
+				ipOwners[addr.IP] = ""
+			} else {
+				ipOwners[addr.IP] = x.Key
+			}
 		}
 		if slices.Contains(x.Members, a.Key) {
 			v = x
@@ -93,6 +103,13 @@ func (b *deviceBook) read(ctx context.Context, r *Runtime, op string, raw json.R
 	y, m, d := t.Date()
 	weekStart := d - (int(t.Weekday())+6)%7
 	starts := map[string]int64{"today": deviceCivilStart(y, m, d, zone), "week": deviceCivilStart(y, m, weekStart, zone), "month": deviceCivilStart(y, m, 1, zone), "history": 0}
+	addresses := map[string][]int64{}
+	for _, addr := range v.Addresses {
+		if ipOwners[addr.IP] == v.Key && addr.At >= a.From && addr.At <= a.To {
+			addresses[addr.IP] = append(addresses[addr.IP], addr.At)
+		}
+	}
+	evidence := map[string]int64{}
 	h := r.History()
 	periods := map[string]*devicePeriod{"current": {}, "selected": {}}
 	for k := range starts {
@@ -103,7 +120,29 @@ func (b *deviceBook) read(ctx context.Context, r *Runtime, op string, raw json.R
 	bins := make([]devicePeriod, (a.To-a.From+step-1)/step)
 	sel := periods["selected"]
 	h.visit(0, max(now, a.To), func(f Frame) {
-		if ctx.Err() != nil || !f.Clients {
+		if ctx.Err() != nil {
+			return
+		}
+		// WAN and hairpin service meters can have coverage without client counters.
+		if len(addresses) > 0 && f.Start < a.To && f.End > a.From {
+			for _, val := range f.Values {
+				prefix, k, ok := strings.Cut(val.Key, ":")
+				if !ok || (prefix != "s" && prefix != "hairpin") {
+					continue
+				}
+				// proto:external:port:ip, preserving colons in an IPv6 address.
+				_, rest, _ := strings.Cut(k, ":")
+				_, rest, _ = strings.Cut(rest, ":")
+				_, ip, _ := strings.Cut(rest, ":")
+				for _, at := range addresses[ip] {
+					if at > f.Start && at <= f.End && (at < a.To || at == f.End) {
+						key := "s:" + k
+						evidence[key] = max(evidence[key], at)
+					}
+				}
+			}
+		}
+		if !f.Clients {
 			return
 		}
 		lo, hi := max(a.From, f.Start), min(a.To, f.End)
@@ -204,7 +243,7 @@ func (b *deviceBook) read(ctx context.Context, r *Runtime, op string, raw json.R
 			series[i] = &rate
 		}
 	}
-	return map[string]any{"device": v, "periods": periods, "series": series, "connections": connections}, nil
+	return map[string]any{"serviceEvidence": evidence, "device": v, "periods": periods, "series": series, "connections": connections}, nil
 }
 
 // Walk offset intervals in UTC order. time.Date in the local zone can choose

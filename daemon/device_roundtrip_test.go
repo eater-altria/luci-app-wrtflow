@@ -56,3 +56,28 @@ func TestDeviceCalendarBoundary(t *testing.T) {
 		}
 	}
 }
+func TestDeviceServiceEvidence(t *testing.T) {
+	r, b, h := deviceFixture()
+	const ip = "192.168.50.2"
+	const key = "s:tcp:443:443:" + ip
+	s := deviceTick(105, Value{deviceA, Bytes{1, 0}})
+	s.Entities = map[string]Entity{deviceA: {IP: ip}}
+	b.sample(r, s)
+	h.tiers[2] = []Frame{{Start: 95, End: 100, Values: []Value{{key, Bytes{5, 0}}}}, {Start: 100, End: 105, Values: []Value{{"hairpin:" + key[2:], Bytes{5, 0}}}}}
+	check := func(from, to int64, want int64) {
+		raw, _ := json.Marshal(map[string]any{"key": deviceA, "from": from, "to": to, "zone": "UTC"})
+		result, e := b.read(context.Background(), r, "detail", raw)
+		if e != nil {
+			t.Fatal(e)
+		}
+		if values, ok := result.(map[string]any)["serviceEvidence"].(map[string]int64); !ok || values[key] != want {
+			t.Errorf("from=%d got=%v want=%d", from, values, want)
+		}
+	}
+	check(95, 100, 0)
+	check(100, 105, 105)
+	s = deviceTick(110, Value{deviceB, Bytes{1, 0}})
+	s.Entities = map[string]Entity{deviceB: {IP: ip}}
+	b.sample(r, s)
+	check(95, 110, 0)
+}

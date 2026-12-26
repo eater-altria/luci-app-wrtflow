@@ -164,6 +164,21 @@ test('devices shell integration', async (t) => {
         })
         await mount()
       })
+    await t.test('service evidence separates WAN and hairpin', async () => {
+      await relatedFixture()
+      const text = await page.locator('.dv-related').textContent()
+      assert.match(text, /PRIVATE_HTTPS/)
+      assert.match(text, /回流.*10 B/)
+      assert.doesNotMatch(text, /777 B|STALE_HTTP/)
+    })
+    await t.test('current group alert is distinct and deduplicated', async () => {
+      await relatedFixture()
+      assert.ok(await page.evaluate(() => requests.includes('g:home')))
+      const text = await page.locator('.dv-related').textContent()
+      assert.match(text, /当前分组/)
+      assert.equal(text.split('GROUP_ALERT').length, 2)
+      assert.equal(text.split('PRIVATE_ALERT').length, 3)
+    })
     await t.test('privacy revocation clears sensitive state before IO and blocks submission', async () => {
       await relatedFixture()
       const state = await page.evaluate(async () => {

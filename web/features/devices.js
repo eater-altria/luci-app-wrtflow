@@ -135,6 +135,72 @@ ${
 }
 `
 }
+function serviceRows(services, evidence) {
+  if (!Array.isArray(services)) return '<p>服务统计不可用</p>'
+  if (!services.length) return ''
+  const rows = []
+  for (const s of services) {
+    if (
+      typeof s?.key !== 'string' ||
+      !s.key.startsWith('s:') ||
+      typeof s.ip !== 'string' ||
+      !s.key.endsWith(':' + s.ip) ||
+      !Number.isSafeInteger(evidence?.[s.key])
+    )
+      continue
+    const usage = (seconds, down, up) =>
+      Number.isFinite(seconds) &&
+      seconds > 0 &&
+      Number.isFinite(down) &&
+      Number.isFinite(up) &&
+      down >= 0 &&
+      up >= 0
+        ? format(down + up) + '（覆盖 ' + duration(seconds) + '）'
+        : '无覆盖'
+    const title = [s.name || s.ip, s.proto, s.port].join(' · ')
+    rows.push(
+      line(title, '地址观测 ' + when(evidence[s.key])) +
+        line('WAN', usage(s.seconds, s.down, s.up)) +
+        line('回流', usage(s.hairpinSeconds, s.hairpinDown, s.hairpinUp))
+    )
+  }
+  return rows.length
+    ? '<p>按地址观测匹配。以下为服务全时段流量，无法确认全部属于该设备。</p>' + rows.join('')
+    : '<p>缺少同时段的唯一地址证据，无法确认服务归属。</p>'
+}
+
+function alertRows(results, keys, group) {
+  const seen = new Set(),
+    alerts = []
+  let partial = false
+  for (const [i, result] of results.entries()) {
+    const entries = result.value?.alerts
+    if (!Array.isArray(entries)) {
+      partial = true
+      continue
+    }
+    for (const x of entries) {
+      if (x?.key !== keys[i] || !Number.isSafeInteger(x.at) || typeof x.message !== 'string') continue
+      const id = JSON.stringify([x.key, x.at, x.id || x.message, x.kind])
+      if (seen.has(id)) continue
+      seen.add(id)
+      alerts.push(x)
+    }
+  }
+  return (
+    alerts
+      .sort((a, b) => b.at - a.at)
+      .slice(0, 50)
+      .map((x) =>
+        line(
+          (x.key === group ? '当前分组 ' + group.slice(2) : '设备 ' + x.key.slice(2)) + ' · ' + when(x.at),
+          x.message
+        )
+      )
+      .join('') + (partial ? '<p>部分告警不可用</p>' : '')
+  )
+}
+
 export function mount(root, ctx) {
   const detail = keyOK(ctx.target)
   let writable,
@@ -286,36 +352,23 @@ export function mount(root, ctx) {
       status.textContent = ''
       if (writable) syncEditor(d)
       if (ctx.privacy) return
-      const results = await Promise.allSettled([
-        ...[...d.members].map((key) => Promise.resolve().then(() => ctx.read('alerts.history', { key }))),
-        Promise.resolve().then(() => ctx.read('traffic.services', { from, to }))
-      ])
+      const group = d.group ? 'g:' + d.group : ''
+      const keys = [...new Set(group ? [...d.members, group] : d.members)]
+      const jobs = [
+        () => ctx.read('traffic.services', { from, to }),
+        ...keys.map((key) => () => ctx.read('alerts.history', { key }))
+      ]
+      const results = []
+      for (let i = 0; i < jobs.length; i += 2) {
+        if (stale()) return
+        results.push(...(await Promise.allSettled(jobs.slice(i, i + 2).map(async (fn) => fn()))))
+      }
       if (stale()) return
-      const services = results.pop().value?.services
-      const alerts = results
-        .flatMap((x) => x.value?.alerts || [])
-        .filter((x) => d.members.includes(x.key))
-        .sort((a, b) => b.at - a.at)
+      const services = results.shift().value?.services
       replace(
         related,
-        section(
-          '关联告警',
-          alerts
-            .slice(0, 50)
-            .map((x) => line(when(x.at), x.message))
-            .join('') +
-            (results.some((x) => !Array.isArray(x.value?.alerts)) ? '<p>部分告警不可用</p>' : '')
-        ) +
-          section(
-            '所选时段服务',
-            Array.isArray(services)
-              ? services
-                  .filter((x) => d.members.includes(x.key))
-                  .slice(0, 50)
-                  .map((x) => line([x.name || x.ip, x.proto, x.port].join(' · '), format(x.down + x.up)))
-                  .join('')
-              : '<p>服务统计不可用</p>'
-          )
+        section('关联告警', alertRows(results, keys, group)) +
+          section('所选时段服务', serviceRows(services, data.serviceEvidence))
       )
     } catch {
       if (!stale()) status.innerHTML = '读取失败，当前数据可能已过期。 <button data-retry>重试</button>'
