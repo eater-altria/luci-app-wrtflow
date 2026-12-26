@@ -38,7 +38,7 @@ type deviceClock struct {
 	Online     int64              `json:"online"`
 	Known      int64              `json:"known"`
 	Continuous int64              `json:"continuous"`
-	Timeline   []deviceTransition `json:"timeline"`
+	Timeline   []deviceTransition `json:"timeline,omitempty"`
 }
 type deviceRecord struct {
 	Profile      deviceProfile
@@ -46,6 +46,7 @@ type deviceRecord struct {
 	First, Last  int64
 	Addresses    []deviceAddress
 	Clock        deviceClock
+	Union        *deviceClock `json:"union,omitempty"`
 	state        string
 	active       int64
 }
@@ -93,18 +94,36 @@ func deviceValid(p deviceProfile) bool {
 	icons := []string{"", "smartphone", "tablet", "monitor", "laptop", "router", "tv", "server", "cctv", "speaker", "box", "watch", "printer", "lightbulb", "gamepad-2"}
 	return slices.Contains(icons, p.Kind) && slices.Contains(icons, p.Icon)
 }
+func (c deviceClock) clone() *deviceClock {
+	c.Timeline = slices.Clone(c.Timeline)
+	return &c
+}
+func (c *deviceClock) valid(last int64) bool {
+	if len(c.Timeline) > 16 || c.Online < 0 || c.Known < c.Online || c.Known > last+31536000000 || c.Continuous < 0 || c.Continuous > c.Online {
+		return false
+	}
+	for _, t := range c.Timeline {
+		if t.At <= 0 || t.At > 253402300799 || !slices.Contains([]string{"online", "offline", "unknown"}, t.State) {
+			return false
+		}
+	}
+	return true
+}
 func (b *deviceBook) snapshot() any {
 	b.Lock()
 	out := map[string]deviceRecord{}
 	for k, d := range b.records {
 		v := *d
+		if d.Union != nil {
+			v.Union = d.Union.clone()
+		}
 		v.Clock.Timeline = slices.Clone(d.Clock.Timeline)
 		v.Addresses = slices.Clone(d.Addresses)
 		out[k] = v
 	}
 	b.Unlock()
 	// Trim only the copy. Even full profiles fit with four addresses and eight transitions.
-	if len(out) > 384 {
+	if len(out) > 256 {
 		for _, limit := range []int{12, 8, 4} {
 			raw, _ := json.Marshal(out)
 			if len(raw) <= 1<<20 {
@@ -112,6 +131,10 @@ func (b *deviceBook) snapshot() any {
 			}
 			for k, d := range out {
 				d.Clock.Timeline = d.Clock.Timeline[max(0, len(d.Clock.Timeline)-limit):]
+				if d.Union != nil {
+					u := d.Union
+					u.Timeline = u.Timeline[max(0, len(u.Timeline)-limit):]
+				}
 				d.Addresses = d.Addresses[max(0, len(d.Addresses)-limit/2):]
 				out[k] = d
 			}
@@ -126,7 +149,7 @@ func (b *deviceBook) restore(raw json.RawMessage) error {
 	}
 	counts := map[string]int{}
 	for k, d := range m {
-		if !deviceKey(k) || d == nil || !deviceValid(d.Profile) || !deviceText(d.Host, 96) || d.First <= 0 || d.Last < d.First || d.Last > 253402300799 || len(d.Addresses) > 8 || len(d.Clock.Timeline) > 16 || d.Clock.Online < 0 || d.Clock.Known < d.Clock.Online || d.Clock.Known > d.Last+31536000000 || d.Clock.Continuous < 0 || d.Clock.Continuous > d.Clock.Online {
+		if !deviceKey(k) || d == nil || !deviceValid(d.Profile) || !deviceText(d.Host, 96) || d.First <= 0 || d.Last < d.First || d.Last > 253402300799 || len(d.Addresses) > 8 || !d.Clock.valid(d.Last) || d.Union != nil && !d.Union.valid(d.Last) {
 			return errInvalid
 		}
 		if p := d.Parent; p != "" {
@@ -140,13 +163,19 @@ func (b *deviceBook) restore(raw json.RawMessage) error {
 				return errInvalid
 			}
 		}
-		for _, t := range d.Clock.Timeline {
-			if t.At <= 0 || t.At > 253402300799 || !slices.Contains([]string{"online", "offline", "unknown"}, t.State) {
-				return errInvalid
-			}
-		}
 		d.state = "unknown"
 		d.Clock.Continuous = 0
+	}
+	for k, d := range m {
+		if counts[k] > 0 {
+			// Older snapshots only stored the primary clock.
+			if d.Union == nil {
+				d.Union = d.Clock.clone()
+			}
+			d.Union.Continuous = 0
+		} else if d.Union != nil {
+			return errInvalid
+		}
 	}
 	b.Lock()
 	defer b.Unlock()
@@ -154,9 +183,15 @@ func (b *deviceBook) restore(raw json.RawMessage) error {
 	b.prev = 0
 	return nil
 }
-func deviceIP(ip string) bool {
+func deviceCanonical(ip string) string {
 	a, e := netip.ParseAddr(ip)
-	return e == nil && a.Zone() == "" && !a.IsUnspecified() && !a.IsMulticast() && !a.IsLoopback() && a.String() == ip
+	if e != nil || a.Zone() != "" || a.IsUnspecified() || a.IsMulticast() || a.IsLoopback() {
+		return ""
+	}
+	return a.String()
+}
+func deviceIP(ip string) bool {
+	return ip != "" && deviceCanonical(ip) == ip
 }
 func deviceVendor(k string) string {
 	if strings.ContainsRune("26ae", rune(k[3])) {
@@ -200,22 +235,62 @@ func (b *deviceBook) groups() map[string][]string {
 	}
 	return g
 }
+func (b *deviceBook) groupState(keys []string) string {
+	state := "offline"
+	for _, k := range keys {
+		switch b.records[k].state {
+		case "online":
+			return "online"
+		case "unknown":
+			state = "unknown"
+		}
+	}
+	return state
+}
 func (b *deviceBook) views(now int64, rich bool) []deviceView {
+	return b.inventory(now, rich, false)
+}
+func (b *deviceBook) inventory(now int64, rich, compact bool) []deviceView {
 	rows := []deviceView{}
 	for k, m := range b.groups() {
 		d := b.records[k]
 		p := d.Profile
-		v := deviceView{DeviceInfo: DeviceInfo{Key: k, Name: p.Name, Group: p.Group, Archived: p.Archived, Members: m, First: d.First, State: d.state}, Profile: p, deviceClock: d.Clock}
+		v := deviceView{DeviceInfo: DeviceInfo{Key: k, Name: p.Name, Group: p.Group, Archived: p.Archived, Members: m, First: d.First, State: b.groupState(m)}, Profile: p, deviceClock: d.Clock}
+		if d.Union != nil {
+			v.deviceClock = *d.Union
+		}
 		if rich {
 			v.Vendor = deviceVendor(k)
-			v.Timeline = slices.Clone(v.Timeline)
+			if compact {
+				v.Timeline = nil
+			} else {
+				v.Timeline = slices.Clone(v.Timeline)
+			}
 		}
 		for _, key := range m {
 			x := b.records[key]
 			v.First = min(v.First, x.First)
 			v.Last = max(v.Last, x.Last)
 			if rich {
-				v.Addresses = append(v.Addresses, x.Addresses...)
+				if compact {
+					var latest [2]deviceAddress
+					for _, a := range x.Addresses {
+						i := 0
+						if strings.Contains(a.IP, ":") {
+							i = 1
+						}
+						if a.At >= latest[i].At {
+							latest[i] = a
+						}
+					}
+					for _, a := range latest {
+						if a.At > 0 {
+							v.Addresses = append(v.Addresses, a)
+						}
+					}
+				} else {
+					v.Addresses = append(v.Addresses, x.Addresses...)
+				}
 			}
 			if v.Name == "" {
 				v.Name = x.Host
@@ -285,19 +360,17 @@ func (b *deviceBook) write(_ context.Context, r *Runtime, op string, raw json.Ra
 		if len(a.Keys) < 2 || len(members) > 8 {
 			return nil, errInvalid
 		}
+		primary := b.records[a.Keys[0]]
+		if primary.Union == nil {
+			primary.Union = primary.Clock.clone()
+		}
 		for _, k := range members[1:] {
 			b.records[k].Parent = a.Keys[0]
-			primary := b.records[a.Keys[0]]
-			if b.records[k].state == "online" || primary.state == "offline" {
-				primary.state = b.records[k].state
-			}
+			b.records[k].Union = nil
 		}
 	case "split":
 		for _, k := range members {
-			if b.records[k].Parent == "" && len(g[k]) > 1 {
-				b.records[k].state = "unknown"
-				b.records[k].Clock.Continuous = 0
-			}
+			b.records[k].Union = nil
 			b.records[k].Parent = ""
 		}
 	}

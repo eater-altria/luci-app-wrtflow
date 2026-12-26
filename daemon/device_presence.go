@@ -40,7 +40,8 @@ func deviceSources(now int64, lans []string, leases, neighbors, flows io.Reader)
 	owners := map[string]string{}
 	add := func(mac, ip, host string, strong bool) {
 		k := "d:" + strings.ToLower(mac)
-		if !deviceKey(k) || !deviceIP(ip) {
+		ip = deviceCanonical(ip)
+		if !deviceKey(k) || ip == "" {
 			return
 		}
 		h := c.hosts[k]
@@ -105,9 +106,10 @@ func deviceSources(now int64, lans []string, leases, neighbors, flows io.Reader)
 				break
 			}
 		}
-		h := c.hosts[owners[src]]
+		dst = deviceCanonical(dst)
+		h := c.hosts[owners[deviceCanonical(src)]]
 		p, e := strconv.ParseUint(port, 10, 16)
-		if h == nil || !deviceIP(dst) || e != nil || p == 0 {
+		if h == nil || dst == "" || e != nil || p == 0 {
 			return
 		}
 		if len(h.connections) < 12 {
@@ -177,11 +179,15 @@ func (b *deviceBook) run(ctx context.Context, r *Runtime) {
 	}
 }
 func (d *deviceRecord) address(k, ip string, now int64) {
-	if !deviceIP(ip) {
+	ip = deviceCanonical(ip)
+	if ip == "" {
 		return
 	}
 	for i, a := range d.Addresses {
 		if a.IP == ip {
+			if a.At >= now {
+				return
+			}
 			d.Addresses = slices.Delete(d.Addresses, i, i+1)
 			break
 		}
@@ -195,38 +201,53 @@ func (b *deviceBook) sample(r *Runtime, s Sample) {
 	b.Lock()
 	defer b.Unlock()
 	now := s.End
-	if now <= 0 || now <= b.prev {
+	if now <= 0 || now == b.prev {
 		return
 	}
-	delta := now - b.prev
+	if now < b.prev {
+		for _, d := range b.records {
+			d.Clock.Continuous = 0
+			if d.Union != nil {
+				d.Union.Continuous = 0
+			}
+			d.active = 0
+			d.state = "unknown"
+		}
+		b.publish(r)
+		return
+	}
+	previous := b.prev
+	delta := now - previous
 	valid := s.Valid && s.Clients && !s.Telemetry.Partial
-	if b.prev == 0 || delta > sampleSeconds*3 || !valid {
+	if b.prev == 0 || s.Start != b.prev || delta > sampleSeconds*3 || !valid || s.Seconds != 0 && (s.Seconds < float64(delta)-1 || s.Seconds > float64(delta)+1) {
 		delta = 0
 	}
 	b.prev = now
 	hints := b.hints.hosts
-	if now-b.hints.at > 45 || now < b.hints.at {
+	if !s.Valid || b.hints.at <= 0 || now-b.hints.at > 45 || now < b.hints.at {
 		hints = nil
 	}
-	get := func(k string) *deviceRecord {
+	get := func(k string, at int64) *deviceRecord {
 		d := b.records[k]
 		if d == nil && len(b.records) < deviceCapacity && deviceKey(k) {
-			d = &deviceRecord{First: now, Last: now, state: "unknown"}
+			d = &deviceRecord{First: at, Last: at, state: "unknown"}
 			b.records[k] = d
 			r.Emit("device.new", k, "发现新设备", "info")
 		}
 		return d
 	}
-	for _, v := range s.Values {
-		if v.Down != 0 || v.Up != 0 {
-			if d := get(v.Key); d != nil {
-				d.active = now
-				d.Last = max(d.Last, now)
+	if s.Valid && s.Clients {
+		for _, v := range s.Values {
+			if v.Down != 0 || v.Up != 0 {
+				if d := get(v.Key, now); d != nil {
+					d.active = now
+					d.Last = max(d.Last, now)
+				}
 			}
 		}
 	}
 	for k, h := range hints {
-		if d := get(k); d != nil {
+		if d := get(k, b.hints.at); d != nil {
 			if h.host != "" && deviceText(h.host, 96) {
 				d.Host = h.host
 			}
@@ -234,61 +255,44 @@ func (b *deviceBook) sample(r *Runtime, s Sample) {
 				d.active = max(d.active, b.hints.at)
 				d.Last = max(d.Last, b.hints.at)
 			}
+			d.First = min(d.First, b.hints.at)
 			for _, ip := range h.ips {
-				d.address(k, ip, now)
+				d.address(k, ip, b.hints.at)
 			}
 		}
 	}
-	for k, e := range s.Entities {
-		if d := get(k); d != nil {
-			if e.Name != "" && deviceText(e.Name, 96) {
-				d.Host = e.Name
-			}
-			if d.active == now || len(d.Addresses) == 0 {
-				d.address(k, e.IP, d.Last)
-				d.address(k, e.IPv6, d.Last)
+	if s.Valid && s.Clients {
+		for k, e := range s.Entities {
+			if d := get(k, now); d != nil {
+				if e.Name != "" && deviceText(e.Name, 96) {
+					d.Host = e.Name
+				}
+				if d.active == now || len(d.Addresses) == 0 {
+					d.address(k, e.IP, d.Last)
+					d.address(k, e.IPv6, d.Last)
+				}
 			}
 		}
 	}
 	for k, m := range b.groups() {
+		old := b.groupState(m)
 		for _, id := range m {
-			keys := []string{id}
-			if id == k {
-				keys = m
-			}
 			d := b.records[id]
 			state := "offline"
-			for _, key := range keys {
-				x := b.records[key]
-				if x.active > 0 && now-x.active <= 90 && s.Valid {
-					state = "online"
-					break
-				}
-				if !valid || hints[key] != nil || now-x.Last < 1800 {
-					state = "unknown"
-				}
+			if d.active > 0 && now-d.active <= 90 && s.Valid {
+				state = "online"
+			} else if !valid || hints[id] != nil || now-d.Last < 1800 {
+				state = "unknown"
 			}
-			c := &d.Clock
-			if delta == 0 || state != "online" || d.state != "online" {
-				c.Continuous = 0
-			}
-			if state == d.state && state != "unknown" {
-				c.Known += delta
-				if state == "online" {
-					c.Online += delta
-					c.Continuous += delta
-				}
-			}
-			if len(c.Timeline) == 0 || c.Timeline[len(c.Timeline)-1].State != state {
-				c.Timeline = append(c.Timeline, deviceTransition{now, state})
-				if len(c.Timeline) > 16 {
-					c.Timeline = c.Timeline[1:]
-				}
-			}
-			if id == k && state != d.state && state != "unknown" {
-				r.Emit("device."+state, k, state, "info")
-			}
+			d.Clock.advance(previous, now, delta, d.state, state)
 			d.state = state
+		}
+		state := b.groupState(m)
+		if u := b.records[k].Union; u != nil {
+			u.advance(previous, now, delta, old, state)
+		}
+		if state != old && state != "unknown" {
+			r.Emit("device."+state, k, state, "info")
 		}
 	}
 	b.publish(r)
@@ -328,4 +332,29 @@ func (b *deviceBook) seed(r *Runtime, h *History) {
 		}
 	}
 	b.publish(r)
+}
+
+func (c *deviceClock) advance(previous, now, delta int64, old, state string) {
+	if delta == 0 || state != "online" || old != "online" {
+		c.Continuous = 0
+	}
+	if state == old && state != "unknown" {
+		c.Known += delta
+		if state == "online" {
+			c.Online += delta
+			c.Continuous += delta
+		}
+	}
+	if delta == 0 && previous > 0 && old != "unknown" && state != "unknown" {
+		c.transition(previous, "unknown")
+	}
+	c.transition(now, state)
+}
+func (c *deviceClock) transition(now int64, state string) {
+	if len(c.Timeline) == 0 || c.Timeline[len(c.Timeline)-1].State != state {
+		c.Timeline = append(c.Timeline, deviceTransition{now, state})
+		if len(c.Timeline) > 16 {
+			c.Timeline = c.Timeline[1:]
+		}
+	}
 }
