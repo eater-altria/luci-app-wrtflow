@@ -110,3 +110,30 @@ test('chart uses observed seconds, with gaps and hideable series', () => {
     ]).includes('NaN')
   )
 })
+
+test('relay defaults do not infer whether any traffic was measured', () => {
+  for (const data of [null, {}, { relays: [] }, { relays: null, deviceError: 'starting' }]) {
+    const html = relaySummary(data)
+    assert.match(html, /默认不统计/)
+    assert.match(html, /设置转发计量/)
+    assert.doesNotMatch(html, /已计入|未生效|采集失败|没有流量/)
+  }
+})
+
+for (const deviceError of ['starting', 'capacity', '']) {
+  test('relay rules alone cannot establish traffic coverage · ' + (deviceError || 'normal'), () => {
+    const html = relaySummary({ relays: ['TCP fixture:443'], deviceError })
+    assert.doesNotMatch(html, /已计入|也会计入|未生效|采集失败|没有流量/)
+    assert.match(html, /TCP fixture:443/)
+    assert.match(html, /LAN/)
+    assert.match(html, /规则.*不能确认.*流量/)
+    assert.match(html, /路由器.*主动访问.*可能/)
+    assert.match(html, /设置转发计量/)
+  })
+}
+
+test('private relay summary suppresses rules, skipped counts and settings link', () => {
+  const html = relaySummary({ private: true, relays: ['TCP fixture:443'], ignoredRelays: 2 })
+  assert.match(html, /隐私模式已隐藏转发计量规则/)
+  assert.doesNotMatch(html, /fixture|未生效|href=/)
+})

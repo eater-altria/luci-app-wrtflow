@@ -526,18 +526,19 @@ export function table(s, d) {
 }
 
 export function relaySummary(d) {
-  const rules = d?.relays || []
+  if (d?.private) return '隐私模式已隐藏转发计量规则。'
+  const rules = Array.isArray(d?.relays) ? d.relays.slice(0, 32) : []
   const info = rules.length
-    ? '以下服务与路由器之间的流量已计入终端统计。' +
-      '<br>' +
+    ? '以下转发规则匹配了当前的 LAN 接口。仅凭规则不能确认所选时段是否测到流量。<br>' +
       rules.map(esc).join('<br>') +
-      '<br>路由器直接访问这些服务也会计入。'
+      '<br>路由器主动访问这些服务时，流量也可能计入终端统计。'
     : '默认不统计路由器与内网服务之间的流量。'
-  const warning = d?.ignoredRelays
-    ? '<br>' +
-      esc(String(d.ignoredRelays)) +
-      ' 条规则未生效。请检查内网地址、协议和端口，最多启用 32 条不同的规则。'
-    : ''
+  const warning =
+    Number.isSafeInteger(d?.ignoredRelays) && d.ignoredRelays > 0
+      ? '<br>' +
+        esc(String(d.ignoredRelays)) +
+        ' 条规则未生效。请检查内网地址、协议和端口，最多启用 32 条不同的规则。'
+      : ''
   return (
     info +
     warning +
@@ -562,13 +563,17 @@ export function help(d) {
   $('help').innerHTML = [
     [
       '外网总量',
-      '总览按选定的 WAN 接口汇总收发流量，包含路由器自身流量。多个接口按链路去重。网卡明细可能重复记录同一批数据，请勿直接相加。'
+      '总览按选定的 WAN 接口汇总收发流量，包含路由器自身流量。多个接口按链路去重。PPPoE 默认按逻辑接口计量。管理员可改用独占承载接口，仅影响后续统计。网卡明细可能重复记录同一批流量，请勿将两层读数相加。'
     ],
     [
       '终端统计',
       '按 MAC 地址统计选定的多个 LAN 接口上与本地网段以外通信的单播流量，默认排除局域网互传。多个转发端口可分别计量，重复的服务规则会去重。服务流量不能再加到外网总量中。代理、协议开销和硬件卸载都可能造成差异。'
     ],
-    ['转发计量', d?.private ? '隐私模式已隐藏转发计量规则。' : relaySummary(d)],
+    [
+      '代理流量',
+      'Nikki 即使选择 DIRECT（直连），也可能由路由器重新建立外部连接。本机记录的流量可能与终端统计重叠，不能把终端和本机流量相加作为外网总量。'
+    ],
+    ['转发计量', relaySummary(d)],
     [
       '曲线和时段',
       '实时显示最近 10 分钟。采样间隔' +
