@@ -1,0 +1,440 @@
+package main
+
+import (
+	"bytes"
+	"compress/gzip"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+)
+
+const (
+	privateOptions = "/etc/wrtflow.d"
+	mask           = "********"
+	maxConfig      = 64 << 10
+	maxModuleState = MiB
+)
+
+type settings struct {
+	mu      sync.RWMutex
+	dir     string
+	runtime *Runtime
+	values  map[string]json.RawMessage
+}
+
+type privateRecord struct {
+	Version int             `json:"version"`
+	Data    json.RawMessage `json:"data"`
+}
+
+// Paths are selected by the service, never by an API method name or a client filename.
+func ensurePrivate(dir string) error {
+	if !filepath.IsAbs(dir) || filepath.Clean(dir) != dir {
+		return errInvalid
+	}
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return err
+	}
+	fi, err := os.Lstat(dir)
+	if err != nil || !fi.IsDir() || fi.Mode().Perm()&0022 != 0 {
+		return errors.New("unsafe_directory")
+	}
+	return nil
+}
+
+func writePrivate(path string, buf []byte) error {
+	dir := filepath.Dir(path)
+	if err := ensurePrivate(dir); err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(dir, ".wrtflow-write-")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	if _, err = f.Write(buf); err == nil {
+		err = f.Sync()
+	}
+	if e := f.Close(); err == nil {
+		err = e
+	}
+	if err != nil {
+		return err
+	}
+	if err = os.Rename(f.Name(), path); err != nil {
+		return err
+	}
+	parent, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer parent.Close()
+	return parent.Sync()
+}
+
+func readPrivate(path string, limit int64) ([]byte, error) {
+	st, err := os.Lstat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !st.Mode().IsRegular() || st.Size() > limit || st.Mode().Perm()&0077 != 0 {
+		return nil, errors.New("invalid_private_record")
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || !os.SameFile(st, info) {
+		return nil, errors.New("invalid_private_record")
+	}
+	b, err := io.ReadAll(io.LimitReader(f, limit+1))
+	if err != nil || int64(len(b)) > limit {
+		return nil, errors.New("invalid_private_record")
+	}
+	return b, nil
+}
+
+func secretKey(k string) bool {
+	switch strings.ToLower(k) {
+	case "url", "token", "secret", "password", "apikey", "authorization", "credential", "passphrase", "proxyurl", "webhookurl", "accesskey":
+		return true
+	}
+	return false
+}
+
+// Match credentials to stable IDs. Never copy a secret from the previous
+// occupant of an array position after reordering or deleting a channel.
+func previousEntry(items []any, item any, pos int) any {
+	obj, ok := item.(map[string]any)
+	if ok {
+		for _, key := range []string{"id", "kind"} {
+			if id, ok := obj[key].(string); ok && id != "" {
+				for _, old := range items {
+					if m, ok := old.(map[string]any); ok && m[key] == id {
+						if key == "id" && obj["kind"] != nil && obj["kind"] != m["kind"] {
+							return nil
+						}
+						return m
+					}
+				}
+				return nil
+			}
+		}
+	}
+	if pos < len(items) {
+		return items[pos]
+	}
+	return nil
+}
+
+func filterSecrets(value, previous any, hide bool, depth int) error {
+	if depth > 16 {
+		return errInvalid
+	}
+	switch v := value.(type) {
+	case map[string]any:
+		old, _ := previous.(map[string]any)
+		// An editor can replace a receiver but must supply a new credential
+		// for it. A retained, unreadable token belongs to the old receiver.
+		retargeted := false
+		if !hide {
+			for _, name := range []string{"url", "proxyUrl", "webhookUrl"} {
+				dest, _ := v[name].(string)
+				prior, _ := old[name].(string)
+				if dest != mask && dest != prior {
+					retargeted = true
+				}
+			}
+		}
+		for k, x := range v {
+			if secretKey(k) {
+				if x == nil || x == "" {
+					continue
+				}
+				s, ok := x.(string)
+				if !ok {
+					return errInvalid
+				}
+				if hide {
+					v[k] = mask
+				} else if s == mask {
+					if retargeted && !strings.HasSuffix(strings.ToLower(k), "url") {
+						return errors.New("missing_secret")
+					}
+					prior, ok := old[k].(string)
+					if !ok || prior == "" {
+						return errors.New("missing_secret")
+					}
+					v[k] = prior
+				}
+			} else if err := filterSecrets(x, old[k], hide, depth+1); err != nil {
+				return err
+			}
+		}
+	case []any:
+		old, _ := previous.([]any)
+		for i, x := range v {
+			if err := filterSecrets(x, previousEntry(old, x, i), hide, depth+1); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func secretJSON(input, previous json.RawMessage, hide bool) (json.RawMessage, error) {
+	decode := func(b []byte) (any, error) {
+		var v map[string]any
+		d := json.NewDecoder(bytes.NewReader(b))
+		d.UseNumber()
+		if d.Decode(&v) != nil || v == nil || d.Decode(new(any)) != io.EOF {
+			return nil, errInvalid
+		}
+		return v, nil
+	}
+	v, err := decode(input)
+	if err != nil {
+		return nil, err
+	}
+	var old any
+	if len(previous) > 0 {
+		old, err = decode(previous)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if err = filterSecrets(v, old, hide, 0); err != nil {
+		return nil, err
+	}
+	return json.Marshal(v)
+}
+
+// Corrupt settings fail closed per module. Never overwrite the unreadable
+// record on startup or let a bad optional module take down traffic collection.
+func openSettings(dir string, r *Runtime) *settings {
+	c := &settings{dir: dir, runtime: r, values: map[string]json.RawMessage{}}
+	for _, key := range r.order {
+		m := r.modules[key]
+		if m.Validate == nil {
+			continue
+		}
+		data, err := readPrivate(filepath.Join(dir, key+".json"), maxConfig+128)
+		var rec privateRecord
+		if os.IsNotExist(err) {
+			err = nil
+			rec.Data = json.RawMessage("{}")
+		} else if err == nil {
+			if decodeArgs(data, &rec) != nil || rec.Version != 1 {
+				err = errInvalid
+			}
+		}
+		var value any
+		if err == nil {
+			value, err = m.Validate(rec.Data)
+		}
+		if err != nil {
+			r.Emit("system.config", key, "无法载入模块设置，已使用安全默认值", "warning")
+			value, err = m.Validate(json.RawMessage("{}"))
+			if err != nil {
+				continue
+			}
+		}
+		canonical, err := json.Marshal(value)
+		if err != nil || len(canonical) > maxConfig {
+			continue
+		}
+		c.values[key] = canonical
+		if m.Apply != nil {
+			m.Apply(r, value)
+		}
+	}
+	return c
+}
+
+type configRequest struct {
+	Module string          `json:"module"`
+	Config json.RawMessage `json:"config,omitempty"`
+}
+
+func (c *settings) handle(write bool, args json.RawMessage) (any, error) {
+	var req configRequest
+	if decodeArgs(args, &req) != nil || write != (len(req.Config) > 0) {
+		return nil, errInvalid
+	}
+	m, ok := c.runtime.modules[req.Module]
+	if !ok || m.Validate == nil {
+		return nil, errInvalid
+	}
+	if write {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+	} else {
+		c.mu.RLock()
+		defer c.mu.RUnlock()
+	}
+	current := c.values[req.Module]
+	if write {
+		if len(req.Config) > maxConfig {
+			return nil, errInvalid
+		}
+		clear, err := secretJSON(req.Config, current, false)
+		if err != nil {
+			return nil, err
+		}
+		value, err := m.Validate(clear)
+		if err != nil {
+			return nil, err
+		}
+		buf, err := json.Marshal(value)
+		if err != nil || len(buf) > maxConfig {
+			return nil, errInvalid
+		}
+		if _, err = secretJSON(buf, nil, true); err != nil {
+			return nil, err
+		}
+		if !bytes.Equal(current, buf) {
+			disk, err := json.Marshal(privateRecord{1, buf})
+			if err != nil || writePrivate(filepath.Join(c.dir, req.Module+".json"), disk) != nil {
+				return nil, errors.New("config_write_failed")
+			}
+			current = buf
+			c.values[req.Module] = buf
+			if m.Apply != nil {
+				m.Apply(c.runtime, value)
+			}
+		}
+	}
+	if len(current) == 0 {
+		return nil, errors.New("module_unavailable")
+	}
+	public, err := secretJSON(current, nil, true)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"config": public}, nil
+}
+
+// The state files contain no module preferences or notification credentials.
+// Gzip checks the complete stream, including its trailer, on every restore.
+type stateStore struct {
+	dir   string
+	mu    sync.Mutex
+	saved map[string][]byte
+}
+
+func (ss *stateStore) write(key string, value any) error {
+	data, err := json.Marshal(value)
+	if err != nil || len(data) > maxModuleState {
+		return errors.New("state_too_large")
+	}
+	var buf bytes.Buffer
+	gz, _ := gzip.NewWriterLevel(&buf, gzip.BestSpeed)
+	if err = json.NewEncoder(gz).Encode(privateRecord{1, data}); err != nil {
+		return err
+	}
+	if err = gz.Close(); err != nil {
+		return err
+	}
+	if ss.saved == nil {
+		ss.saved = map[string][]byte{}
+	}
+	if bytes.Equal(buf.Bytes(), ss.saved[key]) {
+		return nil
+	}
+	if err = writePrivate(filepath.Join(ss.dir, key+".state.gz"), buf.Bytes()); err != nil {
+		return err
+	}
+	ss.saved[key] = buf.Bytes()
+	return nil
+}
+
+func (ss *stateStore) read(key string) (json.RawMessage, error) {
+	data, err := readPrivate(filepath.Join(ss.dir, key+".state.gz"), maxModuleState+4096)
+	if err != nil {
+		return nil, err
+	}
+	gz, err := gzip.NewReader(bytes.NewReader(data))
+	if err != nil {
+		return nil, err
+	}
+	defer gz.Close()
+	buf, err := io.ReadAll(io.LimitReader(gz, maxModuleState+129))
+	var rec privateRecord
+	if err != nil || len(buf) > maxModuleState+128 || decodeArgs(buf, &rec) != nil || rec.Version != 1 {
+		return nil, errors.New("state_damaged")
+	}
+	return rec.Data, nil
+}
+
+func (ss *stateStore) save(r *Runtime, only string) error {
+	ss.mu.Lock()
+	defer ss.mu.Unlock()
+	var failed []string
+	for _, key := range r.order {
+		if only != "" && key != only {
+			continue
+		}
+		if fn := r.modules[key].Snapshot; fn != nil {
+			if err := ss.write(key, fn()); err != nil {
+				failed = append(failed, key)
+			}
+		}
+	}
+	if only == "" {
+		if err := ss.write("events", r.Events()); err != nil {
+			failed = append(failed, "events")
+		}
+	}
+	if len(failed) > 0 {
+		return fmt.Errorf("state save failed for %s", strings.Join(failed, ","))
+	}
+	return nil
+}
+
+func (ss *stateStore) load(r *Runtime) {
+	// Called once before the service starts. Skip damaged modules independently.
+	var failed []string
+	keys := append([]string{"events"}, r.order...)
+	for _, key := range keys {
+		fn := r.modules[key].Restore
+		if key != "events" && fn == nil {
+			continue
+		}
+		data, err := ss.read(key)
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err == nil && key == "events" {
+			var events []Event
+			if err = json.Unmarshal(data, &events); err == nil {
+				if len(events) > 256 || !sort.SliceIsSorted(events, func(i, j int) bool { return events[i].ID < events[j].ID }) {
+					err = errInvalid
+				} else if len(events) > 0 {
+					r.events = events
+					r.seq = events[len(events)-1].ID
+				}
+			}
+		} else if err == nil {
+			err = fn(data)
+		}
+		if err != nil {
+			failed = append(failed, key)
+			source := filepath.Join(ss.dir, key+".state.gz")
+			// Retain one bounded quarantine per module rather than clearing it silently.
+			if st, e := os.Lstat(source); e == nil && st.Mode().IsRegular() {
+				_ = os.Rename(source, source+".damaged")
+			}
+		}
+	}
+	for _, key := range failed {
+		r.Emit("system.storage", key, "状态文件损坏或版本未知，已跳过", "warning")
+	}
+}
