@@ -13,6 +13,8 @@ import (
 // to counter reads. The guard still decides whether a frame is admitted.
 const maxCounterElapsed = time.Duration(3*sampleSeconds)*time.Second + 1500*time.Millisecond
 
+const maxCounterMbps = 1_000_000
+
 // MaxMbps is a physical per-direction ceiling, never an observed average.
 type counterLimit struct {
 	Bits    int    `json:"bits"`
@@ -20,14 +22,19 @@ type counterLimit struct {
 }
 
 func (l counterLimit) valid() bool {
-	return (l.Bits == 32 || l.Bits == 64) && l.MaxMbps >= 1 && l.MaxMbps <= 1000000
+	return (l.Bits == 32 || l.Bits == 64) && l.MaxMbps >= 1 && l.MaxMbps <= maxCounterMbps
 }
 func (l counterLimit) delta(old, cur uint64, elapsed time.Duration) (uint64, bool) {
 	if l.Bits == 0 {
 		if cur < old {
 			return 0, false
 		}
-		return cur - old, true
+		// Without a known width, only forward differences are admissible.
+		// Use the full integer range after ruling out a wrap above.
+		l.Bits = 64
+		if l.MaxMbps == 0 {
+			l.MaxMbps = maxCounterMbps
+		}
 	}
 	if !l.valid() || elapsed <= 0 || elapsed > maxCounterElapsed {
 		return 0, false
@@ -49,15 +56,12 @@ func (l counterLimit) delta(old, cur uint64, elapsed time.Duration) (uint64, boo
 }
 
 func nftDelta(old, cur uint64, elapsed time.Duration) (uint64, bool) {
-	return (counterLimit{64, 1000000}).delta(old, cur, elapsed)
+	return (counterLimit{64, maxCounterMbps}).delta(old, cur, elapsed)
 }
 
 func measuredLink(old, cur Link, limit counterLimit, elapsed time.Duration) (Bytes, bool) {
 	if old.Index == "" || old.Index != cur.Index || old.Role != cur.Role || old.Up != cur.Up || old.IfLink != cur.IfLink || !slices.Equal(old.Lower, cur.Lower) {
 		return Bytes{}, false
-	}
-	if limit.Bits == 0 {
-		return linkDelta(old, cur)
 	}
 	rx, okRX := limit.delta(old.RX, cur.RX, elapsed)
 	tx, okTX := limit.delta(old.TX, cur.TX, elapsed)
