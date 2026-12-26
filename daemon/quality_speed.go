@@ -126,6 +126,9 @@ func qualityTransfer(ctx context.Context, c qualityConfig, s *qualitySpeed, up b
 	}
 }
 func (q *qualityState) startSpeed(parent context.Context, r *Runtime, now int64) bool {
+	if now < q.lastSpeed {
+		q.lastSpeed = now
+	}
 	if parent == nil || parent.Err() != nil || q.running || now-q.lastSpeed < 300 {
 		return false
 	}
@@ -134,6 +137,7 @@ func (q *qualityState) startSpeed(parent context.Context, r *Runtime, now int64)
 	q.lastSpeed = now
 	q.stopSpeed = cancel
 	c := q.cfg
+	gen := q.speedGeneration
 	go func() {
 		defer cancel()
 		s := qualitySpeed{At: now, Idle: qualityHead(ctx, c.Speed.Download.URL)}
@@ -143,6 +147,10 @@ func (q *qualityState) startSpeed(parent context.Context, r *Runtime, now int64)
 		q.Lock()
 		defer q.Unlock()
 		q.running = false
+		q.stopSpeed = nil
+		if gen != q.speedGeneration || parent.Err() != nil {
+			return
+		}
 		q.Speeds = qualityTail(q.Speeds, s, 64)
 		if s.OK {
 			r.Emit("speed.complete", "speed", "complete", "info")

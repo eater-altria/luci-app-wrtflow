@@ -367,16 +367,30 @@ func (q *qualityState) run(ctx context.Context, r *Runtime) {
 		}
 	}
 }
+func (q *qualityState) resetProbes() {
+	if q.cancel != nil {
+		q.cancel()
+	}
+	q.generation++
+	q.probes = nil
+	q.lastProbe = 0
+}
 func (q *qualityState) tick(ctx context.Context, r *Runtime) {
 	q.Lock()
 	now := r.now().Unix()
 	c := q.cfg
+	if now < q.lastProbe {
+		q.resetProbes()
+	}
+	if now < q.lastSpeed {
+		q.lastSpeed = now
+	}
 	gen := q.generation
 	q.publish(r, now)
 	if c.Speed.Enabled && c.Speed.Minutes > 0 && now-q.lastSpeed >= int64(c.Speed.Minutes*60) {
 		q.startSpeed(ctx, r, now)
 	}
-	if !c.Enabled || now-q.lastProbe < int64(c.Interval) {
+	if !c.Enabled || q.lastProbe > 0 && now-q.lastProbe < int64(c.Interval) {
 		q.Unlock()
 		return
 	}
@@ -385,12 +399,21 @@ func (q *qualityState) tick(ctx context.Context, r *Runtime) {
 	q.cancel = cancel
 	defer cancel()
 	ps := make([]qualityProbe, len(c.Targets))
-	if len(q.probes) > 0 && now-q.probes[0].At <= int64(c.Interval*2) {
-		copy(ps, q.probes)
+	previous := map[string]qualityProbe{}
+	for _, p := range q.probes {
+		if p.At <= now && now-p.At <= int64(c.Interval*2) {
+			previous[p.ID] = p
+		}
 	}
 	q.Unlock()
 	var wg sync.WaitGroup
 	for i, target := range c.Targets {
+		if prior, ok := previous[target.ID]; ok {
+			ps[i] = prior
+			if now-prior.At < int64(c.Interval) {
+				continue
+			}
+		}
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -417,8 +440,9 @@ func (q *qualityState) tick(ctx context.Context, r *Runtime) {
 	if q.generation != gen || ctx.Err() != nil {
 		return
 	}
-	for i, p := range ps {
-		if p.State != "" && (i >= len(q.probes) || q.probes[i].State != p.State) {
+	for _, p := range ps {
+		q.lastProbe = min(q.lastProbe, p.At)
+		if p.State != "" && previous[p.ID].State != p.State {
 			level := "info"
 			if p.State == "down" {
 				level = "warning"
@@ -464,6 +488,9 @@ func qualityDNS(ctx context.Context, t qualityTarget) bool {
 
 // Only allow compression pointers to previously parsed label boundaries.
 func qualityAnswers(b []byte, pos int, domain string) bool {
+	if len(b) < 12 || pos < 12 || pos > len(b) {
+		return false
+	}
 	labels := map[int]string{}
 	name := func(start int) (string, int) {
 		var parts []string
@@ -518,8 +545,16 @@ func qualityAnswers(b []byte, pos int, domain string) bool {
 	}
 	aliases := map[string]string{}
 	addresses := map[string]bool{}
-	for i := 0; i < int(binary.BigEndian.Uint16(b[6:])); i++ {
-		owner, end := name(pos)
+	answers := int(binary.BigEndian.Uint16(b[6:]))
+	count := answers + int(binary.BigEndian.Uint16(b[8:])) + int(binary.BigEndian.Uint16(b[10:]))
+	for i := 0; i < count; i++ {
+		var owner string
+		var end int
+		if i >= answers && pos < len(b) && b[pos] == 0 {
+			end = pos + 1
+		} else {
+			owner, end = name(pos)
+		}
 		if end == 0 || end+10 > len(b) {
 			return false
 		}
@@ -527,6 +562,9 @@ func qualityAnswers(b []byte, pos int, domain string) bool {
 		pos = end + 10 + size
 		if pos > len(b) {
 			return false
+		}
+		if i >= answers {
+			continue
 		}
 		switch binary.BigEndian.Uint32(b[end:]) {
 		case 0x00010001:
@@ -541,6 +579,9 @@ func qualityAnswers(b []byte, pos int, domain string) bool {
 			}
 			aliases[owner] = target
 		}
+	}
+	if pos != len(b) {
+		return false
 	}
 	for i := 0; i <= len(aliases); i++ {
 		if addresses[domain] {

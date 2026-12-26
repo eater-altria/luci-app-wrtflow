@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/netip"
 	"regexp"
+	"slices"
 	"sync"
 	"time"
 )
@@ -22,6 +23,7 @@ type qualityTarget struct {
 	Kind   string          `json:"kind"`
 	URL    string          `json:"url"`
 	Domain string          `json:"domain"`
+	Secret string          `json:"secret,omitempty"`
 	Proxy  qualityEndpoint `json:"proxy"`
 }
 type qualityConfig struct {
@@ -39,13 +41,25 @@ type qualityConfig struct {
 	} `json:"speed"`
 }
 
-func qualityValidate(raw json.RawMessage) (any, error) {
+func qualityValidate(raw json.RawMessage) (any, error) { return qualityValidateTargets(raw, nil) }
+func qualityValidateTargets(raw json.RawMessage, prior []qualityTarget) (any, error) {
 	c := qualityConfig{Interval: 60, Timeout: 4, Fail: 3, Recover: 2}
 	if decodeArgs(raw, &c) != nil || c.Interval < 10 || c.Interval > 3600 || c.Timeout < 1 || c.Timeout > 8 || c.Fail < 1 || c.Fail > 10 || c.Recover < 1 || c.Recover > 10 || len(c.Targets) > 8 || c.Enabled && len(c.Targets) == 0 {
 		return nil, errInvalid
 	}
 	seen := map[string]bool{}
-	for _, t := range c.Targets {
+	for i, t := range c.Targets {
+		// The gateway has already resolved masks. A one-shot confirmation is
+		// therefore needed when keeping the same URL across a change of route.
+		if t.Secret != "" && (t.Kind != "http" || t.Secret != t.URL) {
+			return nil, errInvalid
+		}
+		for _, old := range prior {
+			if old.ID == t.ID && t.Kind == "http" && old.Kind == "http" && old.Proxy != t.Proxy && t.URL == old.URL && t.Secret == "" {
+				return nil, errors.New("missing_secret")
+			}
+		}
+		c.Targets[i].Secret = ""
 		if !qualityID.MatchString(t.ID) || seen[t.ID] || !t.valid() {
 			return nil, errInvalid
 		}
@@ -86,45 +100,71 @@ type qualitySpeed struct {
 	OK        bool     `json:"ok"`
 }
 type qualityHistory struct {
-	Spans   []qualitySpan   `json:"spans"`
-	Changes []qualityChange `json:"changes"`
-	Speeds  []qualitySpeed  `json:"speeds"`
+	LastSpeed int64           `json:"lastSpeed,omitempty"`
+	Spans     []qualitySpan   `json:"spans"`
+	Changes   []qualityChange `json:"changes"`
+	Speeds    []qualitySpeed  `json:"speeds"`
 }
 type qualityState struct {
 	sync.Mutex
 	qualityHistory
-	prev                 map[string]WANState
-	at                   int64
-	wan                  string
-	cfg                  qualityConfig
-	probes               []qualityProbe
-	running              bool
-	generation           int
-	cancel               context.CancelFunc
-	lifecycle            context.Context
-	stopSpeed            context.CancelFunc
-	lastSpeed, lastProbe int64
+	prev                        map[string]WANState
+	at                          int64
+	wan                         string
+	cfg                         qualityConfig
+	probes                      []qualityProbe
+	running                     bool
+	generation, speedGeneration int
+	cancel                      context.CancelFunc
+	lifecycle                   context.Context
+	stopSpeed                   context.CancelFunc
+	lastSpeed, lastProbe        int64
 }
 
 func newQuality() Module {
 	q := &qualityState{}
-	return Module{Validate: qualityValidate, Apply: func(r *Runtime, v any) {
+	return Module{Validate: func(raw json.RawMessage) (any, error) {
+		q.Lock()
+		prior := slices.Clone(q.cfg.Targets)
+		q.Unlock()
+		return qualityValidateTargets(raw, prior)
+	}, Apply: func(r *Runtime, v any) {
 		q.Lock()
 		defer q.Unlock()
-		if q.cancel != nil {
-			q.cancel()
+		next := v.(qualityConfig)
+		old := q.cfg
+		if old.Speed != next.Speed {
+			q.speedGeneration++
+			if q.stopSpeed != nil {
+				q.stopSpeed()
+			}
 		}
-		if q.stopSpeed != nil {
-			q.stopSpeed()
+		timing := old.Interval != next.Interval || old.Timeout != next.Timeout || old.Fail != next.Fail || old.Recover != next.Recover
+		if timing || old.Enabled != next.Enabled || !slices.Equal(old.Targets, next.Targets) {
+			if q.cancel != nil {
+				q.cancel()
+			}
+			q.generation++
+			q.lastProbe = 0
+			var kept []qualityProbe
+			if old.Enabled && next.Enabled && !timing {
+				for _, p := range q.probes {
+					for _, target := range next.Targets {
+						if p.ID == target.ID && slices.Contains(old.Targets, target) {
+							kept = append(kept, p)
+							break
+						}
+					}
+				}
+			}
+			q.probes = kept
 		}
-		q.generation++
-		q.cfg = v.(qualityConfig)
-		q.probes = nil
+		q.cfg = next
 		q.publish(r, r.now().Unix())
 	}, Read: q.read, Write: q.write, Run: q.run, Sample: q.sample, Snapshot: func() any {
 		q.Lock()
 		defer q.Unlock()
-		return qualityHistory{append([]qualitySpan(nil), q.Spans...), append([]qualityChange(nil), q.Changes...), append([]qualitySpeed(nil), q.Speeds...)}
+		return qualityHistory{LastSpeed: q.lastSpeed, Spans: slices.Clone(q.Spans), Changes: slices.Clone(q.Changes), Speeds: slices.Clone(q.Speeds)}
 	}, Restore: q.restore}
 }
 func (q *qualityState) restore(raw json.RawMessage) error {
@@ -140,7 +180,7 @@ func (q *qualityState) restore(raw json.RawMessage) error {
 		end = s.End
 	}
 	for _, e := range h.Changes {
-		if e.At <= 0 || !qualityID.MatchString(e.Name) {
+		if e.At <= 0 || !validNetwork.MatchString(e.Name) {
 			return errInvalid
 		}
 		switch e.Kind {
@@ -156,7 +196,10 @@ func (q *qualityState) restore(raw json.RawMessage) error {
 			return errInvalid
 		}
 	}
-	var last int64
+	if h.LastSpeed < 0 || h.LastSpeed > 253402300799 {
+		return errInvalid
+	}
+	last := h.LastSpeed
 	for _, s := range h.Speeds {
 		if s.At <= 0 || s.DownBytes < 0 || s.UpBytes < 0 || s.DownBytes > qualityLimit || s.UpBytes > qualityLimit {
 			return errInvalid
@@ -166,7 +209,7 @@ func (q *qualityState) restore(raw json.RawMessage) error {
 				return errInvalid
 			}
 		}
-		last = s.At
+		last = max(last, s.At)
 	}
 	q.Lock()
 	defer q.Unlock()
@@ -190,6 +233,22 @@ func (q *qualityState) sample(r *Runtime, s Sample) {
 	if now <= 0 {
 		now = r.now().Unix()
 	}
+	if now < q.at || q.at == 0 && len(q.Spans) > 0 && q.Spans[len(q.Spans)-1].End > now {
+		// Keep only coverage preceding the new baseline. Never bridge the clock jump.
+		for len(q.Spans) > 0 && q.Spans[len(q.Spans)-1].Start >= now {
+			q.Spans = q.Spans[:len(q.Spans)-1]
+		}
+		if n := len(q.Spans); n > 0 {
+			q.Spans[n-1].End = min(q.Spans[n-1].End, now)
+		}
+		q.Changes = slices.DeleteFunc(q.Changes, func(v qualityChange) bool { return v.At > now })
+		q.prev = nil
+		q.at = 0
+		q.wan = ""
+		if q.lastProbe > now {
+			q.resetProbes()
+		}
+	}
 	continuous := s.Valid && q.at > 0 && now > q.at && now-q.at <= 300
 	if now <= q.at {
 		return
@@ -204,14 +263,14 @@ func (q *qualityState) sample(r *Runtime, s Sample) {
 		}
 	}
 	next := map[string]WANState{}
-	unknown := !s.Valid || s.Telemetry.Partial || len(s.Telemetry.WANs) == 0
+	unknown := len(s.Telemetry.WANs) == 0
 	up := false
 	for i, w := range s.Telemetry.WANs {
 		if !s.Valid || i >= 64 {
 			unknown = true
 			break
 		}
-		if !w.Known || !qualityID.MatchString(w.Name) {
+		if !w.Known || !validNetwork.MatchString(w.Name) {
 			unknown = true
 			continue
 		}
@@ -261,7 +320,9 @@ func (q *qualityState) sample(r *Runtime, s Sample) {
 				continue
 			}
 			*p = a.String()
-			if *p != prior {
+			if prior == "" {
+				q.Changes = qualityTail(q.Changes, qualityChange{now, w.Name, "wan.ip", *p}, 512)
+			} else if *p != prior {
 				emit("wan.ip", *p)
 			}
 		}
@@ -328,7 +389,18 @@ func (q *qualityState) read(_ context.Context, r *Runtime, op string, raw json.R
 	for start := a.From; start < a.To; {
 		t := time.Unix(start, 0).In(loc)
 		y, m, d := t.Date()
-		end := min(a.To, time.Date(y, m, d+1, 0, 0, 0, 0, loc).Unix())
+		// Missing local midnight may normalize backwards. Search for the
+		// first second outside this civil date, including skipped days.
+		lo, end := start+1, min(a.To, start+48*3600)
+		for lo < end {
+			mid := lo + (end-lo)/2
+			yy, mm, dd := time.Unix(mid, 0).In(loc).Date()
+			if yy == y && mm == m && dd == d {
+				lo = mid + 1
+			} else {
+				end = mid
+			}
+		}
 		if end <= start {
 			return nil, errInvalid
 		}
