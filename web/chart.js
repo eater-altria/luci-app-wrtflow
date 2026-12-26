@@ -120,6 +120,8 @@ export function chart() {
     pinned = false
     current = -1
     cursor.hidden = tip.hidden = true
+    tip.replaceChildren()
+    area.removeAttribute('aria-valuetext')
   }
   function focus(index) {
     if (!points.length) return
@@ -388,8 +390,6 @@ export function chart() {
       data = mode = options = windowRange = null
       points = []
       area.replaceChildren()
-      tip.replaceChildren()
-      area.removeAttribute('aria-valuetext')
       return
     }
     if (
@@ -405,7 +405,7 @@ export function chart() {
       hide()
     }
     data = next
-    options = { ...opts }
+    options = { ...opts, events: opts.privacy ? [] : opts.events }
     draw()
   }
 }

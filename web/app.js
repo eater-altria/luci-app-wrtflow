@@ -549,6 +549,14 @@ function refreshDisplay() {
     s.filter = $('search').value = ''
     $('toast').hidden = true
     for (const id of ['events', 'download', 'about']) $(id).close()
+    exportData = exportSvg = null
+    for (const id of ['event-list', 'export-info', 'help', 'toast']) $(id).replaceChildren()
+    // Hidden plots have zero width, so a resize-based redraw cannot clear them.
+    renderChart(null, s)
+    if (s.external || s.view !== 'overview') {
+      $('overview-cards').replaceChildren()
+      $('overview-cards')._html = null
+    }
   }
   render()
   if (s.external) load(false)
