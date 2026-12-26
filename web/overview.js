@@ -16,8 +16,8 @@ const eventLabels = new Map([
   ['wan.up:wan.up', '外网已连接'],
   ['wan.down:wan.down', '外网已断开'],
   ['wan.redial:wan.redial', '外网接口重新连接'],
-  ['quality.publicIPChanged:quality.publicIPChanged', '公网地址已确认变化'],
-  ['wan.ip:wan.ip', '接口地址变化'],
+  ['quality.publicIPChanged:quality.publicIPChanged', '公网 IP 已变化'],
+  ['wan.ip:wan.ip', '接口 IP 变化'],
   ['speed.complete:complete', '测速完成'],
   ['speed.complete:incomplete', '测速未完成'],
   ['quality.change:up', '探测恢复正常'],
@@ -55,7 +55,7 @@ export function cardValues(d, info, bits, privacy) {
   const period = (p) =>
     p?.covered > 0 && Number.isFinite(p.down) && Number.isFinite(p.up)
       ? [format(p.down + p.up), '已记录 ' + duration(p.covered)]
-      : [missing, '暂无覆盖记录']
+      : [missing, '暂无数据']
   const issues = info?.issues
   const events = info?.events?.slice().sort((a, b) => b.at - a.at)
   const rtt = info?.signals?.['quality.rtt']
@@ -66,7 +66,7 @@ export function cardValues(d, info, bits, privacy) {
       ? failures + ' 项异常'
       : issues.length + ' 项提示'
     : issues && Object.keys(info?.signals || {}).length
-      ? '未发现异常'
+      ? '运行正常'
       : missing
   return {
     live: ['↓ ' + speed('down'), '↑ ' + speed('up')],
@@ -81,13 +81,13 @@ export function cardValues(d, info, bits, privacy) {
           ? '问题详情已隐藏'
           : issue.message
         : Number.isFinite(rtt)
-          ? '往返延迟 ' + numeric(rtt, 1) + ' ms'
-          : '暂无延迟记录'
+          ? '延迟 ' + numeric(rtt, 1) + ' ms'
+          : '暂无延迟数据'
     ],
     events: events?.length
       ? [stamp(events[0].at, 'hm'), privacy ? '事件详情已隐藏' : events[0].message]
-      : [missing, events ? '暂无事件' : '暂无记录'],
-    alerts: [info?.activeAlerts ?? missing, '条未恢复告警']
+      : [missing, events ? '暂无事件' : '暂无数据'],
+    alerts: [info?.activeAlerts ?? missing, '条未恢复']
   }
 }
 export function overview(s, d) {

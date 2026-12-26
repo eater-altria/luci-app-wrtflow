@@ -97,14 +97,14 @@ function seriesPath(points, key, base, kind) {
 
 const emptyMessage = (data) =>
   !data
-    ? '正在读取采样记录…'
+    ? '正在加载数据…'
     : !data.first
-      ? '正在采集，首个采样约需 5 秒。'
+      ? '正在采集数据，约 5 秒后显示。'
       : data.to <= data.first
-        ? '所选时段早于首条记录。请换一个时段。'
+        ? '所选时段早于最早记录，请换个时间段。'
         : data.target === 'wan' && !data.wan
-          ? '外网接口未连接。可在网络接口中查看其他网卡。'
-          : '此时段没有采样记录，请换一个时段。'
+          ? '外网接口未连接，可在“网络接口”查看其他网卡。'
+          : '这个时段没有数据，请换个时间段。'
 
 // Both charts select complete sampling bins. A vertical touch still scrolls the page.
 function gestures(
@@ -251,7 +251,7 @@ function gestures(
   }
 }
 
-const instructions = '方向键查看，拖动或按住 Shift 配合方向键再按回车框选，双击或按 0 重置，长按锁定'
+const instructions = '方向键切换时间点，拖动或 Shift+方向键加回车可框选放大，双击或按 0 重置，长按锁定'
 
 export function chart() {
   let data,
@@ -421,7 +421,7 @@ export function chart() {
     )
     $('peak').disabled = peakIndex < 0
     $('peak').textContent =
-      peakIndex < 0 ? '无采样' : '区间峰值 ' + format(mode.max, mode.rate, options.bits)
+      peakIndex < 0 ? '无采样' : '峰值 ' + format(mode.max, mode.rate, options.bits)
     if (peakIndex >= 0)
       body +=
         '<circle cx="' +
@@ -444,7 +444,9 @@ export function chart() {
     area.setAttribute('aria-valuemax', length - 1)
     $('unit').hidden = false
     $('unit').innerHTML = esc(unit) + (mode.rate ? icon('arrow-up-down') : '')
-    $('unit').title = mode.rate ? '切换为' + (options.bits ? '字节每秒' : '比特每秒') : '每个时间段的流量'
+    $('unit').title = mode.rate
+      ? '切换为' + (options.bits ? '字节/秒 (B/s)' : '比特/秒 (bit/s)')
+      : '各分段流量'
     $('unit').disabled = !mode.rate
     $('unit').setAttribute('aria-label', unit + '，' + $('unit').title)
     const maxDown = Math.max(...values.map((p) => p.d)),
@@ -458,7 +460,7 @@ export function chart() {
       '，最高上传 ' +
       format(maxUp, mode.rate, options.bits) +
       '。'
-    if (peakIndex < 0) $('chart-summary').textContent = '此区间无采样。' + instructions
+    if (peakIndex < 0) $('chart-summary').textContent = '当前区间无采样。' + instructions
     // Keep the selected time, not its shifting index in the live series.
     if (pinnedAt !== undefined) {
       current = points.findIndex((p) => p.a <= pinnedAt && pinnedAt < p.z)
@@ -661,7 +663,7 @@ export function multiChart(
     const toggle = document.createElement('input')
     toggle.type = 'checkbox'
     toggle.checked = line.visible
-    toggle.setAttribute('aria-label', '显示曲线 ' + line.name)
+    toggle.setAttribute('aria-label', '显示 ' + line.name + ' 曲线')
     label.style.setProperty('--tone', line.tone)
     label.append(toggle, document.createElement('i'), document.createTextNode(line.name))
     row.append(label)
@@ -688,7 +690,7 @@ export function multiChart(
       area.setAttribute('aria-valuenow', Math.max(0, bins.length - 1))
     }
     svg.querySelector('.mc-guide')?.remove()
-    readout.textContent = peak ? '拖动框选，双击重置，长按锁定。虚线区域为无采样区间。' : '暂无记录'
+    readout.textContent = peak ? '拖动框选放大，双击重置，长按锁定；虚线表示无采样' : '暂无记录'
   }
   // The persistent inspector and transient guide share the visible bins and series.
   function inspect(i) {
@@ -755,7 +757,7 @@ export function multiChart(
     controls.zoom.disabled = bins.length < 3
     controls.out.disabled = controls.reset.disabled = !windowRange
     controls.peak.disabled = !peak
-    controls.peak.textContent = peak ? '区间峰值 ' + amount(peak.value) : '无采样'
+    controls.peak.textContent = peak ? '峰值 ' + amount(peak.value) : '无采样'
     syncExport()
     area.setAttribute('aria-valuemax', Math.max(0, bins.length - 1))
     area.tabIndex = bins.length ? 0 : -1
@@ -786,7 +788,7 @@ export function multiChart(
       body += `<g data-index="${l.i}"><title>${esc(l.name)}</title>
      <path d="${path}" fill="none" stroke="${l.tone}" stroke-width="3" stroke-linecap="round"/>
      <path d="${path}" fill="none" stroke="transparent" stroke-width="14" stroke-linecap="round"/>
-     <circle class="mc-peak" cx="${round(x((p.a + p.z) / 2))}" cy="${y(p.value)}" r="4" fill="var(--bg-cell)" stroke="${l.tone}" stroke-width="2"><title>${esc(l.name)} · 区间峰值 ${amount(p.value)} · ${time(p.a)}</title></circle></g>`
+     <circle class="mc-peak" cx="${round(x((p.a + p.z) / 2))}" cy="${y(p.value)}" r="4" fill="var(--bg-cell)" stroke="${l.tone}" stroke-width="2"><title>${esc(l.name)} · 峰值 ${amount(p.value)} · ${time(p.a)}</title></circle></g>`
     }
     svg.innerHTML = body
     if (pinnedAt != null) current = bins.findIndex((b) => b.a <= pinnedAt && b.z > pinnedAt)

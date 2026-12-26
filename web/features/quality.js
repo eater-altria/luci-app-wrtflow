@@ -88,7 +88,7 @@ function probeHistory(d, ctx, date, state) {
     if (!groups.has(id)) groups.set(id, [])
     groups.get(id).push(row)
   }
-  if (!groups.size) return '<p>所选时段没有保留的主动探测记录。</p>'
+  if (!groups.size) return '<p>所选时间段内没有探测记录。</p>'
   const ids = [...groups.keys()]
   if (!groups.has(state.key)) {
     state.key = ids[0]
@@ -110,7 +110,7 @@ function probeHistory(d, ctx, date, state) {
         ' · ' +
         protocol(r.kind) +
         ' · ' +
-        (r.path === 'proxy' ? '代理' : '直接') +
+        (r.path === 'proxy' ? '代理' : '直连') +
         series(r) +
         '</option>'
       )
@@ -150,7 +150,7 @@ function probeHistory(d, ctx, date, state) {
       : `<figure class="wq-trend wq-latency"><figcaption>平均 RTT<small>峰值 ${ms(peak)}</small></figcaption>
   <svg aria-hidden="true" viewBox="0 0 300 75" preserveAspectRatio="none"><path class="wq-axis" d="M0 2H300 M0 37H300 M0 72H300"/>${marks}</svg>
   <div class="wq-range"><span>${date(from)}</span><span>${date(to)}</span></div>
-  <p>空白为缺测，底部短线表示该时段全部探测失败。</p></figure>`
+  <p>空白处表示无数据，底部短横线表示该时段探测全部失败。</p></figure>`
   const pages = Math.ceil(events.length / 12)
   state.page = Math.max(0, Math.min(state.page, pages - 1))
   const end = events.length - state.page * 12
@@ -164,10 +164,10 @@ function probeHistory(d, ctx, date, state) {
           list(
             events.slice(Math.max(0, end - 12), end),
             (e) =>
-              `<strong>${date(e.at)} · ${name({ down: '确认离线', recovered: '恢复在线', observed: '异常观测或依据变化' }, e.event)}</strong><p>${e.state ? name(states, e.state) : '确认中'} · ${e.issues.map((k) => name(issues, k)).join('、') || '无附加诊断'}</p>`
+              `<strong>${date(e.at)} · ${name({ down: '确认离线', recovered: '恢复在线', observed: '发现异常或诊断变化' }, e.event)}</strong><p>${e.state ? name(states, e.state) : '确认中'} · ${e.issues.map((k) => name(issues, k)).join('、') || '无附加说明'}</p>`
           )
       )
-    : '<p>所选时段没有记录到故障或诊断变化。</p>'
+    : '<p>所选时间段内没有故障或异常记录。</p>'
   return (
     `<label>探测目标<select data-series>${choices}</select></label>` +
     chart +
@@ -181,9 +181,9 @@ function probeHistory(d, ctx, date, state) {
           `<strong>${date(r.from)} 至 ${date(r.to)}</strong><p>${num(r.samples, ' 次')} · RTT ${ms(r.rtt)} · 抖动 ${ms(r.jitter)} · 失败率 ${num(r.lossPct, '%')}</p>`
       )
     ) +
-    '<p>最多保留 2048 次目标观测。最早记录于 ' +
+    '<p>最多保留 2048 条探测记录（最早一条在 ' +
     date(d.probeOldest) +
-    '。诊断依据来自当时的探测窗口。</p>'
+    '），诊断结果基于当时的探测数据。</p>'
   )
 }
 function report(d, ctx, state) {
@@ -205,11 +205,11 @@ function report(d, ctx, state) {
         '每日明细',
         list(d.days, (x) =>
           x.covered > 0
-            ? `<strong>${esc(x.date)} · 在线 ${num(x.onlinePct, '%')}</strong><p>覆盖 ${num(x.covered, ' 秒')} · 断网 ${num(x.count, ' 次')} · 累计 ${num(x.offline, ' 秒')} · 最长 ${num(x.longest, ' 秒')}</p>`
-            : esc(x.date) + ' · 无覆盖'
+            ? `<strong>${esc(x.date)} · 在线 ${num(x.onlinePct, '%')}</strong><p>已统计 ${num(x.covered, ' 秒')} · 断网 ${num(x.count, ' 次')} · 累计 ${num(x.offline, ' 秒')} · 最长 ${num(x.longest, ' 秒')}</p>`
+            : esc(x.date) + ' · 无记录'
         )
       )
-    : '<p>所选时段暂无 WAN 覆盖</p>'
+    : '<p>所选时间段内暂无 WAN 在线记录</p>'
   const latest = [...d.speeds].reverse().find((s) => s.ok)
   const speeds =
     (latest
@@ -229,10 +229,10 @@ function report(d, ctx, state) {
           list(
             d.speeds,
             (s) =>
-              `<strong>${date(s.at)} · ${s.ok ? '完成' : '未完成'}</strong><p>下载 ${throughput(s.down)} · 上传 ${throughput(s.up)} · 空载 ${ms(s.idle)} · 负载 ${ms(s.loaded)}</p><p>测速载荷 ↓ ${measured(s.downBytes) ? format(s.downBytes) : '—'} ↑ ${measured(s.upBytes) ? format(s.upBytes) : '—'}</p>`
+              `<strong>${date(s.at)} · ${s.ok ? '完成' : '未完成'}</strong><p>下载 ${throughput(s.down)} · 上传 ${throughput(s.up)} · 空载 ${ms(s.idle)} · 负载 ${ms(s.loaded)}</p><p>测速流量 ↓ ${measured(s.downBytes) ? format(s.downBytes) : '—'} ↑ ${measured(s.upBytes) ? format(s.upBytes) : '—'}</p>`
           )
         )
-      : '<p>所选时段暂无测速记录</p>')
+      : '<p>所选时间段内暂无测速记录</p>')
   const publicLog = ctx.privacy
     ? ''
     : history(
@@ -256,7 +256,7 @@ function report(d, ctx, state) {
               x.kind
             )
         ) +
-          '<p>仅记录观测类型，最多显示 128 条。不同地址族分别建立基线。服务重启或更换端点后重新建立基线。</p>'
+          '<p>这里只记录变化类型（不保存具体 IP），最多显示 128 条。IPv4 和 IPv6 分开统计；服务重启或更换查询地址后，会重新记录首次观测。</p>'
       )
   const diagnostics = d.issues.length
     ? list(d.issues, (s) => {
@@ -269,11 +269,11 @@ function report(d, ctx, state) {
       })
     : ''
   return (
-    title('WAN · ' + name(states, d.wan), availability + '<p>在线率仅统计有覆盖的时段。</p>') +
+    title('WAN · ' + name(states, d.wan), availability + '<p>在线率只按有监控记录的时段计算。</p>') +
     title(
       '测速历史' + (d.running ? ' · 进行中' : ''),
       (d.lastSpeed > 0 && (d.lastSpeed < ctx.from || d.lastSpeed >= ctx.to)
-        ? '<p>最近测速启动于 ' + date(d.lastSpeed) + '，在所选区间之外。</p>'
+        ? '<p>最近一次测速开始于 ' + date(d.lastSpeed) + '，在所选区间之外。</p>'
         : '') + speeds
     ) +
     title(
@@ -281,7 +281,7 @@ function report(d, ctx, state) {
       list(
         d.probes.filter((p) => !ctx.privacy || p.kind !== 'publicip'),
         (p) =>
-          `<strong>${ctx.privacy ? '目标' : esc(p.id)} · ${protocol(p.kind)} · ${family(p.family)} · ${p.path === 'proxy' ? '代理' : '直接'} · ${p.state ? name(states, p.state) : '确认中'}</strong>${p.kind === 'publicip' ? '<p>公网观测 · ' + family(p.publicFamily) + '</p>' : ''}${stats(
+          `<strong>${ctx.privacy ? '目标' : esc(p.id)} · ${protocol(p.kind)} · ${family(p.family)} · ${p.path === 'proxy' ? '代理' : '直连'} · ${p.state ? name(states, p.state) : '确认中'}</strong>${p.kind === 'publicip' ? '<p>公网观测 · ' + family(p.publicFamily) + '</p>' : ''}${stats(
             [
               ['平均 RTT', ms(p.rtt)],
               ['抖动', ms(p.jitter)],
@@ -299,8 +299,8 @@ function report(d, ctx, state) {
         diagnostics +
         history(
           'help',
-          '如何解读探测结果',
-          '<p>接口在线不保证互联网可达。丢包按探测失败次数估算，权限和目标服务也可能影响结果。直接路径未显式设置代理，无法排除透明代理。代理失败也可能来自目标。</p>'
+          '如何看懂探测结果',
+          '<p>WAN 接口显示在线，不代表一定能访问互联网。丢包率按探测失败次数估算，路由器权限或目标服务器状态都可能影响结果。“直连”只是未单独配置代理，无法排除透明代理；同样，走代理失败也可能是目标网站本身的问题。</p>'
         )
     ) +
     title('探测历史', probeHistory(d, ctx, date, state)) +
@@ -311,7 +311,7 @@ function report(d, ctx, state) {
         (x) =>
           `${date(x.at)} · ${ctx.privacy ? 'WAN' : esc(x.name)} · ${redial(x)} ${ctx.privacy && x.address ? '••••' : esc(x.address)}`
       ) +
-        '<p>接口地址经过 NAT 后可能与公网出口不同。仅协议明确为 PPPoE 时单独统计拨号。</p>' +
+        '<p>如果上游做了 NAT，这里看到的接口地址可能和实际公网 IP 不同。只有明确使用 PPPoE 协议时，才会单独记录为重拨。</p>' +
         publicLog
     )
   )
@@ -340,11 +340,11 @@ function editor(form, c) {
   const s = c.speed || {}
   form.innerHTML = `<h3>主动探测</h3>${toggle('enabled', '启用定期探测', c.enabled)}
  <div class="wq-fields">${field('interval', '间隔（秒）', c.interval ?? 60, 10, 3600)}${field('timeout', '超时（秒）', c.timeout ?? 4, 1, 8)}${field('fail', '连续失败次数', c.fail ?? 3, 1, 10)}${field('recover', '连续恢复次数', c.recover ?? 2, 1, 10)}</div>
- <p>最多 8 个目标。星号表示保留原地址。删除目标后，需重新填写位置变化的地址。</p>
- <p>公网地址探测仅访问你填写的 HTTPS 服务，服务会看到出口地址。响应须为单个纯文本公网 IP，最多 64 字节，不跟随重定向。</p>
+ <p>最多添加 8 个目标。输入框里的星号表示沿用原地址；如果删除了前面的目标，后面顺位前移的目标需要重新填写地址。</p>
+ <p>公网地址探测只会请求你填写的 HTTPS 接口（对方会看到你的出口 IP）。接口须直接返回单个纯文本公网 IP，不超过 64 字节，不支持重定向。</p>
  <div class="wq-targets"></div><button type="button">添加目标</button>
  <h3>测速</h3>${toggle('speed', '允许手动或定时测速', s.enabled)}
- <p>使用可信的 HTTP(S) 服务，每次最多下载和上传各 4 MiB。下载不足 64 KiB 时不计算下载速率。定时启用后可能立即测速。手动间隔至少 5 分钟。</p>
+ <p>请填写可信的 HTTP(S) 测速地址，每次测速上下行各消耗最多 4 MiB 流量（下载量不足 64 KiB 时不计入下载速率）。开启定时测速后可能会立即触发一次，手动测速至少需间隔 5 分钟。</p>
  <div class="wq-fields">${field('download', '下载地址（GET / HEAD）', s.download?.url)}${field('upload', '上传地址（POST）', s.upload?.url)}${field('minutes', '定时间隔（0 关闭，60–10080 分钟）', s.minutes ?? 0, 0, 10080)}</div>
  <button type="submit">保存设置</button>`
   const box = form.querySelector('.wq-targets'),
@@ -372,16 +372,16 @@ function editor(form, c) {
       f.url.parentElement.firstChild === f.url && f.url.before(document.createTextNode(' '))
       f.url.parentElement.firstChild.textContent = {
         icmp: '目标 IP',
-        tcp: '目标 IP 和端口（IP:端口）',
+        tcp: '目标地址（IP:端口）',
         http: 'HTTP(S) 地址',
-        publicip: '公网地址查询服务（HTTPS）',
+        publicip: '公网 IP 查询地址（HTTPS）',
         dns: 'DNS 服务器（IP:端口）'
       }[k]
     }
     function pathChanged() {
       if (f.url.value === '********') {
         f.url.value = ''
-        f.url.placeholder = '代理路径已变更，请重新填写目标地址'
+        f.url.placeholder = '代理设置已变动，请重新填写目标地址'
       }
       sync()
     }
@@ -454,7 +454,7 @@ function payload(form) {
 }
 export async function mount(root, ctx) {
   root.innerHTML =
-    '<div class="wq"><div role="status">正在读取网络质量…</div><div class="wq-report"></div><div class="wq-admin"></div></div>'
+    '<div class="wq"><div role="status">正在加载网络质量数据…</div><div class="wq-report"></div><div class="wq-admin"></div></div>'
   const output = root.querySelector('.wq-report'),
     status = root.querySelector('[role=status]'),
     admin = root.querySelector('.wq-admin')
@@ -516,14 +516,14 @@ export async function mount(root, ctx) {
       c = await ctx.config('quality')
     } catch {
       if (valid()) {
-        admin.textContent = '读取质量设置失败，请刷新重试'
+        admin.textContent = '加载网络质量设置失败，请刷新页面重试'
         mode = undefined
       }
       return
     }
     if (!valid()) return
     admin.innerHTML =
-      '<button type="button" disabled>立即测速</button><div role="status"></div><form></form><button type="button" hidden>放弃草稿并重新读取设置</button>'
+      '<button type="button" disabled>立即测速</button><div role="status"></div><form></form><button type="button" hidden>放弃未保存修改并重新加载</button>'
     const run = admin.querySelector('button'),
       form = admin.querySelector('form')
     const note = admin.querySelector('[role=status]'),
@@ -543,7 +543,7 @@ export async function mount(root, ctx) {
       reload.hidden = false
       note.textContent =
         syncWarning ||
-        '配置版本缺失、已在其他会话更新或服务已重启。草稿仍保留，请重新读取设置后再保存或测速。'
+        '配置可能已在其他会话更新、服务已重启或版本信息缺失。你当前的修改仍保留在表单中，请重新加载设置后再保存或测速。'
       if (first) ctx.toast(note.textContent)
     }
     const sync = () => {
@@ -582,7 +582,7 @@ export async function mount(root, ctx) {
         editor(form, c)
         reload.hidden = true
         note.textContent =
-          warning || (c.enabled ? '设置已保存，探测已启用。' : '设置已保存，主动探测已关闭。')
+          warning || (c.enabled ? '设置已保存，定期探测已开启。' : '设置已保存，主动探测已关闭。')
         ctx.toast(warning || '设置已保存')
         await refresh()
       } catch (err) {
@@ -590,17 +590,17 @@ export async function mount(root, ctx) {
           const code = err?.code || err?.message
           if (code === 'config_changed') return conflict()
           const hints = new Map([
-            ['public_url', '请填写不含登录信息或片段的 HTTPS 公网地址查询服务。'],
-            ['need_target', '请先添加探测目标。'],
-            ['duplicate_id', '每个目标的标识必须唯一。'],
-            ['minutes', '定时间隔请填 0 或 60 至 10080 分钟。'],
-            ['need_speed', '请同时填写下载和上传地址。']
+            ['public_url', '请填写有效的 HTTPS 查询地址，不要包含账号密码、# 号或反斜杠。'],
+            ['need_target', '开启定期探测前，请至少添加一个探测目标。'],
+            ['duplicate_id', '目标标识不能重复，请修改后再保存。'],
+            ['minutes', '定时间隔请填 0（关闭）或 60–10080 分钟。'],
+            ['need_speed', '开启测速时，需要同时填写下载和上传地址。']
           ])
           note.textContent =
             hints.get(code) ||
             (code === 'missing_secret'
-              ? '地址或代理路径已变化，请重新填写相关地址。'
-              : '保存失败，草稿已保留。请检查目标、代理路径和间隔。')
+              ? '目标顺序或代理设置已变动，请重新填写对应的地址。'
+              : '保存失败，表单内容已保留。请检查探测目标、代理设置和间隔参数。')
           ctx.toast(note.textContent)
         }
       } finally {
@@ -631,7 +631,7 @@ export async function mount(root, ctx) {
       } catch (err) {
         if (valid()) {
           if ((err?.code || err?.message) === 'config_changed') return conflict()
-          note.textContent = '无法开始测速，请确认已启用测速，且距上次启动满 5 分钟。'
+          note.textContent = '暂时无法启动测速，请确认已开启测速功能，且距离上次测速已满 5 分钟。'
           ctx.toast(note.textContent)
         }
       } finally {
@@ -670,7 +670,7 @@ export async function mount(root, ctx) {
       running = !!d.running
       if (running) {
         if (budget) poll()
-        else if (manual) status.textContent = '测速状态尚未确认，请刷新页面。'
+        else if (manual) status.textContent = '暂时还没等到测速结果，请稍后刷新页面查看。'
       } else {
         if (manual) {
           const note = admin.querySelector('[role=status]')
@@ -679,12 +679,12 @@ export async function mount(root, ctx) {
           if (note)
             note.textContent =
               started < ctx.from || started >= ctx.to
-                ? '测速已结束，启动时间在所选区间之外。请切换至最近时段查看。'
+                ? '测速已结束，启动时间在所选区间之外，请切换到最近时段查看。'
                 : result?.ok
                   ? '测速已完成。'
                   : result
-                    ? '测速未完成，请检查服务响应和下载载荷。'
-                    : '测速已结束，所选时段没有对应记录。'
+                    ? '测速未完成，请检查测速服务是否正常响应、下载数据量是否充足。'
+                    : '测速已结束，但在当前所选时段内未找到对应记录。'
         }
         stop()
       }
@@ -693,12 +693,12 @@ export async function mount(root, ctx) {
       if (ticket === seq && !ctx.signal.aborted) {
         const changed = (err?.code || err?.message) === 'config_changed'
         if (changed) summaryVersion = null
-        status.textContent = changed ? '质量配置已变化，请重新读取。' : '读取失败，请刷新重试'
+        status.textContent = changed ? '网络质量配置已变更，请重新加载。' : '加载失败，请刷新页面重试'
         output.replaceChildren()
         if (budget) poll()
         else if (manual) {
           const note = admin.querySelector('[role=status]')
-          if (note) note.textContent = '测速状态读取失败，请刷新页面。'
+          if (note) note.textContent = '获取测速状态失败，请刷新页面重试。'
         }
         running = true
         updateButton()

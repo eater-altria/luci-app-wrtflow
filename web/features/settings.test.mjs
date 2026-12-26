@@ -137,8 +137,8 @@ test('settings in an offline browser', async (t) => {
     assert.equal(await loc('#feature img').count(), 0)
     assert.match(await page.innerText('[data-system]'), /<img/)
     assert.match(await page.innerText('[data-system]'), /1,234 \/ 212,992/)
-    assert.match(await page.innerText('[data-system]'), /2 帧等待持久化/)
-    assert.match(await page.innerText('[data-storage]'), /90 天.*提前裁剪/)
+    assert.match(await page.innerText('[data-system]'), /2 帧等待写入磁盘/)
+    assert.match(await page.innerText('[data-storage]'), /90 天.*提前清理/)
     assert.match(await page.innerText('[data-storage]'), /24 小时.*4 份/)
     assert.match(
       await page.innerText('[data-storage]'),
@@ -369,7 +369,7 @@ test('settings in an offline browser', async (t) => {
     await page.waitForFunction(() =>
       document.querySelector('[data-feedback]').textContent.includes('已完成')
     )
-    assert.doesNotMatch(await page.innerText('[data-system]'), /帧等待持久化/)
+    assert.doesNotMatch(await page.innerText('[data-system]'), /帧等待写入磁盘/)
   })
   await t.test('selection, cancellation, restore failure, confirmed deletion and maintenance', async () => {
     await page.selectOption('[data-backups]', '1')
@@ -715,7 +715,7 @@ test('settings in an offline browser', async (t) => {
     assert.match(await page.innerText('[data-last]'), /加载历史.*失败/)
     const status = await page.innerText('[data-storage]')
     assert.match(status, /旧版.*5 KB/)
-    assert.match(status, /已变化/)
+    assert.match(status, /有变动/)
     assert.match(status, /备份.*挂载/)
     await page.evaluate(() => Object.assign(disk, { lastResult: 'ok', problem: '' }))
     await update()

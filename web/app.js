@@ -52,12 +52,12 @@ let data = null,
 const currentTime = () =>
   data ? data.now + Math.floor((Date.now() - received) / 1000) : Math.floor(Date.now() / 1000)
 const unavailable = {
-  unavailable: '采集服务没有响应，请检查路由器上的 wrtflow 服务。',
-  unknown_target: '找不到这台设备或接口的记录，请返回列表重新选择。',
-  invalid_time: '时段无效。请检查起止时间，单次查询不能超过 93 天。',
-  invalid_query: '无法读取查询条件，请重新选择时段。',
+  unavailable: '采集服务无响应，请检查路由器上的 wrtflow 服务是否正常运行。',
+  unknown_target: '没找到这台设备或接口的记录，请返回列表重新选择。',
+  invalid_time: '时间范围无效，请检查起止时间（单次最多查 93 天）。',
+  invalid_query: '查询参数有误，请重新选择时段。',
   session: 'LuCI 登录已过期，请重新登录。',
-  network: '暂时无法连接路由器，稍后会自动重试。'
+  network: '暂时连不上路由器，稍后会自动重试。'
 }
 
 const zone = Intl.DateTimeFormat().resolvedOptions().timeZone
@@ -136,8 +136,8 @@ const pendingWrites = new Map()
 // A stale storage entry must not override an acknowledgement received via
 // the channel if storage permissions changed after dispatch.
 const confirmedWrites = new Set()
-const writeWarning = '设备写入结果未确认，导出已暂停。请一分钟后核对档案并重新加载页面。'
-const pendingWarning = '正在核对设备修改，当前排行可能已过期，导出已暂停。'
+const writeWarning = '设备修改结果未确认，已暂停导出。请一分钟后核对设备信息并刷新页面。'
+const pendingWarning = '正在同步设备修改，当前排行可能不是最新，导出已暂停。'
 const warning = document.createElement('div')
 warning.className = 'notice'
 warning.setAttribute('role', 'status')
@@ -644,7 +644,7 @@ async function load(interactive = true, explicitRange = false, preempt = explici
 const legacySpan = 93 * 86400
 const analyticsSpan = 366 * 86400 + 2 * 3600
 const maxSpan = () => (s.view === 'analytics' ? analyticsSpan : legacySpan)
-const spanLabel = () => (s.view === 'analytics' ? '366 天零 2 小时' : '93 天')
+const spanLabel = () => (s.view === 'analytics' ? '366 天 2 小时' : '93 天')
 function route() {
   if (failure === 'session') return
   invalidateExport()
@@ -658,7 +658,7 @@ function route() {
   if (s.custom && s.custom[1] - s.custom[0] > maxSpan()) {
     const end = s.custom[1]
     s.custom = [end - maxSpan(), end]
-    toast('此页最多支持 93 天，已保留所选时段的最后 93 天。')
+    toast('当前页面最多查 93 天，已自动截取最后 93 天。')
   }
   failure = false
   $('feature').hidden = !s.external
@@ -730,10 +730,10 @@ function dateDialog() {
 }
 function renderDateNote() {
   $('date-note').textContent =
-    '按浏览器本地时间查询，最长 ' +
+    '按本机时间查询，单次最长 ' +
     spanLabel() +
-    '。' +
-    (data?.first ? '最早记录为 ' + stamp(data.first, 'display') + '。' : '')
+    (data?.first ? '；最早记录于 ' + stamp(data.first, 'display') : '') +
+    '。'
 }
 function readLocal(field) {
   const original = Number(field.dataset.seconds)
@@ -755,13 +755,13 @@ $('date-form').addEventListener('submit', (e) => {
   const invalid = $('invalid')
   invalid.textContent =
     !a || !b
-      ? '本地时间不存在，请检查日期和夏令时切换时段。'
+      ? '这个时间点不存在，请检查日期或夏令时切换。'
       : b <= a
-        ? '结束时间应晚于开始时间。'
+        ? '结束时间必须晚于开始时间。'
         : b - a > maxSpan()
-          ? '请选择 ' + spanLabel() + '以内的时段。'
+          ? '单次查询不能超过 ' + spanLabel() + '。'
           : a > currentTime() || b > currentTime()
-            ? '请选择当前时间之前的时段。'
+            ? '不能选择未来的时间。'
             : ''
   invalid.hidden = !invalid.textContent
   if (!invalid.hidden) return
@@ -936,7 +936,7 @@ function saveDisplay() {
   try {
     localStorage.setItem(storeKey, JSON.stringify(preferences(s)))
   } catch {
-    toast('无法保存偏好，仅本次浏览有效')
+    toast('偏好保存失败，仅本次浏览有效')
   }
 }
 function applyDisplay(prefs) {
@@ -951,13 +951,13 @@ function displayControls() {
     `<label><input type="checkbox" data-option="${name}" ${checked ? 'checked' : ''}>${label}</label>`
   $('settings-options').innerHTML =
     option('privacy', '隐私模式', s.privacy) +
-    '<p class="note">隐藏看板和导出中的设备标识，暂停管理写入。切换会关闭当前编辑并丢弃未保存内容。详情链接仍包含原始键。</p>' +
-    option('binary', '使用二进制字节单位（MiB、GiB）', s.binary) +
-    option('bits', '速率使用比特每秒', s.bits) +
+    '<p class="note">隐藏页面和导出中的设备名、IP 和 MAC，并锁定配置修改。切换会丢弃当前未保存的编辑，但地址栏链接仍含原始 ID。</p>' +
+    option('binary', '二进制单位（MiB、GiB）', s.binary) +
+    option('bits', '速率使用比特单位（bit/s）', s.bits) +
     '<label class="date-order">日期格式<select data-option="dateOrder">' +
     '<option value="ymd">年-月-日</option><option value="mdy">月/日/年</option>' +
     '<option value="dmy">日/月/年</option></select></label>' +
-    option('hour12', '使用 12 小时制', s.hour12) +
+    option('hour12', '12 小时制', s.hour12) +
     (document.fullscreenEnabled
       ? '<button class="text-button" data-action="fullscreen">' +
         icon(document.fullscreenElement ? 'minimize' : 'maximize') +
@@ -1084,7 +1084,7 @@ const actions = {
       if (document.fullscreenElement) await document.exitFullscreen()
       else await document.documentElement.requestFullscreen()
     } catch {
-      toast('浏览器未允许全屏显示')
+      toast('无法进入全屏，请检查浏览器权限')
     }
   },
 

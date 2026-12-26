@@ -174,7 +174,7 @@ export function summary(s, d) {
           ].filter(Boolean)
         : [
             detail.present ? '已连接' : '未连接',
-            detail.role === 'lan' ? '下载按发送统计，上传按接收统计' : '下载按接收统计，上传按发送统计'
+            detail.role === 'lan' ? '下载计网卡发送，上传计网卡接收' : '下载计网卡接收，上传计网卡发送'
           ]
     $('detail').innerHTML = icon(deviceIcon(detail)) + '<span>' + info.map(esc).join('　') + '</span>'
   }
@@ -187,12 +187,12 @@ export function summary(s, d) {
         : '—'
   const third =
     s.range === 'live'
-      ? '最近 10 分钟'
+      ? '近 10 分钟'
       : s.range === 'today'
         ? '今天'
         : s.range === 'custom'
           ? '所选时段'
-          : { hour: '最近 1 小时', week: '最近 7 天', month: '最近 30 天' }[s.range]
+          : { hour: '近 1 小时', week: '近 7 天', month: '近 30 天' }[s.range]
   const stats = [
     ['down', 'arrow-down-circle', '下载流量', d.total.down, recent('down')],
     ['up', 'arrow-up-circle', '上传流量', d.total.up, recent('up')],
@@ -224,38 +224,38 @@ export function summary(s, d) {
   $('period').textContent = stamp(d.from, fmt) + ' – ' + stamp(d.to, fmt)
   const part = d.first && d.first > d.from && d.first < d.to
   let note = d.covered
-    ? (part ? '从 ' + stamp(first, 'full') + ' 开始记录，' : '') +
+    ? (part ? '自 ' + stamp(first, 'full') + ' 起，' : '') +
       '已记录 ' +
       duration(d.covered) +
       '，每点 ' +
       duration(d.step)
     : d.first
-      ? '首条记录在 ' + stamp(d.first)
-      : '等待首条记录'
-  if (d.covered && last - first - d.covered > 5) note += '，未采集 ' + duration(last - first - d.covered)
-  if (d.covered && d.resolution > 5) note += '。跨采样区间的流量按时间比例估算'
+      ? '最早记录于 ' + stamp(d.first)
+      : '等待首次采样'
+  if (d.covered && last - first - d.covered > 5) note += '，缺失 ' + duration(last - first - d.covered)
+  if (d.covered && d.resolution > 5) note += '（跨区间的流量按时间比例估算）'
   $('coverage').textContent = note
   const warnings = []
   if (d.deviceError && d.deviceError !== 'starting')
     warnings.push(
       {
-        unavailable: '终端计数暂时不可用，网卡仍在采集',
+        unavailable: '终端流量统计暂不可用，接口统计不受影响',
         lan: '等待局域网接口就绪',
-        capacity: '终端计数已达容量上限'
-      }[d.deviceError] || '终端计数暂时不可用'
+        capacity: '终端统计数已达上限，新设备暂不计入'
+      }[d.deviceError] || '终端流量统计暂不可用'
     )
-  if (d.hardwareOffload) warnings.push('已开启硬件流量卸载，部分终端流量可能未计入')
+  if (d.hardwareOffload) warnings.push('已开启硬件加速（Offload），部分终端流量可能漏计')
   if (d.storeError)
     warnings.push(
       {
-        write: '暂时无法保存历史，请检查磁盘空间',
-        damaged: '部分历史文件无法读取，已跳过损坏的记录',
-        pruned: '存储已达上限，较早的历史已清理'
+        write: '历史数据写入失败，请检查存储空间',
+        damaged: '部分历史文件已损坏，读取时已自动跳过',
+        pruned: '存储空间已满，已自动清理较早记录'
       }[d.storeError]
     )
-  if (d.limited) warnings.push('达到采集容量上限，历史记录可能不完整')
-  if (d.ignoredRelays) warnings.push(d.ignoredRelays + ' 条转发计量规则未生效')
-  if (d.last && d.now - d.last > 20) warnings.push('采样已中断，请检查采集服务')
+  if (d.limited) warnings.push('已达采集上限，部分历史记录可能缺失')
+  if (d.ignoredRelays) warnings.push(d.ignoredRelays + ' 条转发规则未生效')
+  if (d.last && d.now - d.last > 20) warnings.push('数据已停止更新，请检查采集服务是否正常')
   $('notice').hidden = !warnings.length
   $('notice').innerHTML = warnings.length
     ? icon('triangle-alert') +
@@ -353,7 +353,7 @@ export function distribution(s, d) {
     mainLabel +
     '</div>'
   const slices = $('slices')
-  paint(slices, list || '<div class="empty">所选时段没有终端流量</div>')
+  paint(slices, list || '<div class="empty">此时段暂无终端流量</div>')
   // Keep the legend as the single keyboard and navigation target for each device.
   for (const button of slices.querySelectorAll('button[data-target]')) {
     button.onfocus = () => select(button.dataset.index)
@@ -401,7 +401,7 @@ export function table(s, d) {
     rows.sort((a, b) => (s.pinned.get(a.key) ?? Infinity) - (s.pinned.get(b.key) ?? Infinity))
   $('list-title').textContent = isLink ? '接口明细' : overview ? '终端排行' : '终端明细'
   $('count').textContent = q ? rows.length + ' / ' + visible.length : String(visible.length)
-  $('caption').textContent = (isLink ? '网络接口' : '终端设备') + '的流量明细，选择名称查看详情'
+  $('caption').textContent = (isLink ? '网络接口' : '终端设备') + '流量明细，点击名称查看详情'
   $('all').hidden = !overview
   $('search').placeholder = s.privacy ? '搜索显示名称' : isLink ? '搜索接口' : '搜索设备或 IP'
   $('search').setAttribute(
@@ -517,10 +517,10 @@ export function table(s, d) {
   paint($('rows'), items.join(''))
   $('list-empty').hidden = !!items.length
   $('list-empty').textContent = q
-    ? '没有匹配的结果，请更换关键词。'
+    ? '没找到匹配项，换个关键词试试。'
     : isLink
-      ? '未找到接口记录。'
-      : '所选时段还没有终端记录。'
+      ? '暂无接口记录。'
+      : '此时段暂无终端记录。'
   document.querySelector('.more').hidden = overview || rows.length <= max
   $('sort').value = s.sort
 }
@@ -529,15 +529,15 @@ export function relaySummary(d) {
   if (d?.private) return '隐私模式已隐藏转发计量规则。'
   const rules = Array.isArray(d?.relays) ? d.relays.slice(0, 32) : []
   const info = rules.length
-    ? '以下转发规则匹配了当前的 LAN 接口。仅凭规则不能确认所选时段是否测到流量。<br>' +
+    ? '当前 LAN 接口已匹配以下转发规则（仅看规则不能确认所选时段实际产生流量）：<br>' +
       rules.map(esc).join('<br>') +
-      '<br>路由器主动访问这些服务时，流量也可能计入终端统计。'
-    : '默认不统计路由器与内网服务之间的流量。'
+      '<br>路由器主动访问这些端口时，流量也可能归入对应终端。'
+    : '默认不统计路由器与内网服务之间的通信。'
   const warning =
     Number.isSafeInteger(d?.ignoredRelays) && d.ignoredRelays > 0
       ? '<br>' +
         esc(String(d.ignoredRelays)) +
-        ' 条规则未生效。请检查内网地址、协议和端口，最多启用 32 条不同的规则。'
+        ' 条规则未生效，请检查 IP、协议和端口（最多支持 32 条不重复规则）。'
       : ''
   return (
     info +
@@ -550,43 +550,43 @@ export function help(d) {
   const period = (value, unit) =>
     Number.isSafeInteger(value) && value > 0 ? ' ' + value + ' ' + unit : '未知'
   const summary = d?.first
-    ? '首条记录 ' +
+    ? '最早记录：' +
       stamp(d.first, 'display') +
-      '。最近保存 ' +
+      '；最近保存：' +
       stamp(d.saved, 'display') +
-      '。已用 ' +
+      '；已占空间 ' +
       format(d.diskBytes) +
-      '，上限 ' +
+      ' / ' +
       format(d.diskLimit) +
       '。'
-    : '等待采集服务返回记录。'
+    : '等待采集服务返回数据。'
   $('help').innerHTML = [
     [
       '外网总量',
-      '总览按选定的 WAN 接口汇总收发流量，包含路由器自身流量。多个接口按链路去重。PPPoE 默认按逻辑接口计量。管理员可改用独占承载接口，仅影响后续统计。网卡明细可能重复记录同一批流量，请勿将两层读数相加。'
+      '汇总所选 WAN 接口的收发流量（含路由器自身），多接口会自动按链路去重。PPPoE 默认统计逻辑接口，改用独占物理口后仅对后续数据生效。接口明细里物理口与逻辑口可能重复计数，不要直接相加。'
     ],
     [
       '终端统计',
-      '按 MAC 地址统计选定的多个 LAN 接口上与本地网段以外通信的单播流量，默认排除局域网互传。多个转发端口可分别计量，重复的服务规则会去重。服务流量不能再加到外网总量中。代理、协议开销和硬件卸载都可能造成差异。'
+      '按设备 MAC 统计所选 LAN 口访问外网的单播流量，默认不计局域网内互传。多个转发端口可分别统计，重复规则会自动去重，且服务流量不应再叠加到外网总量中。代理转发、协议开销或硬件加速可能导致终端合计与外网总量有出入。'
     ],
     [
       '代理流量',
-      'Nikki 即使选择 DIRECT（直连），也可能由路由器重新建立外部连接。本机记录的流量可能与终端统计重叠，不能把终端和本机流量相加作为外网总量。'
+      '使用 Nikki 时，即便走 DIRECT（直连），连接也可能由路由器代发。这类流量会同时出现在本机与终端统计中，切勿将两者相加当作外网总量。'
     ],
     ['转发计量', relaySummary(d)],
     [
       '曲线和时段',
-      '实时显示最近 10 分钟。采样间隔' +
+      '实时视图展示近 10 分钟，采样间隔' +
         period(d?.interval, '秒') +
-        '。所选时段的总流量为下载与上传之和。曲线可切换速率和分时流量。字节单位按显示偏好使用十进制或二进制，比特速率使用十进制。时间采用浏览器时区。'
+        '。总流量为下载与上传之和，趋势图可在速率和分时流量间切换。字节单位遵循显示偏好（十进制或二进制），比特速率固定为十进制，所有时间均按浏览器时区显示。'
     ],
     [
       '历史记录',
-      '保存间隔' +
+      '数据保存间隔' +
         period(d?.saveMinutes, '分钟') +
-        '，保留期限' +
+        '，最长保留' +
         period(d?.days, '天') +
-        '。较早的记录会合并汇总，实际保留时长受存储配额限制。断电可能丢失最近一次保存后的数据。暂停刷新不会停止采集。'
+        '。较早的数据会自动压缩合并，实际保留天数受存储上限影响。异常断电可能丢失上次保存后的记录；页面暂停刷新不影响后台采集。'
     ],
     ['本机存储', summary]
   ]

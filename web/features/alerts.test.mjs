@@ -100,14 +100,14 @@ test('alerts preserves edits and masks, revokes access immediately and uses rout
       const evidence = page.locator('.al-baseline')
       const text = await evidence.innerText()
       for (const part of [
-        '最近评估',
-        '下行 · 实际增幅 15%',
-        '最近一小时均速 2.3 B/s · 覆盖 100%',
-        '前一小时均速 2 B/s · 覆盖 90%',
-        '两段覆盖均需达到 90%',
-        '前一小时均速为零',
+        '最近检查',
+        '下行 · 增幅 15%',
+        '近 1 小时均速 2.3 B/s · 采样 100%',
+        '前 1 小时均速 2 B/s · 采样 90%',
+        '两段有效采样均需达 90%',
+        '前 1 小时均速为 0',
         '目标不可用',
-        '均速 — · 覆盖 0%'
+        '均速 — · 采样 0%'
       ])
         assert.ok(text.includes(part), text)
       assert.equal(await evidence.locator('img').count(), 0)
@@ -125,7 +125,7 @@ test('alerts preserves edits and masks, revokes access immediately and uses rout
         await refresh()
       })
       assert.equal(await evidence.count(), 0, 'future baseline visible after clock rollback')
-      assert.ok((await page.locator('.al-status').innerText()).includes('小时增幅暂无评估数据'))
+      assert.ok((await page.locator('.al-status').innerText()).includes('暂无小时增幅数据'))
       await page.evaluate(async () => {
         ctx.now += 4800
         await refresh()
@@ -346,12 +346,12 @@ test('rule editor exposes thresholds, enforces event constraints and preserves e
       })
       const row = page.locator('.al-rule')
       const summary = await row.locator('summary').innerText()
-      for (const part of ['严重', 'g:home', '滚动 30 天', '下行', '1 GiB'])
+      for (const part of ['严重', 'g:home', '近 30 天', '下行', '1 GiB'])
         assert.ok(summary.includes(part), summary)
       await row.locator('summary').click()
       const metric = row.locator('[name=metric]').first()
       assert.equal(await metric.locator('option').count(), 18)
-      assert.match(await metric.locator('[value="quality.redials"]').textContent(), /接口.*估计/)
+      assert.match(await metric.locator('[value="quality.redials"]').textContent(), /接口.*估算/)
       assert.match(await metric.locator('[value="quality.pppoeRedials"]').textContent(), /PPPoE.*确认/)
       assert.match(await metric.locator('[value="quality.publicIPChanged"]').textContent(), /公网.*确认/)
       assert.match(await metric.locator('[value="wan.ip"]').textContent(), /接口/)

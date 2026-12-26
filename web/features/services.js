@@ -24,9 +24,9 @@ function serviceForm(s = {}) {
  <button type="button" data-remove>移除</button></div>`
 }
 function editor(c) {
-  return `<details><summary>服务计量设置</summary><form><fieldset>
+  return `<details><summary>转发服务设置</summary><form><fieldset>
  <label class="wf-svc-check"><input name="autoServices" type="checkbox" ${c.autoServices ? 'checked' : ''}>自动发现 UCI 端口转发</label>
- <p>每 30 秒读取本机转发规则。手动配置优先，合计最多 32 项。仅支持单端口，不会开放或修改端口。</p>
+ <p>每 30 秒自动读取一次本机端口转发规则。手动添加的条目优先，手动与自动合计最多 32 项；仅支持单个端口，这里只做流量统计，不会新增或修改防火墙端口转发。</p>
  <div data-rows>${(c.services || []).map(serviceForm).join('')}</div>
  <button type="button" data-add>添加服务</button> <button type="submit">保存设置</button>
  </fieldset><output role="status"></output></form></details>`
@@ -53,7 +53,7 @@ function parse(form) {
 function render({ services }, ctx) {
   if (!Array.isArray(services) || services.length > 1024) throw Error()
   if (!services.length)
-    return '<section><h3>暂无服务记录</h3><p>检查所选时段、服务设置与 LAN 前缀。新规则需要两次有效采样。</p></section>'
+    return '<section><h3>暂无转发服务记录</h3><p>所选时段内还没有记录到服务流量。请检查时间范围、上方服务设置和内网网段；新规则生效后需连续两次有效采样才会显示。</p></section>'
   const pair = (label, d, u, t) => {
     if (!Number.isSafeInteger(t) || t < 0 || d < 0 || u < 0) throw Error()
     return `<div><strong>${label}</strong>${t ? `<div>↓ ${measured(d)}　↑ ${measured(u)}</div>` : ''}<small>${coverage(t, ctx)}</small></div>`
@@ -70,14 +70,14 @@ function render({ services }, ctx) {
  ${protocols.map((p) => `<div data-protocol="${p}"><h3>${p.toUpperCase()} · ${groups[p].length} 项</h3>${groups[p].join('')}</div>`).join('')}`
 }
 export async function mount(root, ctx) {
-  root.innerHTML = `<div class="wf-svc"><div class="wf-svc-head"><h2>转发服务</h2><button type="button" data-diag>查看计量诊断</button></div><p>只统计经过 DNAT 的 TCP 和 UDP 连接。下载为后端收到的流量，上传为回复。请求按入口、回复按出口分类。非对称路由可能使回复漏计或归入另一类。路由器主动连接及反向代理重连不计入。流量卸载可能造成漏计。</p><section data-editor></section><div data-live>正在读取…</div></div>`
+  root.innerHTML = `<div class="wf-svc"><div class="wf-svc-head"><h2>转发服务</h2><button type="button" data-diag>查看计量诊断</button></div><p>仅统计经过端口转发（DNAT）的 TCP 和 UDP 连接：后端收到的流量记为下载，返回的流量记为上传；外网入站与内网回流分别按请求入口和回复出口归类。若存在非对称路由，回复流量可能漏计或归入另一类；路由器自身主动发起的连接、反向代理重新建立的连接均不计入，开启流量卸载也可能导致漏计。</p><section data-editor></section><div data-live>正在读取…</div></div>`
   const config = root.querySelector('[data-editor]')
   config.onclick = (e) => {
     if (!ctx.writable || ctx.privacy) return
     if (e.target.closest('[data-add]')) {
       const rows = config.querySelector('[data-rows]')
       if (rows.childElementCount >= 32) {
-        config.querySelector('output').textContent = '手动服务已达 32 项。'
+        config.querySelector('output').textContent = '手动添加的服务已达 32 项上限。'
         return
       }
       rows.insertAdjacentHTML('beforeend', serviceForm())

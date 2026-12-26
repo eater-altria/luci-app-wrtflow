@@ -12,11 +12,11 @@ const operations = {
 }
 const results = { ok: '完成', failed: '失败', running: '进行中' }
 const problems = {
-  backup_unavailable: '备份目录不可用，请检查备份挂载点、目录权限和剩余空间。',
-  write: '历史写入失败，请检查挂载、目录权限和剩余空间。',
-  damaged: '部分历史损坏，请检查介质并核对备份。',
-  pruned: '历史已按容量上限裁剪，实际保留时间可能缩短。',
-  unavailable: '存储不可用，请检查挂载、目录权限和剩余空间。'
+  backup_unavailable: '备份目录不可用，请检查挂载点、目录权限和剩余空间。',
+  write: '历史数据写入失败，请检查磁盘挂载、目录权限和剩余空间。',
+  damaged: '部分历史数据已损坏，请检查存储设备并核对备份。',
+  pruned: '历史空间已达上限，部分旧记录已被清理，实际保留时间可能短于设定值。',
+  unavailable: '存储目录不可用，请检查磁盘挂载、目录权限和剩余空间。'
 }
 const kinds = { manual: '手动', scheduled: '定时', local: '本地' }
 const links = [
@@ -77,14 +77,14 @@ function fields(module) {
 function configForm(module, title, glyph, content) {
   return `<form class="panel" data-config="${module}">${heading(glyph, title)}
     <fieldset disabled>${content}</fieldset>
-    <div class="ws-row"><span role="status">正在读取配置…</span>
+    <div class="ws-row"><span role="status">正在加载配置…</span>
       <button type="submit" class="primary" disabled>保存${title}</button>
-      <button type="button" data-discard hidden>放弃修改并重新读取</button></div></form>`
+      <button type="button" data-discard hidden>放弃修改并重新加载</button></div></form>`
 }
 const layout = `<div class="ws-top"><p data-access></p><button type="button" data-refresh>${icon('refresh-cw')}刷新状态</button></div>
   <div class="ws-grid">
-    <section class="panel">${heading('cpu', '运行状态')}<div data-system>正在读取…</div></section>
-    <section class="panel">${heading('hard-drive', '历史空间')}<div data-storage>正在读取…</div></section>
+    <section class="panel">${heading('cpu', '运行状态')}<div data-system>正在加载…</div></section>
+    <section class="panel">${heading('hard-drive', '历史空间')}<div data-storage>正在加载…</div></section>
     ${configForm(
       'system',
       '运行配置',
@@ -94,9 +94,9 @@ const layout = `<div class="ws-top"><p data-access></p><button type="button" dat
         .map(([k, v]) => `<option value="${k}">${v}</option>`)
         .join('')}</select></label>
       <div data-budget></div>
-      <p>预算限制历史精度和并发读取。内存紧张时，旧记录会先合并，必要时淘汰。堆预算不等于进程总内存。</p>
+      <p>档位决定了历史记录的精细程度和同时查询数。内存紧张时会先合并旧记录，实在不够才会清理最早的数据。注意，这里的堆内存预算并不等于整个进程的总内存占用。</p>
       ${fields('system')}
-      <p>采样越密，短时峰值越清晰。保存越频繁，断电时可能丢失的数据越少，介质写入也越多。带宽填 0 时不计算该方向的利用率。</p>`
+      <p>采样越频繁，越容易捕捉到短时流量峰值；保存越勤，意外断电时丢的数据越少，但对闪存或磁盘的写入也会增加。如果某个方向的带宽填 0，就不统计该方向的带宽利用率。</p>`
     )}
     ${configForm(
       'storage',
@@ -104,24 +104,24 @@ const layout = `<div class="ws-top"><p data-access></p><button type="button" dat
       'database',
       `
       ${fields('storage')}
-      <p>先达到的时间或容量上限会缩短保留期。备份另占空间，手动备份不参与定时轮换。备份间隔填 0 可停用定时备份。</p>
-      <label data-dir>备份目录<input name="backupDir" autocomplete="off" spellcheck="false" placeholder="留空使用历史目录"></label>
+      <p>保留天数和容量上限以先触发的为准，超出后会清理旧数据。备份文件单独占用空间，且手动备份不计入定时备份的保留份数。将备份间隔设为 0 可关闭定时备份。</p>
+      <label data-dir>备份目录<input name="backupDir" autocomplete="off" spellcheck="false" placeholder="留空则使用历史目录"></label>
       <label data-dir>备份挂载点（可选）<input name="backupMount" autocomplete="off" spellcheck="false" placeholder="例如 /mnt/nas" aria-describedby="ws-mount-help"></label>
-      <p id="ws-mount-help">请在挂载点下使用专用的 wrtflow 子目录。使用 /mnt 下的目录时，留空要求备份目录的直接父目录已挂载。若备份到 /mnt/nas/archive/wrtflow，实际挂载点为 /mnt/nas，请填写 /mnt/nas。</p>
-      <p>备份目录留空或位于 /tmp、/etc、/usr/lib 下时，挂载点请留空。临时目录重启后可能丢失，建议将重要备份另存。</p>`
+      <p id="ws-mount-help">备份目录须放在挂载点下的专用 wrtflow 子目录中。如果备份目录在 /mnt 下且这里留空，系统会要求它的上一级目录本身已挂载；如果实际挂载点在更上层（例如备份到 /mnt/nas/archive/wrtflow，而挂载点是 /mnt/nas），请在这里填 /mnt/nas。</p>
+      <p>如果备份目录留空，或放在 /tmp、/etc、/usr/lib 下，挂载点请保持为空。/tmp 等临时目录里的文件在重启后可能丢失，重要备份请另行保存。</p>`
     )}
   </div>
   <section class="panel ws-backups">
     <div class="ws-row">${heading('clock-3', '备份与恢复')}<button data-op="backup" class="primary" disabled>${icon('database')}立即备份</button></div>
-    <p>仅备份历史数据，不包含配置和密码。恢复前请确认来源可信。</p>
+    <p>备份只包含历史流量数据，不会保存系统配置和密码。恢复前请确认备份文件来源可靠。</p>
     <div data-last></div><p role="status" data-feedback></p>
     <div class="ws-picker"><label>可用备份<select data-backups disabled></select></label>
       <button data-op="restore" disabled>恢复所选备份</button><button data-op="delete" class="ws-danger" disabled>删除备份</button></div>
     <p data-selection></p>
-    <div class="ws-row ws-clean"><p>按已保存的策略整理过期和超额历史。</p><button data-op="maintain" class="ws-danger" disabled>清理历史</button></div>
+    <div class="ws-row ws-clean"><p>按当前已保存的保留天数和容量上限，立即清理过期或超出的历史记录。</p><button data-op="maintain" class="ws-danger" disabled>清理历史</button></div>
   </section>
   <section class="panel">${heading('settings', '更多设置')}
-    <a class="ws-uci" href="/cgi-bin/luci/admin/status/wrtflow/settings">${icon('arrow-up-left')}在 LuCI 设置历史路径与转发计量</a>
+    <a class="ws-uci" href="/cgi-bin/luci/admin/status/wrtflow/settings">${icon('arrow-up-left')}前往 LuCI 设置历史路径与转发计量</a>
     <div class="ws-links">${links.map(([view, label, glyph]) => `<button data-dest="${view}">${icon(glyph)}${label}${icon('chevron-right')}</button>`).join('')}</div>
   </section>
   <dialog aria-labelledby="ws-confirm-heading">
@@ -130,7 +130,7 @@ const layout = `<div class="ws-top"><p data-access></p><button type="button" dat
   </dialog>`
 
 function systemHTML(st, privacy) {
-  if (!st) return '<p class="ws-danger">运行状态暂不可用，请刷新重试。</p>'
+  if (!st) return '<p class="ws-danger">暂时无法读取运行状态，请刷新重试。</p>'
   const uptime = st.started > 0 && st.now >= st.started ? duration(st.now - st.started) : '—'
   const clock = st.clockStable === true ? '时钟稳定' : st.clockStable === false ? '时钟未稳定' : '时钟未知'
   const sync =
@@ -152,10 +152,10 @@ function systemHTML(st, privacy) {
     ]) +
     (st.timeSync === 'synchronized'
       ? ''
-      : '<p>请核对路由器时间，检查 NTP 服务和时间服务器连接。时钟稳定性用于判断能否安全计算流量增量。</p>') +
-    (used?.reservedFrames > 0 ? `<p>另有 ${number(used.reservedFrames)} 帧等待持久化。</p>` : '') +
+      : '<p>请检查路由器系统时间，确认 NTP 服务正常且能连上时间服务器。系统会依据时钟是否稳定来判断是否能可靠计算流量增量。</p>') +
+    (used?.reservedFrames > 0 ? `<p>另有 ${number(used.reservedFrames)} 帧等待写入磁盘。</p>` : '') +
     (privacy && issues.length
-      ? `<p>有 ${issues.length} 项提示，隐私模式已隐藏详情。</p>`
+      ? `<p>当前有 ${issues.length} 条运行提示，隐私模式下已隐藏详情。</p>`
       : issues.map((i) => `<p class="ws-alert">${esc(i.message)} ${esc(i.advice)}</p>`).join(''))
   )
 }
@@ -166,7 +166,7 @@ function usageLabel(pct) {
   return number(Math.round(pct)) + '%'
 }
 function storageHTML(st, privacy, policy) {
-  if (!st) return '<p class="ws-danger">无法读取存储状态，已暂停管理操作。请刷新重试。</p>'
+  if (!st) return '<p class="ws-danger">无法读取存储状态，已暂时停用管理操作，请刷新重试。</p>'
   const pct =
     Number.isFinite(st.bytes) && st.bytes >= 0 && Number.isFinite(st.limit) && st.limit > 0
       ? (100 * st.bytes) / st.limit
@@ -184,17 +184,17 @@ function storageHTML(st, privacy, policy) {
     ${
       policy
         ? `<div class="ws-policy">
-      <p>最多保留 ${number(policy.days)} 天，超限提前裁剪。</p>
-      <p>${policy.backupHours === 0 ? '已停用定时备份' : `每 ${number(policy.backupHours)} 小时定时备份，保留 ${number(policy.backupCount)} 份`}。</p>
+      <p>最多保留 ${number(policy.days)} 天，空间不够时会提前清理旧记录。</p>
+      <p>${policy.backupHours === 0 ? '已关闭定时备份' : `每 ${number(policy.backupHours)} 小时自动备份一次，最多保留 ${number(policy.backupCount)} 份`}。</p>
     </div>`
         : ''
     }
     <p>历史目录　${privacy ? '已隐藏' : esc(st.path || '—')}</p>
-    ${st.legacyBytes > 0 ? `<p>旧版历史已独立保留 · ${bytes(st.legacyBytes)}，不计入当前历史上限。</p>` : ''}
-    ${st.legacyChanged ? '<p class="ws-alert">旧版历史在升级后已变化，两个版本的数据分开保留。请核对回滚期间的记录。</p>' : ''}
-    ${st.stateProblem ? '<p class="ws-alert">运行状态保存失败，请检查挂载和写入权限。</p>' : ''}
-    ${st.backupProblem ? `<p class="ws-alert">${lookup({ manual: '手动备份', scheduled: '定时备份', both: '手动及定时备份', inventory: '备份清单' }, st.backupProblem, '备份')}异常，请检查挂载、目录权限和剩余空间。</p>` : ''}
-    ${st.problem && !(st.backupProblem && st.problem === 'backup_unavailable') ? `<p class="ws-alert">${lookup(problems, st.problem, '存储异常，请检查目录和剩余空间。')}</p>` : ''}`
+    ${st.legacyBytes > 0 ? `<p>旧版历史数据已单独保留（${bytes(st.legacyBytes)}），不占用当前历史容量上限。</p>` : ''}
+    ${st.legacyChanged ? '<p class="ws-alert">检测到旧版历史数据在升级后有变动，新旧版本已分开保存，请核对回滚期间的记录。</p>' : ''}
+    ${st.stateProblem ? '<p class="ws-alert">运行状态保存失败，请检查磁盘挂载和目录写入权限。</p>' : ''}
+    ${st.backupProblem ? `<p class="ws-alert">${lookup({ manual: '手动备份', scheduled: '定时备份', both: '手动和定时备份', inventory: '备份清单' }, st.backupProblem, '备份')}异常，请检查磁盘挂载、目录权限和剩余空间。</p>` : ''}
+    ${st.problem && !(st.backupProblem && st.problem === 'backup_unavailable') ? `<p class="ws-alert">${lookup(problems, st.problem, '存储异常，请检查目录权限和剩余空间。')}</p>` : ''}`
 }
 
 const validId = (id) => typeof id === 'string' && id.trim().length > 0
@@ -214,7 +214,7 @@ export function mount(root, ctx) {
     revisions = new Map(),
     uncertain = new Set(),
     dirty = new Set()
-  const syncWarning = '设置已生效，持久化未确认。请在重启后核对设置。'
+  const syncWarning = '设置已生效，但未能确认已写入磁盘，重启后请再检查。'
   let system,
     storage,
     policy,
@@ -250,10 +250,10 @@ export function mount(root, ctx) {
     (!['restore', 'delete'].includes(op) || (!ctx.privacy && validId(selected?.ref)))
   function controls() {
     $('[data-access]').textContent = ctx.privacy
-      ? '隐私模式已隐藏路径与备份名称并锁定修改。关闭隐私模式后按账户权限操作。'
+      ? '当前处于隐私模式，已隐藏路径和备份名称并禁止修改；关闭隐私模式后可按账户权限操作。'
       : !ctx.writable
-        ? '当前会话只读。请使用具有管理权限的账户修改设置。'
-        : '以下设置作用于整台路由器，与图表时段无关。'
+        ? '当前为只读状态，如需修改设置，请换用管理员账户登录。'
+        : '这里的设置对整台路由器生效，与图表所选时段无关。'
     for (const form of forms) {
       const key = form.dataset.config
       const locked = !allowed() || !loaded.has(key) || (key === 'storage' && (ctx.privacy || busy()))
@@ -273,12 +273,12 @@ export function mount(root, ctx) {
     const b = system?.budgets?.[$('[name=profile]').value]
     $('[data-budget]').innerHTML = b
       ? facts([
-          ['堆预算', number(b.heapMiB) + ' MiB'],
+          ['堆内存预算', number(b.heapMiB) + ' MiB'],
           ['并发读取', number(b.readers)],
           ['读数上限', number(b.readings)],
           ['帧数上限', number(b.frames)]
         ])
-      : '<p>暂无资源预算</p>'
+      : '<p>暂无该档位的预算信息</p>'
   }
   function populate(form, config) {
     const key = form.dataset.config
@@ -298,13 +298,13 @@ export function mount(root, ctx) {
     $('[data-selection]').textContent = ctx.privacy
       ? '备份详情已隐藏'
       : outdated()
-        ? '存储设置已在其他会话更新，请刷新状态后重新选择备份。如有未保存的修改，请先核对并放弃旧草稿。'
+        ? '存储设置已在其他会话中被修改，请先刷新状态再重新选择备份；如果表单里有未保存的改动，请核对后放弃旧草稿。'
         : selected
           ? validId(selected.ref)
             ? '备份来源　' + (origin(selected) || selected.name)
-            : '此备份缺少有效标识，请刷新清单后重试。'
+            : '该备份缺少有效标识，请刷新列表后再试。'
           : requireSelection && list.length
-            ? '原备份已变化，请重新选择备份。'
+            ? '之前选中的备份已变动，请重新选择。'
             : ''
     controls()
   }
@@ -328,7 +328,7 @@ export function mount(root, ctx) {
         : []
     const options = list.length
       ? list.map((b, i) => `<option value="${i}">${esc(label(b))}</option>`).join('')
-      : `<option>${ctx.privacy ? '已隐藏' : outdated() ? '请刷新配置' : Array.isArray(st?.backups) ? '暂无备份' : '列表不可用'}</option>`
+      : `<option>${ctx.privacy ? '已隐藏' : outdated() ? '请先刷新配置' : Array.isArray(st?.backups) ? '暂无可用备份' : '无法获取列表'}</option>`
     const index = list.findIndex((b) => sameBackup(b, selected))
     if (outdated() || (selected && index < 0)) requireSelection = true
     if (options !== picker._options) {
@@ -345,7 +345,7 @@ export function mount(root, ctx) {
     ) {
       dialog.close()
       choice = null
-      feedback.textContent = '存储状态已变化，请重新选择操作。'
+      feedback.textContent = '存储状态已更新，操作已取消，请重新选择。'
     }
   }
   function currentResult(state) {
@@ -359,14 +359,14 @@ export function mount(root, ctx) {
     const result = currentResult(storage)
     const name = operations[job.op]
     if (result === 'ok' || result === 'failed') {
-      feedback.textContent = result === 'ok' ? name + '已完成。' : name + '失败，请检查存储状态和可用空间。'
+      feedback.textContent = result === 'ok' ? name + '已完成。' : name + '失败，请检查存储状态和剩余空间。'
       job = null
     } else if ((storage && result !== 'running') || Date.now() >= job.deadline) {
-      feedback.textContent = name + '结果未确认。请刷新状态并核对任务，避免重复提交。'
+      feedback.textContent = name + '结果未确认，请先刷新状态查看任务进度，避免重复操作。'
       job = null
     } else {
       feedback.textContent =
-        name + '已提交，' + (storage ? '正在核对结果…' : '暂时无法读取状态，稍后重新核对。')
+        name + '已提交，' + (storage ? '正在核对执行结果…' : '暂时读不到存储状态，稍后会自动重新核对。')
       timer = setTimeout(() => refresh(true), 1500)
     }
   }
@@ -425,7 +425,7 @@ export function mount(root, ctx) {
           if (form.dataset.config === 'storage') policy = undefined
           loaded.delete(form.dataset.config)
           state.textContent =
-            (uncertain.has(form.dataset.config) ? syncWarning : '') + '配置读取失败，请刷新重试。'
+            (uncertain.has(form.dataset.config) ? syncWarning : '') + '读取配置失败，请刷新重试。'
         }
       })
     }
@@ -441,14 +441,14 @@ export function mount(root, ctx) {
       dirty.delete(key)
       loaded.delete(key)
       if (key === 'storage') draftPaths = undefined
-      state.textContent = '正在重新读取…'
+      state.textContent = '正在重新加载…'
       refresh()
     }
     form.oninput = (e) => {
       e.target.setCustomValidity('')
       if (e.target.name === 'backupDir') form.elements.namedItem('backupMount').setCustomValidity('')
       dirty.add(key)
-      state.textContent = '尚未保存'
+      state.textContent = '有未保存的修改'
       budget()
       controls()
     }
@@ -467,7 +467,9 @@ export function mount(root, ctx) {
       else {
         const dir = form.elements.namedItem('backupDir')
         if (!validDir(dir.value)) {
-          dir.setCustomValidity('备份路径须在 240 字节以内，以 /wrtflow 结尾。留空使用历史目录。')
+          dir.setCustomValidity(
+            '备份目录须位于 /mnt、/tmp、/etc 或 /usr/lib 下，以 /wrtflow 结尾，且长度不超过 240 字节；留空则使用历史目录。'
+          )
           dir.reportValidity()
           return
         }
@@ -475,10 +477,10 @@ export function mount(root, ctx) {
         if (mount.value && (!mount.value.startsWith('/mnt/') || !dir.value.startsWith(mount.value + '/'))) {
           mount.setCustomValidity(
             mount.value.startsWith('/mnt/') && mount.value === dir.value
-              ? '请勿直接备份到挂载点根目录，请在挂载点下使用专用子目录，例如 /mnt/nas/wrtflow。'
+              ? '不要直接备份到挂载点根目录，请在挂载点下建一个专用子目录，例如 /mnt/nas/wrtflow。'
               : dir.value.startsWith('/mnt/')
-                ? '挂载点须为 /mnt 下覆盖备份目录的父路径。'
-                : '此备份目录无需指定挂载点，请留空。'
+                ? '挂载点必须位于 /mnt 下，且是备份目录的上级路径。'
+                : '当前备份目录不需要填写挂载点，请留空。'
           )
           mount.reportValidity()
           return
@@ -517,10 +519,10 @@ export function mount(root, ctx) {
         if (alive())
           state.textContent =
             err?.message === 'forbidden'
-              ? '没有写入权限。'
+              ? '没有修改权限。'
               : err?.message === 'config_changed'
-                ? '设置已变化，请核对并放弃旧草稿后重新读取。'
-                : '保存未确认，请核对配置与目录权限。'
+                ? '配置已在别处被修改，请核对后放弃当前草稿并重新加载。'
+                : '保存结果未确认，请检查配置内容和目录权限。'
       } finally {
         writing = false
         if (alive()) {
@@ -544,15 +546,15 @@ export function mount(root, ctx) {
       if (!alive()) return
       if (result?.accepted !== true || !validId(result.jobId)) throw Error('unconfirmed')
       job = { op, id: result.jobId, deadline: Date.now() + 45000 }
-      feedback.textContent = '任务已接收，等待存储服务确认。'
+      feedback.textContent = '任务已提交，等待存储服务响应…'
     } catch (err) {
       if (alive())
         feedback.textContent =
           err?.message === 'forbidden'
-            ? '没有管理权限。'
+            ? '没有操作权限。'
             : err?.message === 'config_changed'
-              ? '存储设置已更改，操作已取消。请刷新状态。'
-              : '未能确认任务提交，请刷新状态后再决定是否重试。'
+              ? '存储设置刚被改动，本次操作已取消，请刷新状态后重试。'
+              : '未能确认任务是否提交成功，请先刷新状态，再决定要不要重试。'
     } finally {
       writing = false
       if (alive()) {
@@ -575,9 +577,9 @@ export function mount(root, ctx) {
       $('[data-choice]').textContent = choice.label
       $('[data-warning]').textContent = {
         restore:
-          '所选备份将替换原历史，配置不变。提交后收到的样本仅保留备份末尾之后的部分，仍受容量和保留期限制。请先备份并核对来源。',
-        delete: '将永久删除以下备份，无法撤销。当前历史不受影响。',
-        maintain: '将按已保存的天数和容量上限整理历史。过期及超额记录会被删除，无法撤销。'
+          '恢复后会用这份备份替换现有历史数据，系统配置不变。提交后新采集到的样本只会保留备份末尾之后的部分，且仍受容量和保留期限制。操作前建议先做好备份，并确认文件来源。',
+        delete: '确定要永久删除这份备份吗？删除后无法恢复，但不会影响当前的历史数据。',
+        maintain: '将按当前已保存的保留天数和容量上限清理历史数据。过期或超出上限的记录会被永久删除，无法恢复。'
       }[op]
       $('[data-confirm]').textContent = '确认' + operations[op]
       controls()

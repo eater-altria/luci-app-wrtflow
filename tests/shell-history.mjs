@@ -98,7 +98,7 @@ async function scenario(mode) {
       await p.waitForSelector('.an-summary p')
       assert.equal(await p.locator('.an-list [data-device]').count(), 0)
       assert.equal(await p.locator('.an-summary .an-cards').count(), 0)
-      assert.match(await p.innerText('.an-summary p'), /核对/)
+      assert.match(await p.innerText('.an-summary p'), /同步/)
     }
     await waiting(writer)
     await waiting(analytics)

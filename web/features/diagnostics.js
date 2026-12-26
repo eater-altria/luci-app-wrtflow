@@ -8,7 +8,7 @@ const labels = {
   lan: '局域网互传',
   ipv4: 'IPv4 终端',
   ipv6: 'IPv6 终端',
-  unattributed: '独立未归属'
+  unattributed: '未归属流量'
 }
 export function measured(value) {
   if (!Number.isFinite(value)) throw Error()
@@ -16,7 +16,7 @@ export function measured(value) {
 }
 export function coverage(seconds, ctx) {
   if (!Number.isSafeInteger(seconds) || seconds < 0 || seconds > ctx.to - ctx.from) throw Error()
-  if (!seconds) return '无覆盖'
+  if (!seconds) return '无采样'
   const span = ctx.to - ctx.from
   if (seconds === span) return seconds + ' 秒 · 100.0%'
   const percent = (seconds * 100) / span
@@ -61,7 +61,7 @@ export function connect(root, ctx, method, render, editor, parse, bind) {
     } catch {
       if (!ctx.signal.aborted && seq === current)
         view.innerHTML =
-          '<p role="alert">读取失败，请检查采集服务。</p><button type="button" data-retry>重试</button>'
+          '<p role="alert">读取失败，请检查采集服务是否正常运行。</p><button type="button" data-retry>重试</button>'
     }
   }
   view.onclick = (e) => {
@@ -94,14 +94,14 @@ export function connect(root, ctx, method, render, editor, parse, bind) {
         } catch (err) {
           if (err.message === 'carrier') {
             status.textContent =
-              '请检查承载绑定。每行填写已选外网逻辑名称和专用接口名，最多 8 行，不能重复或使用 lo。'
+              'PPPoE 底层接口填写有误：每行填一个已在上方选中的外网逻辑接口和对应的专用底层接口，最多 8 行，不能重复，也不能填 lo。'
             return
           }
           if (err.message === 'unselected_lan') {
-            status.textContent = '附加网段所属网络未参与采集，请在内网逻辑名称中填写对应网络。'
+            status.textContent = '附加网段所属的内网未参与采集，请先在上方“内网逻辑接口”中填写该名称。'
             return
           }
-          status.textContent = '请检查输入格式、重复项和数量限制。'
+          status.textContent = '输入有误，请检查格式、是否有重复项，或是否超出数量上限。'
           return
         }
         fields.disabled = true
@@ -132,7 +132,8 @@ export function connect(root, ctx, method, render, editor, parse, bind) {
               return
             }
             for (const k of Object.keys(patch)) initial[k] = result[k]
-            status.textContent = '配置已保存。规则加载后需连续两次有效采样，请在计量诊断中确认覆盖情况。'
+            status.textContent =
+              '配置已保存。规则生效后需连续两次有效采样才会有数据，稍后可在计量诊断页确认采样情况。'
           }, ctx.signal)
           await refresh()
         } catch (err) {
@@ -148,7 +149,7 @@ export function connect(root, ctx, method, render, editor, parse, bind) {
     } catch {
       if (!ctx.signal.aborted) {
         config.innerHTML =
-          '<p role="alert">配置读取失败，未启用编辑。</p><button type="button">重试</button>'
+          '<p role="alert">配置读取失败，暂时无法编辑。</p><button type="button">重试</button>'
         config.querySelector('button').onclick = () => load()
       }
     }
@@ -157,9 +158,9 @@ export function connect(root, ctx, method, render, editor, parse, bind) {
 }
 
 const fields = [
-  ['wans', '外网逻辑名称', 'wan wan6'],
-  ['lans', '内网逻辑名称', 'lan guest'],
-  ['excludeInterfaces', '排除实际接口', 'eth2'],
+  ['wans', '外网逻辑接口', 'wan wan6'],
+  ['lans', '内网逻辑接口', 'lan guest'],
+  ['excludeInterfaces', '排除网卡设备', 'eth2'],
   ['excludeCIDRs', '排除网段', '192.168.20.0/24']
 ]
 function editor(c) {
@@ -172,15 +173,15 @@ function editor(c) {
   const local = Object.entries(c.localCIDRs || {})
     .flatMap(([n, ps]) => ps.map((p) => n + ' ' + p))
     .join('\n')
-  return `<details><summary>计量范围</summary><form><fieldset><p>名称和网段用空格分隔。外网、内网各限 8 个，留空沿用启动设置。网段排除不改变网卡原始字节。</p>
+  return `<details><summary>计量范围</summary><form><fieldset><p>多项之间用空格分隔；外网和内网各最多填 8 个，留空则沿用启动设置。排除网段不会改变网卡原始流量计数。</p>
  ${fields.map(([k, label, hint]) => `<label>${label}<input name="${k}" placeholder="${hint}" maxlength="1600" value="${esc((c[k] || []).join(' '))}"></label>`).join('')}
- <div class="wf-diag-binding"><label>PPPoE 专用承载接口（可选）<textarea name="pppoeCarriers" aria-describedby="carrier-help" rows="2" maxlength="512" spellcheck="false" placeholder="wan eth0.2">${esc(carriers)}</textarea></label>
- <p id="carrier-help">每行填写一个外网逻辑名称和一个专用承载接口名，用空格分隔。须同时在上方外网逻辑名称中选中，最多 8 行。仅在确认接口独占时绑定，勿用共享接口或 lo。</p>
- <p>切换来源后重新建立基线，只改变后续外网汇总，不重算历史。若绑定失效或承载共享，受影响的在线线路暂不计量，不自动换层。服务和探测仍使用三层接口。清空并保存可恢复默认计量，回退旧版前请先清空并保存。</p></div>
- <label>附加本地网段，每行填写逻辑名称和网段<textarea name="local" rows="3" maxlength="3000" placeholder="guest 192.168.30.0/24">${esc(local)}</textarea></label>
- <label>已知计数器，每行填写实际接口名、位宽、单向上限（Mbps）<textarea name="counters" rows="2" maxlength="1200" placeholder="eth0 32 1000">${esc(counters)}</textarea></label><p>只在确认位宽为 32 或 64 时填写。位宽未知时，正常正向增量按单向上限 1,000,000 Mbps 计量，计数器回退时不推断回绕。增量超限或可能多次回绕的区间留空。</p>
- <label class="wf-diag-check"><input type="checkbox" name="lanTotal" ${c.lanTotal ? 'checked' : ''}>统计可观测的局域网互传</label>
- <p>仅记录经过路由器转发的本地连接，原向为下载、回复为上传。排除 DNAT，桥内直通流量不可见。</p>
+ <div class="wf-diag-binding"><label>PPPoE 专用底层接口（可选）<textarea name="pppoeCarriers" aria-describedby="carrier-help" rows="2" maxlength="512" spellcheck="false" placeholder="wan eth0.2">${esc(carriers)}</textarea></label>
+ <p id="carrier-help">每行填一个外网逻辑接口和它独占的底层接口，用空格隔开；外网名须已在上方填写，最多 8 行。只有确认该接口未被其他线路共用时才填写，不要填共享接口或 lo。</p>
+ <p>切换统计来源后会重新起算，只影响之后的外网汇总，不会重算历史数据。如果绑定失效或底层接口被共用，受影响的在线线路会暂不计入汇总，也不会自动切回会话层。转发服务和网络探测仍使用三层接口。清空并保存即可恢复默认方式；回退旧版本前也请先清空并保存。</p></div>
+ <label>附加本地网段（每行填一个内网逻辑接口和网段，空格隔开）<textarea name="local" rows="3" maxlength="3000" placeholder="guest 192.168.30.0/24">${esc(local)}</textarea></label>
+ <label>已知网卡计数器（每行填网卡名、位宽、单向速率上限 Mbps）<textarea name="counters" rows="2" maxlength="1200" placeholder="eth0 32 1000">${esc(counters)}</textarea></label><p>仅在确认网卡计数器是 32 位或 64 位时填写。未填写时，正常增长按单向 1,000,000 Mbps 上限统计，遇到计数回退不会猜测是否溢出回绕；增量超限或可能多次回绕的时段会留空。</p>
+ <label class="wf-diag-check"><input type="checkbox" name="lanTotal" ${c.lanTotal ? 'checked' : ''}>统计经过路由器的局域网互传</label>
+ <p>只记录经过路由器转发的内网连接，发起方向记作下载、回复方向记作上传；不含端口转发（DNAT），同一网桥内直通的流量无法统计。</p>
  <button type="submit">保存范围</button></fieldset><output role="status"></output></form></details>`
 }
 function parse(form, defaultLAN) {
@@ -268,8 +269,8 @@ const signed = (n) => (n > 0 ? '+' : '') + measured(n)
 function binCoverage(b) {
   const span = b.to - b.from
   return b.seconds === span
-    ? '完整覆盖 ' + duration(span)
-    : '部分覆盖 ' + b.seconds + ' 秒 / ' + span + ' 秒'
+    ? '采样完整 ' + duration(span)
+    : '部分采样 ' + b.seconds + ' 秒 / ' + span + ' 秒'
 }
 function period(b) {
   const start = stamp(b.from, 'display'),
@@ -298,7 +299,8 @@ function trend(history, ctx) {
     max = Math.max(max, Math.abs(b.down), Math.abs(b.up))
   }
   const hasData = history.some((b) => b.seconds)
-  if (!hasData) return '<p>所选时段没有共同覆盖。请检查外网、终端和路由器自身的覆盖时长。</p>'
+  if (!hasData)
+    return '<p>所选时段内，外网、终端和路由器自身没有同时采到数据的重叠时段，请检查各自的采样覆盖情况。</p>'
   const step = 10 ** Math.floor(Math.log10(max || 1))
   const scale = Math.ceil((max || 1) / step) * step
   const x = (t) => (1000 * (t - ctx.from)) / (ctx.to - ctx.from)
@@ -328,7 +330,7 @@ function trend(history, ctx) {
   return `<div class="wf-diag-legend"><strong>下载差异</strong><strong>上传差异</strong></div>
  <div class="wf-diag-chart">
  <div class="wf-diag-axis" aria-hidden="true"><span>${signed(scale)}</span><span>0 B</span><span>${signed(-scale)}</span></div>
- <div class="wf-diag-plot" role="slider" tabindex="0" aria-label="外网差异点读" aria-valuemin="1" aria-valuemax="${history.length}" data-keep="plot">
+ <div class="wf-diag-plot" role="slider" tabindex="0" aria-label="外网差异逐段查看" aria-valuemin="1" aria-valuemax="${history.length}" data-keep="plot">
  <svg aria-hidden="true" viewBox="0 0 1000 200" preserveAspectRatio="none">
  <g fill="var(--track)">${gaps}</g>
  <path d="M0 6H1000M0 53H1000M0 147H1000M0 194H1000" stroke="var(--line)"/>
@@ -337,7 +339,7 @@ function trend(history, ctx) {
  </svg><div class="wf-diag-cursor"><i></i><i></i></div></div>
  <div class="wf-diag-times"><span>${time(ctx.from)}</span><span>${time(ctx.to)}</span></div></div>
  <div class="wf-diag-reading" data-scale="${scale}"></div>
- <small>移动鼠标、触摸或用方向键点读，Home 和 End 可跳到首尾。灰色断点表示缺少共同覆盖，部分覆盖只计实测流量。</small>
+ <small>移动鼠标、滑动或按方向键可查看各时段数值，按 Home / End 跳到首尾。灰色空白表示缺少重叠采样，未采满的时段只计实测流量。</small>
  <div class="wf-diag-pages"><button type="button" data-keep="prev">上一页</button><span role="status"></span><button type="button" data-keep="next">下一页</button></div>
  <div class="wf-diag-list"></div>`
 }
@@ -354,7 +356,7 @@ function bindTrend(view, { history }, ctx, state) {
     const label = period(b)
     const info = b.seconds
       ? '下载 ' + signed(b.down) + '，上传 ' + signed(b.up) + '，' + binCoverage(b)
-      : '无共同覆盖'
+      : '无重叠采样'
     plot.setAttribute('aria-valuenow', state.index + 1)
     plot.setAttribute('aria-valuetext', label + '，' + info)
     cursor.style.left = (100 * ((b.from + b.to) / 2 - ctx.from)) / (ctx.to - ctx.from) + '%'
@@ -363,7 +365,7 @@ function bindTrend(view, { history }, ctx, state) {
       dot.hidden = !b.seconds
       if (b.seconds) dot.style.top = 50 - (47 * b[k]) / Number(reading.dataset.scale) + '%'
     })
-    reading.innerHTML = `<small>${label}</small>${b.seconds ? `<strong>↓ ${signed(b.down)}</strong> <strong>↑ ${signed(b.up)}</strong><small>${binCoverage(b)}</small>` : '无共同覆盖'}`
+    reading.innerHTML = `<small>${label}</small>${b.seconds ? `<strong>↓ ${signed(b.down)}</strong> <strong>↑ ${signed(b.up)}</strong><small>${binCoverage(b)}</small>` : '无重叠采样'}`
   }
   const pointer = (e) => {
     const rect = plot.getBoundingClientRect()
@@ -404,7 +406,7 @@ function bindTrend(view, { history }, ctx, state) {
       .reverse()
       .map(
         (b, i) =>
-          `<button type="button" data-bin="${end - 1 - i}" data-keep="bin${i}"><span>${period(b)}</span>${b.seconds ? `<strong>↓ ${signed(b.down)}</strong><strong>↑ ${signed(b.up)}</strong><small>${binCoverage(b)}</small>` : '<small>无共同覆盖</small>'}</button>`
+          `<button type="button" data-bin="${end - 1 - i}" data-keep="bin${i}"><span>${period(b)}</span>${b.seconds ? `<strong>↓ ${signed(b.down)}</strong><strong>↑ ${signed(b.up)}</strong><small>${binCoverage(b)}</small>` : '<small>无重叠采样</small>'}</button>`
       )
       .join('')
   }
@@ -422,7 +424,7 @@ function bindTrend(view, { history }, ctx, state) {
 }
 
 function differences(diff, common, ctx) {
-  if (!diff?.seconds) return '<p>共同覆盖缺失，差异量和差异率未知。</p>'
+  if (!diff?.seconds) return '<p>缺少重叠采样时段，暂时无法计算差异量和差异率。</p>'
   const valid = common?.seconds === diff.seconds
   const down = valid ? common.down : null
   const up = valid ? common.up : null
@@ -439,9 +441,9 @@ function differences(diff, common, ctx) {
     ['上传', diff.up, up],
     ['合计', diff.down + diff.up, bytes(down) && bytes(up) ? down + up : null]
   ]
-  return `<p>共同覆盖 ${coverage(diff.seconds, ctx)}。差异率按共同覆盖的外网流量计算，合计按上下行总字节计算。</p>
+  return `<p>有效重叠采样 ${coverage(diff.seconds, ctx)}。差异率以这段时间内的外网流量为基准，合计按上下行总流量计算。</p>
   <div class="wf-diag-grid wf-diag-diff">${rows.map(([label, value, base]) => `<article data-difference><span>${label}</span><strong>${signed(value)}</strong><small>${rate(value, base)}</small></article>`).join('')}</div>
-  ${!bytes(down) || !bytes(up) || !down || !up ? '<small>共同覆盖的外网字节缺失、覆盖时长不一致或分母为零时，对应差异率未知。</small>' : ''}`
+  ${!bytes(down) || !bytes(up) || !down || !up ? '<small>当重叠时段内的外网流量缺失、采样时长不一致或流量为 0 时，对应差异率显示为未知。</small>' : ''}`
 }
 
 function pppoeComparison(paths, wans, stale, ctx) {
@@ -449,7 +451,7 @@ function pppoeComparison(paths, wans, stale, ctx) {
   if (paths.length > 8) throw Error()
   const sources = new Map([
     ['logical', '会话接口'],
-    ['carrier', '承载接口'],
+    ['carrier', '底层接口'],
     ['unavailable', '不可用']
   ])
   const valid = (m) =>
@@ -470,23 +472,23 @@ function pppoeComparison(paths, wans, stale, ctx) {
         const value = paired ? '↓ ' + measured(meter.down) + '　↑ ' + measured(meter.up) : '未知'
         return `<div><span>${label}${suffix}</span><strong>${value}</strong></div>`
       }
-      return `<article data-pppoe><header><h4>${title}</h4><span>当前计量来源 · ${selected}</span></header>
-    ${layer('会话', logical, session)}${layer('承载', carrier, underlay)}
-    <small>${paired ? '共同覆盖 ' + coverage(session.seconds, ctx) : '无共同覆盖或读数不完整。网桥成员的流量方向无法确认时，两层读数不可比较。'}</small></article>`
+      return `<article data-pppoe><header><h4>${title}</h4><span>当前统计来源 · ${selected}</span></header>
+    ${layer('会话接口', logical, session)}${layer('底层接口', carrier, underlay)}
+    <small>${paired ? '同时采样 ' + coverage(session.seconds, ctx) : '缺少同时采样或读数不完整。若底层接口属于网桥且无法确认流量方向，两层读数不能直接对比。'}</small></article>`
     })
     .join('')
   const html = `<section><h3>PPPoE 双层对照</h3>
-    <p>按当前接口映射查询所选时段，只比较两层都有读数的区间。历史拓扑和拨号会话可能已变更。</p>
+    <p>按当前的接口对应关系查询所选时段，只对比两层都有读数的时间。如果其间改过网络拓扑或重新拨号，历史数据可能对应旧会话。</p>
     <div class="wf-diag-grid">${rows}</div>
-    <p>每条外网只取一层计入汇总，两层不可相加。承载可能共享，也可能包含封装开销。流量卸载会影响读数，差值不能证明发生了卸载或由代理引起。</p></section>`
+    <p>每条外网只会选其中一层计入总流量，两层数据不能相加。底层接口可能被多条线路共用，也会多算一层封装开销；开启流量卸载同样会影响读数，因此两层的差值不能直接证明触发了卸载或代理。</p></section>`
   return { html, hasReadings }
 }
 
 function issueText(issue, privacy) {
   if (privacy && issue.code === 'pppoe_gap')
-    return ['PPPoE 两层读数差异较大', '请核对封装开销、共享承载和流量卸载。']
+    return ['PPPoE 两层读数差异较大', '可能是封装开销、底层接口共用或流量卸载所致，请检查相关设置。']
   if (privacy && issue.code === 'pppoe_conflict')
-    return ['PPPoE 计量来源冲突', '受影响的在线外网汇总留空，不自动换层。请核对承载绑定。']
+    return ['PPPoE 统计来源冲突', '受影响的在线外网暂不计入汇总，不会自动切换统计层，请核对 PPPoE 底层接口设置。']
   return [issue.message, issue.advice]
 }
 
@@ -510,28 +512,28 @@ function report(
     .join('')
   const comparison = pppoeComparison(pppoe, t.wans || [], stale, ctx)
   const hasData = Object.keys(labels).some((k) => meters[k]?.seconds > 0)
-  const empty = comparison.hasReadings ? '所选时段暂无汇总计量数据' : '所选时段暂无计量数据'
+  const empty = comparison.hasReadings ? '所选时段暂无汇总流量数据' : '所选时段暂无流量数据'
   const address =
     stale || !t.wans?.length
-      ? '未知'
+      ? '状态未知'
       : t.wans.some((w) => w.known && w.up && w.ipv6) || t.ipv6 === true
-        ? '已观测'
+        ? '已检测到'
         : t.wans.every((w) => w.known) && t.ipv6 === false
-          ? '未观测到'
-          : '未知'
+          ? '暂未检测到'
+          : '状态未知'
   const rows = Object.entries(labels)
     .filter(([k]) => meters[k]?.seconds || !['lan', 'ipv4'].includes(k))
     .map(([k, label]) => {
       const m = meters[k]
       const content = m?.seconds
         ? `<div>↓ ${measured(m.down)}　↑ ${measured(m.up)}</div><small>合计 ${measured(m.down + m.up)} · ${coverage(m.seconds, ctx)}</small>`
-        : `<div>未知</div><small>${k === 'unattributed' ? '无独立计量证据，不能用差异推算。' : '所选时段无覆盖'}</small>`
+        : `<div>未知</div><small>${k === 'unattributed' ? '仅在有直接记录时显示，不能用外网差值估算。' : '所选时段无采样'}</small>`
       return `<article data-meter="${k}"><strong>${label}</strong>${content}</article>`
     })
     .join('')
-  return `<section><h3>当前采集状态</h3><ul>${links || '<li>没有外网状态</li>'}</ul>
- <p>当前所选外网 IPv6 地址${address}。下方 IPv6 终端覆盖仅反映所选时段的计量。地址和流量都不能代替主动连通性检测。</p>
- <p>内网 ${ctx.privacy ? (t.lans || []).length + ' 个' : (t.lans || []).map(esc).join('、') || '未获取'} · 终端规则${stale ? '未知' : t.rules ? '已加载' : '未就绪'} · 软件卸载配置${setting(t.softwareOffload)} · 硬件卸载配置${setting(hardwareOffload)}。配置开关无法确认实际加速状态。</p>
+  return `<section><h3>当前采集状态</h3><ul>${links || '<li>暂未检测到外网接口</li>'}</ul>
+ <p>当前所选外网的 IPv6 地址${address}。下方 IPv6 终端数据仅反映所选时段的统计，地址和流量都不能替代主动连通性测试。</p>
+ <p>内网 ${ctx.privacy ? (t.lans || []).length + ' 个' : (t.lans || []).map(esc).join('、') || '未获取'} · 终端规则${stale ? '未知' : t.rules ? '已加载' : '未就绪'} · 软件卸载配置${setting(t.softwareOffload)} · 硬件卸载配置${setting(hardwareOffload)}。这里仅反映配置开关，无法确认实际加速是否生效。</p>
  ${
    issues
      .map((i) => issueText(i, ctx.privacy))
@@ -539,15 +541,15 @@ function report(
        ([message, advice]) =>
          `<div class="wf-diag-note"><strong>${esc(message)}</strong><div>${esc(advice)}</div></div>`
      )
-     .join('') || '<p>当前未报告采集异常。</p>'
+     .join('') || '<p>当前没有发现采集异常。</p>'
  }</section>
  ${comparison.html}
- <section><h3>流量与覆盖</h3>${hasData ? '' : `<p>${empty}。请调整时间范围或检查采集状态。</p>`}<div class="wf-diag-grid">${rows}</div></section>
- <section><h3>外网差异</h3><p>外网减去终端和路由器自身流量，仅比较共同覆盖时段。零轴上方为正，下方为负。</p>
- <p>路由器自身的入站与出站（input/output）包含代理对外连接，终端另计客户端到代理的连接。同一业务可能在两处计量，使差额为负。不能将终端和本机流量相加作为外网总量。DIRECT 表示代理选择直连出口，不代表客户端绕过代理。</p>
+ <section><h3>流量与覆盖</h3>${hasData ? '' : `<p>${empty}，可调整时间范围或检查上方采集状态。</p>`}<div class="wf-diag-grid">${rows}</div></section>
+ <section><h3>外网差异</h3><p>计算方式为“外网 − 终端 − 路由器自身”，只比较三方都有采样的重叠时段；零轴上方表示外网更大，下方表示外网更小。</p>
+ <p>如果路由器上运行了代理，路由器自身的出入站（input/output）会包含代理对外连接，终端侧也会统计客户端到代理的连接，同一份流量被计入两处时差值就会为负。因此不要把终端和路由器自身流量简单相加当作外网总量；规则中的 DIRECT 只表示代理选择了直连出口，不代表客户端绕过了代理。</p>
  ${differences(difference, commonWAN, ctx)}
  ${trend(history, ctx)}
- <details data-explain><summary data-keep="explain">为什么会有差异？</summary><p>部分内核的出口计数每包包含额外 14 字节以太网头。封装和代理都会影响差异，不能据此判断未归属流量。</p></details></section>`
+ <details data-explain><summary data-keep="explain">为什么会有差异？</summary><p>部分内核统计出口流量时，每个数据包会多算 14 字节的以太网帧头；隧道封装、代理转发等也会带来偏差，所以这个差值不能直接当作未归属流量。</p></details></section>`
 }
 export async function mount(root, ctx) {
   root.innerHTML =

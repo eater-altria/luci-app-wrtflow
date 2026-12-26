@@ -223,7 +223,7 @@ function drawHeat(root, p, key) {
     const old = previous?.querySelector('[tabindex="0"]')
     const restore = old && old === document.activeElement
     const restoreJump = previous?.querySelector('select') === document.activeElement
-    const title = daily ? '流量日历' : '周小时累计'
+    const title = daily ? '流量日历' : '每周各时段累计'
     const levels = [0, 1, 2, 3, 4].map((i) => '<i data-level="' + i + '"></i>').join('')
     section.innerHTML = `<div class="an-flex"><h3>${title}</h3><span class="an-scale">${high ? '0 B ' + levels + ' ' + format(high) : ''}</span></div><output></output><div class="an-grid" role="group" aria-label="${title}" tabindex="-1"></div>`
     const grid = section.querySelector('.an-grid')
@@ -284,7 +284,7 @@ function drawHeat(root, p, key) {
     }
     if (!daily || dates.length > 45) {
       const jump = document.createElement('select')
-      const label = daily ? '跳至月份' : '跳至小时'
+      const label = daily ? '跳到月份' : '跳到小时'
       jump.setAttribute('aria-label', label)
       jump.add(new Option(label, ''))
       if (!daily) {
@@ -389,19 +389,19 @@ export function mount(root, ctx) {
     return aliases.get(r.key)
   }
   root.innerHTML = `<div class="an">
- <form><div class="an-flex"><label>对比周期<select name="period">${options({ day: '前一天同期', week: '前一周同期', month: '前一月同期', custom: '自选区间' })}</select></label>
- <label>曲线粒度<select name="step">${options({ 0: '自动', 60: '分钟', 900: '15 分钟', 3600: '小时', 86400: '24 小时' })}</select></label>
+ <form><div class="an-flex"><label>对比周期<select name="period">${options({ day: '前一天同期', week: '前一周同期', month: '前一个月同期', custom: '自选区间' })}</select></label>
+ <label>曲线粒度<select name="step">${options({ 0: '自动', 60: '1 分钟', 900: '15 分钟', 3600: '1 小时', 86400: '24 小时' })}</select></label>
  <label>每月账单日<input name="bill" type="number" min="1" max="31" required value="1"></label>
  <button class="an-action">应用</button></div>
  <div class="an-flex" hidden><label>对比开始<input type="datetime-local" name="start"></label><label>对比结束<input type="datetime-local" name="end"></label></div></form>
  <p role="status"></p><div class="an-results" hidden>
  <article class="an-summary"></article>
- <article><div class="an-flex"><h2>流量趋势</h2><select aria-label="趋势指标" class="an-mode"><option value="speed">速率</option><option value="traffic">流量</option></select></div><p class="an-note"></p><div class="an-chart"></div><div class="an-inspect" hidden><label>逐点查看双向合计<input type="range" class="an-scrub" min="0" value="0"></label><output class="an-point"></output></div><div class="an-peaks"></div></article>
+ <article><div class="an-flex"><h2>流量趋势</h2><select aria-label="趋势指标" class="an-mode"><option value="speed">速率</option><option value="traffic">流量</option></select></div><p class="an-note"></p><div class="an-chart"></div><div class="an-inspect" hidden><label>查看各时间点（下载+上传）<input type="range" class="an-scrub" min="0" value="0"></label><output class="an-point"></output></div><div class="an-peaks"></div></article>
  <article><div class="an-flex"><h2>流量排行</h2><select class="an-tab" aria-label="排行对象">${options(tabs)}</select><select class="an-sort" aria-label="排行依据">${options(metrics)}</select></div>
  <p class="an-help"></p><div class="an-list"></div></article>
  <article><div class="an-flex"><h2>WAN 热力图</h2><select class="an-dir" aria-label="热力指标">${options({ total: '合计', down: '下载', up: '上传' })}</select></div>
  <div class="an-flex"><button data-span="current">本期</button><button data-span="30">近 30 天</button><button data-span="year">年度</button><select class="an-year" aria-label="热力图年份"></select></div>
- <p>近 30 天以本期末日为准，年度按自然年统计。快捷区间只切换热力图，再次点击可刷新。蓝色越深流量越大，虚线框表示无采样。点选或用方向键查看，Home 和 End 跳至首尾。</p><p class="an-range" aria-live="polite"></p><div class="an-heat"></div></article>
+ <p>“近 30 天”截至本期结束日，“年度”按自然年统计；上方按钮只切换热力图范围，再点一次可刷新。蓝色越深流量越大，虚线框表示无采样（区别于 0 流量）。点击或用方向键查看明细，Home / End 跳到首尾。</p><p class="an-range" aria-live="polite"></p><div class="an-heat"></div></article>
  <div class="an-flex"><button hidden disabled data-export="csv">导出排行 CSV</button><button hidden disabled data-export="json">导出报告 JSON</button></div>
  </div></div>`
   const el = (s) => root.querySelector(s)
@@ -430,11 +430,11 @@ export function mount(root, ctx) {
       (period.value === 'custom' &&
         (stamp(compare.from, 'input') !== start.value || stamp(compare.to, 'input') !== end.value))
     ) {
-      status.textContent = '请检查对比时间，结束须晚于开始。'
+      status.textContent = '请检查对比时间，结束时间必须晚于开始时间。'
       return
     }
     if (period.value === 'custom' && (compare.to - compare.from > maxSpan || compare.to > 4133980800)) {
-      status.textContent = '对比区间最长为 366 天加 2 小时，结束时间须在接口支持范围内。'
+      status.textContent = '对比时间跨度不能超过 366 天 2 小时，且结束时间不能超出可查询范围。'
       return
     }
     active = { compare, billDay: +bill.value, step: +step.value, period: period.value }
@@ -443,7 +443,7 @@ export function mount(root, ctx) {
   function measuredText(m) {
     const direction = (k) =>
       m?.[k + 'At'] ? rate(m[k]) + '（' + stamp(m[k + 'At'], 'display') + '）' : '—'
-    return m ? '实测峰值 ↓ ' + direction('down') + '　↑ ' + direction('up') : '无留存实测峰值'
+    return m ? '实测峰值 ↓ ' + direction('down') + '　↑ ' + direction('up') : '未记录实测峰值'
   }
   function summary(fallback) {
     const { current: c, previous: b, billing } = report
@@ -451,10 +451,10 @@ export function mount(root, ctx) {
       ['本期 WAN', c.bytes],
       ['对比期 WAN', b.bytes],
       ['平均速率', c.average, true],
-      ['源帧均速峰值', c.peak, true],
-      ['95 分位', c.p95, true],
+      ['采样段均速峰值', c.peak, true],
+      ['95 分位速率', c.p95, true],
       ['本账期已用', billing.bytes],
-      ['全期估算', billing.estimate]
+      ['本账期估算', billing.estimate]
     ]
     const span = (s) => s.to - s.from
     const coverage = (s) => {
@@ -480,21 +480,21 @@ export function mount(root, ctx) {
     const comparable = span(c) === span(b) && c.covered === span(c) && b.covered === span(b)
     el('.an-summary').innerHTML =
       `<h2>WAN 流量分析</h2><p>${esc(zone)} · 本期 ${range(c)} · ${coverage(c)}</p>
- ${fallback ? '<strong>日历平移后的同期超出可用范围，已按本期等时长对比。</strong>' : ''}
+ ${fallback ? '<strong>同期时间超出可查范围，已自动改用与本期等时长的区间对比。</strong>' : ''}
  <p>对比 ${range(b)} · ${coverage(b)}</p>
- ${comparable ? '<p>合计变化 ' + change(c.bytes?.total, b.bytes?.total) + '</p>' : '<strong>区间时长不同或采样不完整，流量合计不可直接比较。</strong>'}
- <p>按实际覆盖时间计算的均速变化 ${change(c.average?.total, b.average?.total)}</p>
+ ${comparable ? '<p>总流量变化 ' + change(c.bytes?.total, b.bytes?.total) + '</p>' : '<strong>两期时长不同或存在缺测，暂不直接对比总流量。</strong>'}
+ <p>平均速率变化 ${change(c.average?.total, b.average?.total)}（按实际覆盖时长计算）</p>
  <div class="an-cards">${cards
    .map(([title, v, isRate]) => {
      const fmt = isRate ? rate : bytes
      return `<div>${title}<strong>${fmt(v?.total)}</strong>↓ ${fmt(v?.down)}　↑ ${fmt(v?.up)}</div>`
    })
    .join('')}</div>
- <p>平均带宽利用率　↓ ${pct(c.utilPct?.down)}　↑ ${pct(c.utilPct?.up)}。未设带宽时留空。</p>
+ <p>平均带宽利用率　↓ ${pct(c.utilPct?.down)}　↑ ${pct(c.utilPct?.up)}（未设置带宽时不计算）</p>
  <p>本期 WAN · ${measuredText(c.measured)}</p>
  <p>对比期 WAN · ${measuredText(b.measured)}</p>
- <p>实测峰值按方向独立保存，旧档或截断区间可能缺失。最长源帧 ${duration(c.resolution)}。</p><p>95 分位按整刻钟计算，排除缺测、边缘窗口和超过 15 分钟的源帧。有效 ${c.windows} 个，至少需 20 个。${c.windows < 20 ? `<strong>样本不足，还需 ${20 - c.windows} 个完整的 15 分钟窗口。</strong>` : ''}</p>
- <p>账期 ${range(billing)} · 已采集 ${duration(billing.covered)}。覆盖满 24 小时且达到已过时间的 80% 才按均速估算，短月按月末结算。</p>`
+ <p>实测峰值按上传/下载分开记录，历史旧数据或被截断的区间可能没有这项记录。当前最粗采样粒度为 ${duration(c.resolution)}。</p><p>95 分位速率按完整的 15 分钟窗口计算，不含缺测、首尾不完整窗口以及粒度超过 15 分钟的记录。当前有效窗口 ${c.windows} 个（至少需 20 个）。${c.windows < 20 ? `<strong>样本不足，还需 ${20 - c.windows} 个完整的 15 分钟窗口。</strong>` : ''}</p>
+ <p>本账期 ${range(billing)} · 已采集 ${duration(billing.covered)}。已采集满 24 小时且覆盖已过时段的 80% 以上时，按平均速率估算整期用量；当月天数不足账单日时按月末结算。</p>`
   }
   function select(k) {
     if (report.devices.some((r) => r.key === k)) ctx.go('devices', k)
@@ -518,7 +518,7 @@ export function mount(root, ctx) {
     for (const line of report.lines) {
       if (line.key === 'wan') continue
       const row = document.createElement('p')
-      const source = line.merged ? '多 MAC 同帧聚合峰值' : '源帧均速峰值'
+      const source = line.merged ? '多 MAC 聚合峰值' : '采样段均速峰值'
       row.textContent =
         label(line) +
         ' · ' +
@@ -532,9 +532,9 @@ export function mount(root, ctx) {
         (line.merged ? '' : ' · ' + measuredText(line.measured))
       peaks.append(row)
     }
-    el('.an-note').textContent = '每点 ' + duration(report.step) + ' · 在排行中最多叠加六条设备或接口曲线'
+    el('.an-note').textContent = '当前粒度 ' + duration(report.step) + ' · 可在下方排行中最多叠加 6 条设备或接口曲线'
     if (!report.lines.some((l) => l.points.length)) {
-      area.textContent = '所选区间无采样'
+      area.textContent = '所选区间暂无采样数据'
       return
     }
     const lines = report.lines.map((l, i) => ({
@@ -597,9 +597,9 @@ export function mount(root, ctx) {
       .map((r, i) => ({ r, i }))
       .sort((a, b) => (amount(b.r) ?? -1) - (amount(a.r) ?? -1))
     el('.an-help').textContent =
-      (report.fallback ? '部分设备缺少目录，按原始记录显示。' : '') +
-      (tab === 'interfaces' ? '接口可能重复计量，不计算占比。' : '占比按本期全部终端合计计算。') +
-      ' 实时仅显示落在本期内、最近 30 秒的最新样本，导出不含实时速率。'
+      (report.fallback ? '部分设备未匹配到设备信息，暂按原始记录显示。' : '') +
+      (tab === 'interfaces' ? '不同接口的流量可能重复统计，因此不计算占比。' : '占比按本期全部设备总流量计算。') +
+      '实时速率仅显示本期内最近 30 秒的数据，导出文件不包含实时速率。'
     const grouped = tab === 'groups'
     const available = grouped && membershipAvailable()
     rankedKeys = report[tab].map((r) => r.key)
@@ -607,8 +607,8 @@ export function mount(root, ctx) {
     if (!available || !rankedKeys.includes(openGroup)) openGroup = null
     if (grouped)
       el('.an-help').textContent += available
-        ? ' 展开分组查看本期成员，选择设备进入详情。'
-        : ' 成员信息不可用。'
+        ? '展开分组可查看本期成员，点击设备可查看详情。'
+        : '暂无法查看分组成员。'
     list.innerHTML =
       rows
         .map(({ r, i }, n) => {
@@ -650,8 +650,8 @@ export function mount(root, ctx) {
       range(c) +
       ' · ' +
       zone +
-      (c.resolution > 3600 ? ' · 源帧最长 ' + duration(c.resolution) + '，跨格流量为估算。' : '') +
-      (c.covered ? '' : ' · 所选区间无 WAN 采样')
+      (c.resolution > 3600 ? ' · 最粗采样粒度 ' + duration(c.resolution) + '，跨格数据按时间比例估算' : '') +
+      (c.covered ? '' : ' · 所选区间暂无 WAN 采样')
     stopLayout?.()
     stopLayout = drawHeat(heatRoot, heatData, el('.an-dir').value)
   }
@@ -684,7 +684,7 @@ export function mount(root, ctx) {
     }
     // Keep the published label and keyboard focus unchanged during background reads.
     if (!automatic || !keep)
-      el('.an-range').textContent = (keep ? range(heatData.current) + ' · ' : '') + '正在读取热力图…'
+      el('.an-range').textContent = (keep ? range(heatData.current) + ' · ' : '') + '正在加载热力图…'
     function stale() {
       return disposed || ctx.signal.aborted || id !== heatID || (automatic && ctx.paused && keep)
     }
@@ -701,7 +701,7 @@ export function mount(root, ctx) {
       heatData = null
       stopLayout?.()
       stopLayout = null
-      el('.an-range').textContent = '热力图读取失败，请检查区间后重试。'
+      el('.an-range').textContent = '热力图加载失败，请检查时间范围后重试。'
       heatRoot.innerHTML = '<button data-heat-retry>重试</button>'
     }
   }
@@ -734,7 +734,7 @@ export function mount(root, ctx) {
     clearIdentities()
     for (const panel of panels) panel.hidden = true
     el('.an-results').hidden = false
-    el('.an-summary').innerHTML = '<p>设备修改尚在核对，暂不显示分析报告。</p>'
+    el('.an-summary').innerHTML = '<p>正在同步设备变更，暂不显示分析报告。</p>'
     status.textContent = ''
   }
   function enableExport(enabled) {
@@ -788,7 +788,7 @@ export function mount(root, ctx) {
     }
     pending = { from, to, revision }
     enableExport(false)
-    status.textContent = '正在读取流量…'
+    status.textContent = '正在加载流量数据…'
     try {
       const { period, ...args } = active
       const { fallback, ...compare } = period === 'custom' ? args.compare : comparison(from, to, period)
@@ -820,8 +820,8 @@ export function mount(root, ctx) {
       redrawIdentities()
       enableExport(true)
       status.textContent =
-        (removed ? `本期有 ${removed} 条叠加曲线无记录，已移除。` : '') +
-        (data.current.covered ? '' : '本期无 WAN 采样，请检查采集状态或更换区间。')
+        (removed ? `有 ${removed} 条叠加曲线在本期无记录，已自动移除。` : '') +
+        (data.current.covered ? '' : '本期没有 WAN 采样数据，请检查采集状态或更换时间范围。')
       return syncHeat(explicit)
     } catch {
       if (disposed || serial !== id || ctx.signal.aborted) return
@@ -834,7 +834,7 @@ export function mount(root, ctx) {
       chosen.clear()
       clearIdentities()
       el('.an-results').hidden = true
-      status.textContent = '读取失败。请检查区间和时区，点击应用重试。'
+      status.textContent = '加载失败，请检查时间范围和时区后点击“应用”重试。'
     } finally {
       if (serial === id) pending = null
     }
@@ -863,7 +863,7 @@ export function mount(root, ctx) {
       if (chosen.has(key)) chosen.delete(key)
       else if (chosen.size < 6) chosen.add(key)
       else {
-        status.textContent = '最多叠加六条曲线'
+        status.textContent = '最多只能叠加 6 条曲线。'
         return
       }
       ranking()

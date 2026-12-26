@@ -62,8 +62,8 @@ function profileError(profile) {
     }
     for (const v of values) {
       if (encoder.encode(v).length > limit)
-        return [key, (key === 'tags' ? '每个' : '') + label + '最多 ' + limit + ' 个 UTF-8 字节']
-      if (v === '*' || /[\p{Cc}\p{Cf}]/u.test(v)) return [key, label + '含有无效字符']
+        return [key, (key === 'tags' ? '单个' : '') + label + '最多 ' + limit + ' 字节（UTF-8）']
+      if (v === '*' || /[\p{Cc}\p{Cf}]/u.test(v)) return [key, label + '包含不支持的字符']
     }
   }
 }
@@ -88,14 +88,14 @@ function editor(d) {
 ${Object.entries(textFields)
   .map(
     ([k, [n]]) =>
-      `<label>${k === 'tags' ? '标签（含逗号时写 \\,）' : n}<input name="${k}" value="${esc(k === 'tags' ? formatTags(p.tags) : p[k])}"></label>`
+      `<label>${k === 'tags' ? '标签（逗号分隔，含逗号写 \\,）' : n}<input name="${k}" value="${esc(k === 'tags' ? formatTags(p.tags) : p[k])}"></label>`
   )
   .join('')}
 <label>类型<select name="kind">${opts({ '': '自动', ...kinds }, p.kind)}</select></label>
 <label>图标<select name="icon">${opts({ '': '随类型', ...kinds }, p.icon)}</select></label>
 <label><input type="checkbox" name="pinned" ${p.pinned ? 'checked' : ''}>收藏置顶</label>
 <label><input type="checkbox" name="archived" ${p.archived ? 'checked' : ''}>归档</label>
-<button>保存档案</button></form><div class="dv-conflict" hidden><p role="alert"></p><div class="dv-controls"><button data-overwrite>确认覆盖冲突字段</button><button data-discard>放弃草稿并重读</button></div></div></details>`
+<button>保存修改</button></form><div class="dv-conflict" hidden><p role="alert"></p><div class="dv-controls"><button data-overwrite>覆盖冲突并保存</button><button data-discard>放弃草稿并刷新</button></div></div></details>`
 }
 function curve(series, bits) {
   if (
@@ -104,9 +104,9 @@ function curve(series, bits) {
     series.some((n) => n !== null && (!Number.isFinite(n) || n < 0))
   )
     throw Error()
-  if (!series.some(Number.isFinite)) return '<p>所选时段无合并速率数据</p>'
+  if (!series.some(Number.isFinite)) return '<p>所选时段暂无合并速率数据</p>'
   const max = Math.max(1, ...series.filter(Number.isFinite))
-  return `<figure><figcaption>合并速率 · 拖动或按方向键逐点查看</figcaption>
+  return `<figure><figcaption>合并速率 · 拖动或按方向键查看各时段</figcaption>
   <div class="dv-bars" aria-hidden="true">${series.map((n) => (n !== null ? `<i title="${format(n, true, bits)}" style="height:${Math.max(1, (n / max) * 100)}%"></i>` : '<span></span>')).join('')}</div>
   <input type="range" min="0" max="${series.length - 1}" value="0" aria-label="合并速率采样区间">
   <output aria-live="off"></output></figure>`
@@ -131,7 +131,7 @@ function bindCurve(content, series, from, to, bits, previous, focused) {
       right = when(Math.min(to, start + step))
     const period = timed
       ? left + ' 至 ' + (left.slice(0, 10) === right.slice(0, 10) ? right.slice(11) : right)
-      : '时段不可用'
+      : '时段未知'
     const rate = series[i] === null ? '无采样' : format(series[i], true, bits)
     const label = period + ' · ' + rate
     output.textContent = label
@@ -154,11 +154,11 @@ function connectionRows({ connections, connectionCount, connectionsTruncated, co
   const rows = connections.slice(0, 12)
   const known = Number.isSafeInteger(connectionCount) && connectionCount >= rows.length
   const notes = []
-  if (connectionsIncomplete) notes.push('数据不完整')
+  if (connectionsIncomplete) notes.push('记录不完整')
   if (connectionsTruncated || connections.length > rows.length || (known && connectionCount > rows.length))
     notes.push('仅显示 ' + rows.length + ' 条')
   return (
-    line('已观测双向连接', known ? connectionCount + ' 条' : '总数未知', notes.join(' · ')) +
+    line('双向连接', known ? connectionCount + ' 条' : '总数未知', notes.join(' · ')) +
     rows.map((x) => line('目标', x)).join('')
   )
 }
@@ -172,7 +172,7 @@ function stats(data, ctx) {
       ? line(
           label,
           rate(point.rate),
-          when(point.at) + (point.seconds ? ' · ' + duration(point.seconds) + '一帧' : '')
+          when(point.at) + (point.seconds ? ' · 帧长 ' + duration(point.seconds) : '')
         )
       : ''
   const measured = d.members.length === 1
@@ -208,8 +208,8 @@ function stats(data, ctx) {
     .join('')}
 </div>
 ${d.members.length > 1 ? curve(series, ctx.bits) : ''}
-<div class="dv-kpis dv-wide">${peaks + line('双向最高帧均速', s.seconds ? rate(s.peak || 0) : '—', s.peakAt ? '帧起点\n' + when(s.peakAt) : '') + line('终端占比 · 排名', pct(s.sharePct) + ' · ' + (s.rank || '—'))}</div>
-<div class="dv-heading"><h3>在线概况</h3><small>已判定时段在线率 ${d.known ? pct((100 * d.online) / d.known) : '—'}</small></div>
+<div class="dv-kpis dv-wide">${peaks + line('双向最高帧均速', s.seconds ? rate(s.peak || 0) : '—', s.peakAt ? '始于\n' + when(s.peakAt) : '') + line('终端占比 · 排名', pct(s.sharePct) + ' · ' + (s.rank || '—'))}</div>
+<div class="dv-heading"><h3>在线概况</h3><small>在线率（不含待确认） ${d.known ? pct((100 * d.online) / d.known) : '—'}</small></div>
 <div class="dv-kpis">${line('首次发现', when(d.first)) + line('最后发现', when(d.last)) + line('最后在线', when(d.lastOnline)) + line('连续在线', duration(d.continuous)) + line('累计在线', duration(d.online))}</div>
 ${ctx.privacy ? '' : section('档案资料', line('设备地址', d.members.map((k) => k.slice(2)).join(' / ')) + line('类型 · 厂商', (kinds[type(d)] || '其他') + ' · ' + (d.vendor || '未识别')) + line('分组 · 标签', [d.group, ...(d.profile.tags || [])].filter(Boolean).join(' · ') || '—') + line('备注', d.profile.note || '—'))}
 ${section(
@@ -233,12 +233,12 @@ ${
             )
           )
           .join('')
-      ) + section('当前连接', connectionRows(data), '连接跟踪不可用')
+      ) + section('当前连接', connectionRows(data), '连接跟踪暂不可用')
 }
 `
 }
 function serviceRows(services, evidence) {
-  if (!Array.isArray(services)) return '<p>服务统计不可用</p>'
+  if (!Array.isArray(services)) return '<p>服务统计暂不可用</p>'
   if (!services.length) return ''
   const rows = []
   for (const s of services) {
@@ -257,18 +257,18 @@ function serviceRows(services, evidence) {
       Number.isFinite(up) &&
       down >= 0 &&
       up >= 0
-        ? format(down + up) + '（覆盖 ' + duration(seconds) + '）'
-        : '无覆盖'
+        ? format(down + up) + '（统计 ' + duration(seconds) + '）'
+        : '无数据'
     const title = [s.name || s.ip, s.proto, s.port].join(' · ')
     rows.push(
-      line(title, '地址观测 ' + when(evidence[s.key])) +
+      line(title, 'IP 记录于 ' + when(evidence[s.key])) +
         line('WAN', usage(s.seconds, s.down, s.up)) +
         line('回流', usage(s.hairpinSeconds, s.hairpinDown, s.hairpinUp))
     )
   }
   return rows.length
-    ? '<p>按地址观测匹配。以下为服务全时段流量，无法确认全部属于该设备。</p>' + rows.join('')
-    : '<p>缺少同时段的唯一地址证据，无法确认服务归属。</p>'
+    ? '<p>按 IP 地址记录匹配。下方为该服务的全部流量，不一定完全属于这台设备。</p>' + rows.join('')
+    : '<p>所选时段内没有唯一的 IP 归属记录，暂无法确认哪些服务属于这台设备。</p>'
 }
 
 function alertRows(results, keys, group) {
@@ -299,7 +299,7 @@ function alertRows(results, keys, group) {
           x.message
         )
       )
-      .join('') + (partial ? '<p>部分告警不可用</p>' : '')
+      .join('') + (partial ? '<p>部分告警加载失败</p>' : '')
   )
 }
 
@@ -308,7 +308,7 @@ export function mount(root, ctx) {
   let writable,
     privacy,
     openKeys = []
-  root.innerHTML = `<section class="dv-panel"><div role="status">正在读取设备…</div><div class="dv-warning" role="alert" hidden></div><div class="dv-tools"></div><div class="dv-content"></div><div class="dv-related"></div><div class="dv-edit"></div></section>`
+  root.innerHTML = `<section class="dv-panel"><div role="status">正在加载设备…</div><div class="dv-warning" role="alert" hidden></div><div class="dv-tools"></div><div class="dv-content"></div><div class="dv-related"></div><div class="dv-edit"></div></section>`
   const find = (s) => root.querySelector(s),
     tools = find('.dv-tools'),
     content = find('.dv-content'),
@@ -375,7 +375,7 @@ export function mount(root, ctx) {
             textFields[k]?.[0] || { kind: '类型', icon: '图标', pinned: '收藏', archived: '归档' }[k]
           conflicts.push(
             name +
-              '（已保存值 ' +
+              '（最新：' +
               (typeof remote === 'boolean' ? (remote ? '是' : '否') : remote || '空') +
               '）'
           )
@@ -386,9 +386,9 @@ export function mount(root, ctx) {
     edit.querySelector('form button').disabled = !warning.hidden
     warning.querySelector('[data-overwrite]').hidden = detached
     const message = detached
-      ? '设备归属或成员已变化。保留原档案 ' + primary.slice(2) + ' 的草稿，不能提交到当前设备。'
+      ? '设备的归属或成员已变动，不能提交到当前设备。已保留原设备 ' + primary.slice(2) + ' 的草稿，如需编辑请先放弃草稿。'
       : conflicts.length
-        ? '其他会话修改了相同字段，存在冲突。' + conflicts.join('、')
+        ? '以下字段已在别处被修改，与你的草稿冲突：' + conflicts.join('、')
         : ''
     const alert = warning.querySelector('p')
     if (alert.textContent !== message) alert.textContent = message
@@ -405,7 +405,7 @@ export function mount(root, ctx) {
   }
   function showSelection() {
     const changed = selectionChanged()
-    find('output').textContent = '已选 ' + selected.size + (changed ? '，档案已变化，请清空后重新选择' : '')
+    find('output').textContent = '已选 ' + selected.size + (changed ? '，所选设备已有变化，请清空后重新选择' : '')
     find('[data-apply]').disabled = changed
   }
   const dead = () => closed || ctx.signal?.aborted
@@ -482,7 +482,7 @@ export function mount(root, ctx) {
  <button data-open="${i}">${glyph(d, ctx.privacy)}<span>${esc(ctx.privacy ? '设备 ' + (start + i + 1) : d.name)}${d.profile.pinned ? ' ★' : ''}${d.fresh ? ' · 新' : ''}<small>${esc(ctx.privacy ? '' : [d.group, ...(d.profile.tags || []), d.vendor, d.members.length > 1 ? d.members.length + ' 个地址' : d.key.slice(2)].filter(Boolean).join(' · '))}</small></span><small>${states[d.state]}</small></button></div>`
         )
         .join('') ||
-      (shown.length ? '' : `<p>${rows.length ? '没有匹配的设备' : '尚未发现设备，等待下一次采样。'}</p>`)
+      (shown.length ? '' : `<p>${rows.length ? '没有匹配的设备' : '尚未发现设备，等待下次采样。'}</p>`)
     if (focusedKey) {
       const target =
         position < 0
@@ -515,7 +515,7 @@ export function mount(root, ctx) {
     if (detail) return
     if (privacy) ctx.updateDevices?.({ names: {}, pinned: [], visible: null })
     tools.innerHTML = `<div class="dv-controls dv-toolbar"><button data-manage aria-expanded="false">设备档案</button><select name="filter" aria-label="筛选">${opts({ all: '未归档', ...states, fresh: '新设备', pinned: '已收藏', archived: '已归档' })}</select><input type="search" name="query" placeholder="搜索名称、地址或标签" aria-label="搜索设备" ${ctx.privacy ? 'hidden' : ''}></div><div hidden class="dv-management"><div class="dv-controls"><select name="sort" aria-label="排序">${opts({ last: '最近发现', first: '最新加入', online: '累计在线', name: '名称' })}</select><div class="dv-pages" hidden><button data-prev>上页</button><span data-page aria-live="polite"></span><button data-next>下页</button></div></div>
- ${writable ? `<details><summary>批量管理 · <output>已选 0</output></summary><div class="dv-controls"><select name="action" aria-label="操作">${opts({ pinned: '收藏置顶', unpin: '取消置顶', archived: '归档', restore: '恢复', group: '移入分组', tags: '替换标签', merge: '合并到首选设备', split: '拆分所有成员' })}</select><input hidden name="value" aria-label="分组或标签" placeholder="标签内逗号写 \\, 或输入分组"><button data-apply>执行</button><button data-clear>清空选择</button></div></details>` : ''}</div>`
+ ${writable ? `<details><summary>批量管理 · <output>已选 0</output></summary><div class="dv-controls"><select name="action" aria-label="操作">${opts({ pinned: '收藏置顶', unpin: '取消置顶', archived: '归档', restore: '恢复', group: '移入分组', tags: '替换标签', merge: '合并到先选的设备', split: '拆分为独立设备' })}</select><input hidden name="value" aria-label="分组或标签" placeholder="分组名或标签（逗号分隔，含逗号写 \\,）"><button data-apply>执行</button><button data-clear>清空选择</button></div></details>` : ''}</div>`
     tools.oninput = (e) => {
       if (['query', 'filter', 'sort'].includes(e.target.name)) page = 0
       if (writable) find('[name=value]').hidden = !['group', 'tags'].includes(find('[name=action]').value)
@@ -588,7 +588,7 @@ export function mount(root, ctx) {
         if (stale()) return
         rows = data.devices
         draw()
-        status.textContent = data.full ? '设备档案已满，无法添加新设备。' : ''
+        status.textContent = data.full ? '设备数量已达上限，暂时无法添加新设备。' : ''
         return
       }
       const data = await ctx.read('devices.detail', { key: ctx.target, from, to, zone })
@@ -624,16 +624,16 @@ export function mount(root, ctx) {
       if (!stale())
         status.innerHTML =
           (err?.message === 'response_limit'
-            ? '设备响应超过大小限制。'
+            ? '返回数据超过大小限制，无法加载。'
             : err?.message === 'device_changed'
-              ? '设备目录已变化，请重新读取。'
-              : '读取失败，当前数据可能已过期。') + ' <button data-retry>重试</button>'
+              ? '设备列表刚有变化，请重新加载。'
+              : '加载失败，当前显示的数据可能已过期。') + ' <button data-retry>重试</button>'
     }
   }
   async function save(op, keys, profile, submitted, expected) {
     if (busy || !canWrite() || !keys.length) return
     if (keys.some((k) => typeof expected[k] !== 'string' || !expected[k]))
-      return ctx.toast('缺少档案版本，请刷新后重试。')
+      return ctx.toast('未获取到设备版本，请刷新后重试。')
     const error = profile && profileError(profile)
     if (error) {
       const [key, message] = error
@@ -669,17 +669,17 @@ export function mount(root, ctx) {
                 saved: k === 'tags' ? formatTags(profile.tags) : profile[k]
               })
             }
-            ctx.toast('未收到保存确认，已保留草稿。请核对档案后再提交。')
+            ctx.toast('未收到保存确认，已保留草稿，请核对最新内容后再提交。')
             await refresh()
           } else if (err?.message === 'device_changed') {
-            ctx.toast('档案已变化，请核对后重新提交。')
+            ctx.toast('设备信息已在别处更新，请核对后再提交。')
             await refresh()
-          } else ctx.toast('保存失败，请检查字段长度、选择数量或写入权限。')
+          } else ctx.toast('保存失败，请检查输入长度、选择数量或修改权限。')
           return
         }
         unsaved = true
       }
-      let message = unsaved ? '修改已在内存生效，但未写入存储，重启后可能丢失。请检查存储状态。' : ''
+      let message = unsaved ? '修改已在内存中生效，但未能写入存储，重启后可能丢失，请检查存储状态。' : ''
       try {
         ctx.invalidateHistory?.()
       } catch {
@@ -721,7 +721,7 @@ export function mount(root, ctx) {
     const expected = { [primary]: latest.revision }
     if (
       overwrite &&
-      (!conflicts.length || !window.confirm('确定覆盖以下已保存的字段？' + conflicts.join('、')))
+      (!conflicts.length || !window.confirm('确定用你的内容覆盖以下字段？' + conflicts.join('、')))
     )
       return
     const profile = {}
@@ -734,7 +734,7 @@ export function mount(root, ctx) {
       profile[k] = k === 'tags' ? tags(value) : typeof value === 'string' ? value.trim() : value
     }
     if (submitted.size) save('update', [primary], profile, submitted, expected)
-    else ctx.toast('档案没有变化')
+    else ctx.toast('没有需要保存的修改')
   }
   const click = (e) => {
     const btn = e.target.closest('button')
@@ -752,7 +752,7 @@ export function mount(root, ctx) {
     if (!canWrite()) return
     if (btn.hasAttribute('data-overwrite')) return submitEditor(true)
     if (btn.hasAttribute('data-discard')) {
-      if (!busy && latest && window.confirm('确定放弃当前草稿并载入最新档案？')) {
+      if (!busy && latest && window.confirm('确定放弃当前草稿，并载入最新内容？')) {
         baseline.clear()
         protectedFields.clear()
         syncEditor(latest)
@@ -771,13 +771,15 @@ export function mount(root, ctx) {
     const keys = [...selected.keys()],
       a = find('[name=action]').value,
       v = find('[name=value]').value.trim()
-    if (!keys.length || keys.length > 64) return ctx.toast('请选择 1 至 64 个设备')
+    if (!keys.length || keys.length > 64) return ctx.toast('请选择 1 到 64 个设备')
     if (a === 'merge' || a === 'split') {
-      if (a === 'merge' && keys.length < 2) return ctx.toast('请至少选择两个设备')
+      if (a === 'merge' && keys.length < 2) return ctx.toast('合并至少需要选择 2 个设备')
       const name = rows.find((d) => d.key === keys[0]).name
       if (
         window.confirm(
-          a === 'merge' ? `将所选设备合并到「${name}」？原始历史会保留。` : '拆分所选设备的全部成员？'
+          a === 'merge'
+            ? `确定将所选设备合并到「${name}」？各设备的原始历史记录会保留。`
+            : '确定将所选设备的全部成员拆分为独立设备？'
         )
       )
         save(a, keys, undefined, undefined, expected)

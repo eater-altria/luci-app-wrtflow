@@ -28,9 +28,9 @@
       </svg>
       <div><strong>流量监测</strong><div id="router" class="muted">WRTFlow</div></div>
     </div>
-    <nav class="nav" id="navigation" aria-label="网络视图"></nav>
+    <nav class="nav" id="navigation" aria-label="主导航"></nav>
     <section class="shortcuts">
-      <h2>快速查看</h2>
+      <h2>常用接口</h2>
       <div id="links"></div>
     </section>
     <div class="sidebar-foot">
@@ -63,7 +63,7 @@
           <button data-range="month" aria-pressed="false">30 天</button>
         </div>
         <button class="calendar" id="calendar" data-action="dates" aria-haspopup="dialog">
-          <i data-icon="calendar-days"></i><span id="calendar-text">自定时段</span><i data-icon="chevron-down"></i>
+          <i data-icon="calendar-days"></i><span id="calendar-text">自定义时段</span><i data-icon="chevron-down"></i>
         </button>
         <div class="period muted" id="period"></div>
       </div>
@@ -75,7 +75,7 @@
 
       <div id="dashboard" aria-busy="true">
         <div class="banner" id="summary-error" role="status" hidden>
-          <span>网络概况暂时不可用，流量趋势和排行仍可查看。</span>
+          <span>概况数据加载失败，趋势和排行仍可正常查看。</span>
           <button data-action="retry">重试</button>
         </div>
         <section id="overview-cards" aria-label="网络概况" hidden></section>
@@ -104,10 +104,10 @@
               <div id="plot-area" role="slider" tabindex="0" aria-label="按左右键查看各时间点的流量" aria-valuemin="0" aria-valuemax="0" aria-valuenow="0" aria-describedby="chart-summary"></div>
               <div class="chart-cursor" id="cursor" hidden><div></div><div></div></div>
               <div class="tooltip" id="tooltip" hidden></div>
-              <div id="chart-empty" class="empty">正在读取采样记录…</div>
+              <div id="chart-empty" class="empty">正在加载数据…</div>
             </div>
             <div class="plot-tools">
-              <button id="peak" class="text-button" title="定位最高采样点"></button>
+              <button id="peak" class="text-button" title="跳到峰值位置"></button>
               <button id="zoom-in" aria-label="放大时段"><i data-icon="plus"></i></button>
               <button id="zoom-out" aria-label="缩小时段"><i data-icon="minus"></i></button>
               <button id="reset-zoom" aria-label="重置缩放"><i data-icon="rotate-ccw"></i></button>
@@ -148,7 +148,7 @@
               </label>
               <button class="text-button" id="all" data-view="devices">查看全部<i data-icon="chevron-right"></i></button>
               <div class="select sort-select">
-                <select id="sort" aria-label="排列顺序">
+                <select id="sort" aria-label="排序方式">
                   <option value="all">总流量</option><option value="down">下载</option>
                   <option value="up">上传</option><option value="name">名称</option>
                 </select><i data-icon="arrow-down-wide-narrow"></i>
@@ -156,7 +156,7 @@
             </div>
           </div>
           <table>
-            <caption class="sr" id="caption">按流量排序的终端设备，选择名称查看详情</caption>
+            <caption class="sr" id="caption">按流量排序的终端列表，点击名称查看详情</caption>
             <thead id="table-head"></thead>
             <tbody id="rows"></tbody>
           </table>
@@ -167,7 +167,7 @@
       </div>
     </div>
   </main>
-  <nav class="tabs nav" id="tabs" aria-label="网络视图"></nav>
+  <nav class="tabs nav" id="tabs" aria-label="主导航"></nav>
   <dialog id="events" aria-labelledby="events-heading">
     <div class="dialog-head"><h2 id="events-heading">最近事件</h2><button class="icon-button" data-action="close" aria-label="关闭"><i data-icon="x"></i></button></div>
     <div id="event-list"></div>
@@ -187,12 +187,12 @@
   <dialog id="dates" aria-labelledby="dates-title">
     <form id="date-form">
       <div class="dialog-head">
-        <h2 id="dates-title">自定时段</h2>
+        <h2 id="dates-title">自定义时段</h2>
         <button class="icon-button" type="button" data-action="close" aria-label="关闭"><i data-icon="x"></i></button>
       </div>
       <div class="quick" role="group" aria-label="常用时段">
         <button type="button" data-quick="yesterday">昨天</button>
-        <button type="button" data-quick="24h">过去 24 小时</button>
+        <button type="button" data-quick="24h">近 24 小时</button>
         <button type="button" data-quick="week">本周</button>
         <button type="button" data-quick="month">本月</button>
         <button type="button" data-quick="all">全部记录</button>
@@ -203,7 +203,7 @@
       <p class="invalid" role="alert" hidden id="invalid"></p>
       <div class="dialog-actions">
         <button type="button" class="plain" data-action="close">取消</button>
-        <button class="primary" type="submit">应用时段</button>
+        <button class="primary" type="submit">确定</button>
       </div>
     </form>
   </dialog>
@@ -215,7 +215,7 @@
     <div id="help"></div>
     <div class="dialog-actions">
       <a class="return text-button" href="/cgi-bin/luci/admin/status/overview">返回 LuCI</a>
-      <button class="primary" data-action="close">完成</button>
+      <button class="primary" data-action="close">知道了</button>
     </div>
   </dialog>
   <dialog id="download" aria-labelledby="download-title">

@@ -199,7 +199,7 @@ test('paused feature updates without navigating or losing privacy', async (t) =>
   await p.click('#preferences .primary')
   await p.waitForFunction(() => document.querySelector('.wf-svc-grid')?.innerText.includes('1 MiB'))
   assert.doesNotMatch(await p.innerText('[data-live]'), /Fixture/)
-  assert.match(await p.innerText('[data-live]'), /无覆盖/)
+  assert.match(await p.innerText('[data-live]'), /无采样/)
   assert.equal(await p.getAttribute('#pause', 'aria-label'), '恢复刷新')
   await p.click('.sidebar [data-action=preferences]')
   await p.uncheck('[data-option=binary]')

@@ -130,7 +130,7 @@ test('traffic trend, gaps, paging, services and accessible mobile layout', async
     await chart.press('Home')
     assert.match(await chart.getAttribute('aria-valuetext'), /−45 KB/)
     await chart.press('ArrowRight')
-    assert.match(await chart.getAttribute('aria-valuetext'), /无共同覆盖/)
+    assert.match(await chart.getAttribute('aria-valuetext'), /无重叠采样/)
     await chart.press('ArrowRight')
     assert.match(await chart.getAttribute('aria-valuetext'), /15 秒/)
     await page.evaluate(() => reloadTraffic())
@@ -189,9 +189,9 @@ test('traffic trend, gaps, paging, services and accessible mobile layout', async
     assert.match(await page.locator('[data-live]').innerText(), /软件卸载配置已关闭.*硬件卸载配置已关闭/)
     assert.equal(await page.evaluate(() => savedRevision), 'original')
     assert.equal(await chart.count(), 0)
-    assert.match(await page.locator('main').innerText(), /没有共同覆盖/)
+    assert.match(await page.locator('main').innerText(), /没有同时采到数据的重叠时段/)
     const live = page.locator('[data-live]')
-    assert.match(await live.innerText(), /所选时段暂无计量数据/)
+    assert.match(await live.innerText(), /所选时段暂无流量数据/)
     for (const key of ['wan', 'router', 'devices', 'unattributed', 'ipv6'])
       assert.match(await live.locator('[data-meter="' + key + '"]').innerText(), /未知/)
     await page.evaluate(async () => {
@@ -217,7 +217,7 @@ test('traffic trend, gaps, paging, services and accessible mobile layout', async
       '合计+30B+7.5%'
     ])
     assert.match(await live.locator('[data-meter="unattributed"]').innerText(), /0 B/)
-    assert.match(await live.innerText(), /IPv6 地址已观测/)
+    assert.match(await live.innerText(), /IPv6 地址已检测到/)
     assert.match(await live.locator('[data-meter="ipv6"]').innerText(), /60 秒/)
     await audit()
     for (const commonWAN of [
@@ -260,7 +260,7 @@ test('traffic trend, gaps, paging, services and accessible mobile layout', async
     })
     assert.match(await rates.first().innerText(), /未知/)
     assert.match(await rates.last().innerText(), /\+10.0%/)
-    assert.match(await live.innerText(), /IPv6 地址未知/)
+    assert.match(await live.innerText(), /IPv6 地址状态未知/)
     assert.match(await live.locator('[data-meter="ipv6"]').innerText(), /未知/)
     await audit()
     assert.equal(await live.locator('[data-pppoe]').count(), 0)
@@ -296,12 +296,12 @@ test('traffic trend, gaps, paging, services and accessible mobile layout', async
     const paths = live.locator('[data-pppoe]')
     assert.equal(await paths.count(), 3)
     assert.match(await paths.first().innerText(), /当前.*会话[\s\S]*123 B[\s\S]*0 B[\s\S]*456 B[\s\S]*12 B/)
-    assert.match(await paths.nth(1).innerText(), /当前.*承载/)
-    assert.match(await paths.last().innerText(), /不可用[\s\S]*无共同覆盖/)
+    assert.match(await paths.nth(1).innerText(), /当前.*底层/)
+    assert.match(await paths.last().innerText(), /不可用[\s\S]*缺少同时采样/)
     assert.doesNotMatch(await paths.last().innerText(), /\d B/)
     assert.match(await live.innerText(), /DIRECT/)
     assert.match(await paths.first().innerText(), /privatePPP0[\s\S]*privateEth0/)
-    assert.match(await paths.first().innerText(), /共同覆盖 60 秒/)
+    assert.match(await paths.first().innerText(), /同时采样 60 秒/)
     assert.match(await rates.first().innerText(), /−30 B/)
     await page.locator('[data-editor] summary').click()
     const carriers = page.locator('[name=pppoeCarriers]')
@@ -314,7 +314,7 @@ test('traffic trend, gaps, paging, services and accessible mobile layout', async
     assert.equal(await page.evaluate(() => Object.hasOwn(settings, 'pppoeCarriers')), false)
     await carriers.fill('wan eth1')
     await save.click()
-    assert.match(await page.innerText('output'), /承载/)
+    assert.match(await page.innerText('output'), /底层接口/)
     await networks.fill('wan wan2')
     for (const bad of [
       'other eth1',
@@ -328,7 +328,7 @@ test('traffic trend, gaps, paging, services and accessible mobile layout', async
     ]) {
       await carriers.fill(bad)
       await save.click()
-      assert.match(await page.innerText('output'), /承载/)
+      assert.match(await page.innerText('output'), /底层接口/)
     }
     assert.equal(await page.evaluate(() => writes.length), 1)
     await carriers.fill('wan eth0.2\nwan2 eth1')
@@ -361,7 +361,7 @@ test('traffic trend, gaps, paging, services and accessible mobile layout', async
     assert.doesNotMatch(await page.innerHTML('main'), /private|eth7/)
     assert.match(await paths.first().innerText(), /外网 3/)
     assert.match(await live.innerText(), /两层读数差异较大/)
-    assert.match(await live.innerText(), /计量来源冲突/)
+    assert.match(await live.innerText(), /统计来源冲突/)
     await audit()
     await page.evaluate(async () => {
       payload.issues = [{ code: 'stale', message: '过期', advice: '等待' }]
@@ -383,10 +383,10 @@ test('traffic trend, gaps, paging, services and accessible mobile layout', async
       await reloadTraffic()
     })
     const aggregate = live.locator('section').filter({ hasText: '流量与覆盖' })
-    assert.match(await paths.nth(1).innerText(), /123 B[\s\S]*400 KB[\s\S]*共同覆盖 5 秒/)
-    assert.match(await aggregate.innerText(), /所选时段暂无汇总计量数据/)
-    assert.doesNotMatch(await live.innerText(), /所选时段暂无计量数据|private/)
-    assert.match(await paths.last().innerText(), /网桥成员.*方向.*无法确认.*不可比较/)
+    assert.match(await paths.nth(1).innerText(), /123 B[\s\S]*400 KB[\s\S]*同时采样 5 秒/)
+    assert.match(await aggregate.innerText(), /所选时段暂无汇总流量数据/)
+    assert.doesNotMatch(await live.innerText(), /所选时段暂无流量数据|private/)
+    assert.match(await paths.last().innerText(), /属于网桥.*无法确认流量方向.*不能直接对比/)
     assert.match(await live.locator('[data-meter="wan"]').innerText(), /未知/)
     await audit()
     await page.evaluate(async () => {
@@ -394,14 +394,14 @@ test('traffic trend, gaps, paging, services and accessible mobile layout', async
       Object.assign(payload.pppoe[1], { session: idle, underlay: idle })
       await reloadTraffic()
     })
-    assert.match(await aggregate.innerText(), /所选时段暂无汇总计量数据/)
+    assert.match(await aggregate.innerText(), /所选时段暂无汇总流量数据/)
     assert.match(await paths.nth(1).innerText(), /0 B/)
     for (const underlay of [undefined, { seconds: 5, down: 0 }, { seconds: 0, down: 0, up: 0 }]) {
       await page.evaluate(async (m) => {
         payload.pppoe[1].underlay = m
         await reloadTraffic()
       }, underlay)
-      assert.match(await aggregate.innerText(), /所选时段暂无计量数据/)
+      assert.match(await aggregate.innerText(), /所选时段暂无流量数据/)
       assert.doesNotMatch(await paths.nth(1).innerText(), /0 B/)
     }
     await page.evaluate(() => {
@@ -414,7 +414,7 @@ test('traffic trend, gaps, paging, services and accessible mobile layout', async
     assert.ok(coverageText.includes('86399 秒 · >99.9%'), coverageText.join(', '))
     assert.ok(coverageText.includes('1 秒 · <0.1%'))
     assert.ok(coverageText.some((v) => v.endsWith(' · 100.0%')))
-    assert.ok(coverageText.includes('无覆盖'))
+    assert.ok(coverageText.includes('无采样'))
     assert.equal(await page.locator('[data-protocol]').count(), 2)
     await page.getByRole('button', { name: 'UDP', exact: true }).click()
     await page.evaluate(() => reloadTraffic())

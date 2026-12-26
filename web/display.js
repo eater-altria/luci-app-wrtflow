@@ -1,5 +1,5 @@
 import { cards } from './overview.js'
-export const columns = { down: '下载流量', up: '上传流量', total: '总流量', share: '占比或连接状态' }
+export const columns = { down: '下载流量', up: '上传流量', total: '总流量', share: '占比 / 状态' }
 export function preferences(p) {
   const ordered = Array.isArray(p?.order) ? p.order : []
   const order = [...new Set([...ordered, ...Object.keys(cards)])].filter(

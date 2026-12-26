@@ -5,7 +5,7 @@ export async function saveConfig(ctx, module, data, expected) {
   } catch (error) {
     if ((error?.code || error?.message) !== 'config_sync_uncertain') throw error
   }
-  const warning = '设置已生效，但目录同步失败，持久化结果尚未确认。请在重启后核对。'
+  const warning = '设置已生效，但未能确认已写入磁盘，重启后请再检查。'
   if (!ctx.signal?.aborted && ctx.writable && !ctx.privacy) {
     try {
       const next = await ctx.config(module)
@@ -19,12 +19,12 @@ export async function saveConfig(ctx, module, data, expected) {
         version !== expected &&
         (module !== 'traffic' || next.revision === data.revision)
       )
-        return { next, warning: warning + '已重新读取当前设置，请核对后再操作。' }
+        return { next, warning: warning + '已重新加载最新配置，确认无误后再操作。' }
     } catch {
       // The write was applied even if the subsequent read failed.
     }
   }
-  return { warning: warning + '无法核对当前版本，已暂停写入，请重新读取设置。' }
+  return { warning: warning + '当前无法核对最新配置，已暂停修改，请重新加载。' }
 }
 
 export function showWarning(form, warning) {
