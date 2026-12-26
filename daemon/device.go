@@ -63,18 +63,24 @@ func (a *deviceAddress) setShared(at int64, shared bool) {
 		a.SharedChanges = changes[: n-1 : n-1]
 	} else {
 		if n == deviceSharedLimit {
-			// A toggle at the first sighting has no observable predecessor.
-			// Fold it into the initial state: rolling back every later toggle
-			// then recovers membership at that sighting. Otherwise discard
-			// a pair to preserve the initial state on further compactions.
 			first := a.Since
 			if first == 0 {
 				first = a.At
 			}
-			if changes[0] == first {
+			switch {
+			case changes[0] == first:
+				// There is no address before its first sighting. Fold that
+				// toggle into the implicit starting state without losing data.
 				changes = changes[1:]
-			} else {
-				changes = changes[2:]
+			case a.Shared:
+				// With four toggles the starting state equals the current
+				// state. Keep the first exit and most recent entry.
+				changes = []int64{changes[0], changes[3]}
+			default:
+				// Initially alone: keep the first entry AND exit. Dropping
+				// a later pair preserves parity on both sides of the gap,
+				// but the intervening shared interval is no longer known.
+				changes = changes[:2]
 			}
 		}
 		// Never mutate arrays held by an unlocked snapshot.
