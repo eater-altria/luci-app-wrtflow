@@ -10,8 +10,30 @@ import (
 	"time"
 )
 
+type serviceCounts struct{ duplicate, invalid, overflow, outside int }
+
+func (n serviceCounts) report(o *Observation) {
+	if n.duplicate > 0 {
+		o.Telemetry.Issues = append(o.Telemetry.Issues, Issue{"info", "service_duplicate", fmt.Sprintf("已合并 %d 条重复转发规则", n.duplicate), "相同的协议、地址和两端端口只计一次。"})
+	}
+	if n.invalid > 0 {
+		o.issue("service_invalid", fmt.Sprintf("%d 条服务规则无效", n.invalid), "检查单播地址、协议及单端口设置。")
+	}
+	if n.overflow > 0 {
+		o.issue("service_limit", fmt.Sprintf("%d 条服务规则超限", n.overflow), "自动发现最多保留 64 个候选，合并手动配置后最多计量 32 项。")
+	}
+	if n.outside > 0 {
+		o.issue("service_outside", fmt.Sprintf("%d 条服务规则不在计量范围内", n.outside), "检查已选内网、网关地址与排除项。")
+	}
+}
+
 // Redirects are hints only. A forward hook still has to see actual DNAT.
 func discoverServices(data []byte) ([]serviceSpec, int, error) {
+	var counts serviceCounts
+	list, err := counts.discover(data)
+	return list, counts.invalid + counts.overflow, err
+}
+func (counts *serviceCounts) discover(data []byte) ([]serviceSpec, error) {
 	var doc struct {
 		Values map[string]struct {
 			Name, Target, Enabled string
@@ -22,7 +44,7 @@ func discoverServices(data []byte) ([]serviceSpec, int, error) {
 		}
 	}
 	if json.Unmarshal(data, &doc) != nil || doc.Values == nil {
-		return nil, 0, errInvalid
+		return nil, errInvalid
 	}
 	keys := make([]string, 0, len(doc.Values))
 	for k := range doc.Values {
@@ -30,7 +52,8 @@ func discoverServices(data []byte) ([]serviceSpec, int, error) {
 	}
 	sort.Strings(keys)
 	var out []serviceSpec
-	skipped := 0
+	seen := map[string]bool{}
+
 	for _, k := range keys {
 		v := doc.Values[k]
 		if v.Enabled == "0" || v.Enabled == "false" || v.Enabled == "off" || v.Target != "" && !strings.EqualFold(v.Target, "DNAT") {
@@ -50,7 +73,7 @@ func discoverServices(data []byte) ([]serviceSpec, int, error) {
 			}
 		}
 		if len(protocols) == 0 {
-			skipped++
+			counts.invalid++
 			continue
 		}
 		if v.Port == "" {
@@ -65,25 +88,40 @@ func discoverServices(data []byte) ([]serviceSpec, int, error) {
 				name = fmt.Sprintf("%s %d", strings.ToUpper(proto), external)
 			}
 			s := serviceSpec{name, ip.String(), proto, port, external}
-			if !s.valid() || len(out) >= 64 {
-				skipped++
+			if seen[s.key()] {
+				counts.duplicate++
 				continue
 			}
+			if !s.valid() {
+				counts.invalid++
+				continue
+			}
+			if len(out) >= 64 {
+				counts.overflow++
+				continue
+			}
+			seen[s.key()] = true
 			out = append(out, s)
 		}
 	}
-	return out, skipped, nil
+	return out, nil
 }
 func selectedServices(c trafficConfig, auto []serviceSpec, lans []Network) ([]serviceSpec, int) {
+	var counts serviceCounts
+	list := counts.selectActive(c, auto, lans)
+	return list, counts.outside + counts.invalid + counts.overflow
+}
+func (counts *serviceCounts) selectActive(c trafficConfig, auto []serviceSpec, lans []Network) []serviceSpec {
 	list := append([]serviceSpec{}, c.Services...)
 	if c.Auto {
 		list = append(list, auto...)
 	}
 	seen := map[string]bool{}
 	var out []serviceSpec
-	skipped := 0
+
 	for _, s := range list {
 		if seen[s.key()] {
+			counts.duplicate++
 			continue
 		}
 		seen[s.key()] = true
@@ -107,13 +145,21 @@ func selectedServices(c trafficConfig, auto []serviceSpec, lans []Network) ([]se
 				local = false
 			}
 		}
-		if err != nil || !s.valid() || !local || own || len(out) >= 32 {
-			skipped++
+		if err != nil || !s.valid() {
+			counts.invalid++
+			continue
+		}
+		if !local || own {
+			counts.outside++
+			continue
+		}
+		if len(out) >= 32 {
+			counts.overflow++
 			continue
 		}
 		out = append(out, s)
 	}
-	return out, skipped
+	return out
 }
 
 type counterTarget struct{ key, name, role, ip string }
@@ -241,10 +287,21 @@ func (m *Meter) forward(o *Observation, wans, lans []string, epoch string, servi
 	}
 }
 
+func prefixBudget(lans []Network) bool {
+	count := 0
+	for _, n := range lans {
+		count += len(n.prefixes())
+		if count > 64 {
+			return false
+		}
+	}
+	return true
+}
+
 // Count a routed LAN packet once at forward, regardless of the number of LAN edges.
 func lanRules(lans []Network, exclude []string, dev string, id int) string {
 	var rules strings.Builder
-	if dev == "" {
+	if dev == "" || !prefixBudget(lans) {
 		return ""
 	}
 	for _, v6 := range []bool{false, true} {

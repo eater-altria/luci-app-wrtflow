@@ -33,11 +33,20 @@ export function connect(root, ctx, method, render, editor, parse) {
   const view = root.querySelector('[data-live]')
   const config = root.querySelector('[data-editor]')
   let seq = 0
+  let defaultLAN = null
   const refresh = async () => {
     const current = ++seq
     try {
       const data = await ctx.read(method, { from: ctx.from, to: ctx.to })
-      if (!ctx.signal.aborted && seq === current) view.innerHTML = render(data, ctx)
+      if (!ctx.signal.aborted && seq === current) {
+        view.innerHTML = render(data, ctx)
+        if (
+          method === 'traffic.diagnostics' &&
+          typeof data.defaultLAN === 'string' &&
+          /^[a-zA-Z0-9_]{1,32}$/.test(data.defaultLAN)
+        )
+          defaultLAN = data.defaultLAN
+      }
     } catch {
       if (!ctx.signal.aborted && seq === current)
         view.innerHTML =
@@ -64,8 +73,12 @@ export function connect(root, ctx, method, render, editor, parse) {
         if (!ctx.writable || ctx.privacy || ctx.signal.aborted) return
         let patch
         try {
-          patch = parse(form)
-        } catch {
+          patch = parse(form, defaultLAN)
+        } catch (err) {
+          if (err.message === 'unselected_lan') {
+            status.textContent = '附加网段所属网络未参与采集，请在内网逻辑名称中填写对应网络。'
+            return
+          }
           status.textContent = '请检查输入格式、重复项和数量限制。'
           return
         }
@@ -129,7 +142,7 @@ function editor(c) {
  <p>仅记录经过路由器转发的本地连接，原向为下载、回复为上传。排除 DNAT，桥内直通流量不可见。</p>
  <button type="submit">保存范围</button></fieldset><output role="status"></output></form></details>`
 }
-function parse(form) {
+function parse(form, defaultLAN) {
   const raw = new FormData(form)
   const c = {
     counterLimits: Object.create(null),
@@ -179,8 +192,8 @@ function parse(form) {
   if (lines.length > 32) throw Error()
   for (const line of lines) {
     const [name, p, ...rest] = line.trim().split(/\s+/)
-    if (rest.length || !valid.test(name) || !cidr.test(p) || (c.lans.length && !c.lans.includes(name)))
-      throw Error()
+    if (rest.length || !valid.test(name) || !cidr.test(p)) throw Error()
+    if (c.lans.length ? !c.lans.includes(name) : name !== defaultLAN) throw Error('unselected_lan')
     ;(c.localCIDRs[name] ??= []).push(p)
   }
   return c
@@ -209,7 +222,7 @@ function report({ telemetry: t, issues, meters, history, difference, hardwareOff
  <p>内网 ${ctx.privacy ? (t.lans || []).length + ' 个' : (t.lans || []).map(esc).join('、') || '未获取'} · 终端规则${t.rules ? '已加载' : '未就绪'} · 软件卸载${t.softwareOffload ? '已开启' : '未报告开启'} · 硬件卸载${hardwareOffload ? '已开启' : '未报告开启'}</p>
  ${issues.map((i) => `<div class="wf-diag-note"><strong>${esc(i.message)}</strong><div>${esc(i.advice)}</div></div>`).join('') || '<p>当前未报告采集异常。</p>'}</section>
  <section><h3>流量与覆盖</h3><div class="wf-diag-grid">${rows || '<p>所选时段暂无计量数据。</p>'}</div></section>
- <section><h3>外网差异</h3><p>外网减去终端和路由器自身流量，仅比较共同覆盖时段。负值向左，正值向右。封装与代理会影响差异，不能据此判断未归属流量。</p>
+ <section><h3>外网差异</h3><p>外网减去终端和路由器自身流量，仅比较共同覆盖时段。负值向左，正值向右。部分内核的出口计数每包包含额外 14 字节以太网头。封装和代理都会影响差异，不能据此判断未归属流量。</p>
  ${difference?.seconds ? `<p><strong>↓ ${measured(difference.down)}　↑ ${measured(difference.up)}</strong> · 共同覆盖 ${coverage(difference.seconds, ctx)}</p>` : ''}
  ${
    bins.length

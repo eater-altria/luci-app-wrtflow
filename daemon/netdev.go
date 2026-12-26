@@ -17,9 +17,10 @@ import (
 )
 
 const (
-	tableName   = "wrtflow"
-	tableOwner  = "wrtflow-v1"
-	setCapacity = 1024
+	tableName    = "wrtflow"
+	tableOwner   = "wrtflow-v1"
+	setCapacity  = 1024
+	maxEdgePeers = 192
 )
 
 var validInterface = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,14}$`)
@@ -117,7 +118,7 @@ func (n Network) prefixes() []netip.Prefix {
 				seen[p] = true
 				ranges = append(ranges, p)
 			}
-			if len(ranges) > 64 {
+			if len(ranges) > maxEdgePeers {
 				return ranges
 			}
 		}
@@ -132,7 +133,7 @@ func (n Network) prefixes() []netip.Prefix {
 func rulesFor(lan Network, relays ...relayMatch) (string, error) {
 	return edgeRules([]Network{lan}, nil, relays)
 }
-func edgeRules(lans []Network, exclude []string, relays []relayMatch) (string, error) {
+func edgeRules(lans []Network, exclude []string, relays []relayMatch, peers ...netip.Prefix) (string, error) {
 	var nets []netip.Prefix
 	if len(lans) == 0 {
 		return "", errors.New("LAN not ready")
@@ -150,6 +151,9 @@ func edgeRules(lans []Network, exclude []string, relays []relayMatch) (string, e
 	if len(nets) == 0 || len(nets) > 64 {
 		return "", errors.New("LAN prefix count")
 	}
+	if len(peers) > maxEdgePeers {
+		return "", errors.New("peer prefix count")
+	}
 	var declarations, up, down strings.Builder
 	for _, v6 := range []bool{false, true} {
 		family, kind, suffix := "ip", "ipv4_addr", "4"
@@ -166,6 +170,12 @@ func edgeRules(lans []Network, exclude []string, relays []relayMatch) (string, e
 		}
 		if len(local) == 0 {
 			continue
+		}
+		// Peer-only exclusions never expand the set of eligible client addresses.
+		for _, p := range peers {
+			if p.IsValid() && p.Addr().Is6() == v6 {
+				local = append(local, p.String())
+			}
 		}
 		for _, dir := range []string{"up", "down"} {
 			key, other, chain := "saddr", "daddr", &up
@@ -453,8 +463,8 @@ func (m *Meter) clear() {
 		}
 	}
 }
-func (m *Meter) sample(lans []Network, epoch string, exclude []string, relays []relayMatch) (map[Pair]Bytes, map[Pair]int64, string) {
-	spec, _ := edgeRules(lans, exclude, relays)
+func (m *Meter) sample(lans []Network, epoch string, exclude []string, relays []relayMatch, peers ...netip.Prefix) (map[Pair]Bytes, map[Pair]int64, string) {
+	spec, _ := edgeRules(lans, exclude, relays, peers...)
 	s, status := m.edge.sync("netdev", spec, epoch, func(s tableSnapshot) bool {
 		if !s.Complete || s.Rules != strings.Count(spec, " return\n")+strings.Count(spec, " return comment ")+strings.Count(spec, "jump ") {
 			return false
