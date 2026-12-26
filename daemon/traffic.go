@@ -200,7 +200,10 @@ func (cfg *trafficSettings) readTraffic(ctx context.Context, r *Runtime, op stri
 	if decodeArgs(raw, &q) != nil || q.From < 1 || q.To <= q.From || q.To-q.From > 93*day || q.To > r.now().Unix()+day {
 		return nil, errInvalid
 	}
-	h := r.History()
+	h, _, viewErr := r.View(ctx)
+	if viewErr != nil {
+		return nil, viewErr
+	}
 	rows := map[string]*trafficServiceRow{}
 	meters := map[string]trafficMeter{}
 	step := max(sampleSeconds, (q.To-q.From+95)/96)

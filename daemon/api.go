@@ -13,6 +13,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -138,7 +139,11 @@ func (g *gateway) call(ctx context.Context, q apiRequest, write bool) (any, erro
 		if q.Method == "history.dashboard" {
 			return g.r.dashboard(ctx, params)
 		}
-		return g.r.History().queryContext(ctx, params, g.r.Status(), g.r.now().Unix(), nil)
+		h, st, err := g.r.View(ctx)
+		if err != nil {
+			return nil, err
+		}
+		return h.queryContext(ctx, params, st, g.r.now().Unix(), nil)
 	}
 	name, op, _ := strings.Cut(q.Method, ".")
 	mod, exists := g.r.modules[name]
@@ -191,10 +196,30 @@ func (g *gateway) response(ctx context.Context, raw json.RawMessage, write bool)
 		out = apiResponse{Version: 1, Data: out}
 	}
 	buf, e := json.Marshal(out)
+	if ctx.Err() != nil && !write {
+		return []byte(`{"version":1,"error":"timeout"}`)
+	}
 	if e != nil || len(buf) > maxResponse {
 		return []byte(`{"version":1,"error":"response_limit"}`)
 	}
 	return buf
+}
+
+// EOF can also mean a traditional one-shot client has half-closed its
+// request. An empty Unix write distinguishes EPIPE without sending data.
+func watchReadPeer(c *net.UnixConn, cancel context.CancelFunc) {
+	var extra [1]byte
+	_, err := c.Read(extra[:])
+	if errors.Is(err, io.EOF) {
+		raw, e := c.SyscallConn()
+		if e == nil {
+			var probe error
+			if raw.Control(func(fd uintptr) { _, probe = syscall.Write(int(fd), nil) }) == nil && probe == nil {
+				return
+			}
+		}
+	}
+	cancel()
 }
 
 func (g *gateway) reply(c net.Conn, write bool) {
@@ -221,6 +246,9 @@ func (g *gateway) reply(c net.Conn, write bool) {
 	}
 	ctx, cancel := context.WithDeadline(g.life, end.Add(-100*time.Millisecond))
 	defer cancel()
+	if conn, ok := c.(*net.UnixConn); ok && !write {
+		go watchReadPeer(conn, cancel)
+	}
 	_, _ = c.Write(append(g.response(ctx, raw, write), '\n'))
 }
 

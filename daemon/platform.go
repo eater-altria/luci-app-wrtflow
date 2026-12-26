@@ -113,6 +113,7 @@ type Runtime struct {
 	mu         sync.RWMutex
 	history    func() *History
 	status     func() Status
+	readView   func(context.Context) (*History, Status, error)
 	latest     Sample
 	devices    []DeviceInfo
 	signals    map[string]map[string]float64
@@ -165,7 +166,47 @@ func newRuntime(history func() *History, status func() Status) *Runtime {
 
 func (r *Runtime) History() *History { return r.history() }
 func (r *Runtime) Status() Status    { return r.status() }
-func (r *Runtime) Latest() Sample    { r.mu.RLock(); defer r.mu.RUnlock(); return r.latest }
+
+// View returns the history snapshot and its matching status in one critical
+// section. Standalone modules can also run on an immutable fixture directly.
+func (r *Runtime) View(ctx context.Context) (*History, Status, error) {
+	if r.readView != nil {
+		return r.readView(ctx)
+	}
+	var h *History
+	var st Status
+	if r.history != nil {
+		h = r.History()
+	}
+	if r.status != nil {
+		st = r.Status()
+	}
+	return h, st, ctx.Err()
+}
+
+// No goroutine remains queued on the lock after a query deadline. The
+// common uncontended case allocates no timer.
+func queryLock(ctx context.Context, lock interface{ TryLock() bool }) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if lock.TryLock() {
+		return nil
+	}
+	tick := time.NewTicker(time.Millisecond)
+	defer tick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-tick.C:
+			if lock.TryLock() {
+				return nil
+			}
+		}
+	}
+}
+func (r *Runtime) Latest() Sample { r.mu.RLock(); defer r.mu.RUnlock(); return r.latest }
 func (r *Runtime) Bandwidth() (downMbps, upMbps float64) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()

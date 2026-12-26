@@ -296,7 +296,10 @@ func analyticsRead(ctx context.Context, r *Runtime, op string, raw json.RawMessa
 	if r.history == nil {
 		return nil, errors.New("analytics_unavailable")
 	}
-	h := r.History()
+	h, _, viewErr := r.View(ctx)
+	if viewErr != nil {
+		return nil, viewErr
+	}
 	if h == nil {
 		return nil, errors.New("analytics_unavailable")
 	}

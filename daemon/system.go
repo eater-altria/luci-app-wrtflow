@@ -125,8 +125,8 @@ func systemPeriods(ctx context.Context, h *History, now time.Time) (*periodBytes
 	return a, b, ctx.Err()
 }
 
-func (sys *systemService) health(r *Runtime) []Issue {
-	s, st := r.Latest(), r.Status()
+func (sys *systemService) health(r *Runtime, st Status) []Issue {
+	s := r.Latest()
 	issues := slices.Clone(s.Telemetry.Issues)
 	age := r.now().Unix() - s.End
 	if !s.Valid || age < 0 || age > int64(sys.options.Load().Interval*2+2) {
@@ -182,7 +182,11 @@ func (sys *systemService) read(ctx context.Context, r *Runtime, op string, raw j
 		if decodeArgs(raw, &struct{}{}) != nil {
 			return nil, errInvalid
 		}
-		return map[string]any{"version": 1, "started": sys.started, "now": now.Unix(), "clockStable": sys.clock.Load(), "status": r.Status(), "last": r.Latest().End, "profile": c.Profile, "budgets": profiles, "issues": sys.health(r), "signals": r.Signals(), "modules": slices.Clone(r.order)}, nil
+		_, st, err := r.View(ctx)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"version": 1, "started": sys.started, "now": now.Unix(), "clockStable": sys.clock.Load(), "status": st, "last": r.Latest().End, "profile": c.Profile, "budgets": profiles, "issues": sys.health(r, st), "signals": r.Signals(), "modules": slices.Clone(r.order)}, nil
 	case "summary":
 		var q struct {
 			Zone string `json:"zone"`
@@ -194,7 +198,11 @@ func (sys *systemService) read(ctx context.Context, r *Runtime, op string, raw j
 		if err != nil {
 			return nil, errInvalid
 		}
-		today, month, err := systemPeriods(ctx, r.History(), now.In(zone))
+		h, st, err := r.View(ctx)
+		if err != nil {
+			return nil, err
+		}
+		today, month, err := systemPeriods(ctx, h, now.In(zone))
 		if err != nil {
 			return nil, err
 		}
@@ -217,7 +225,7 @@ func (sys *systemService) read(ctx context.Context, r *Runtime, op string, raw j
 		}
 		events := r.Events()
 		events = events[max(0, len(events)-32):]
-		return map[string]any{"today": today, "month": month, "online": online, "downMbps": c.DownMbps, "upMbps": c.UpMbps, "signals": signals, "events": events, "issues": sys.health(r), "activeAlerts": alerts}, nil
+		return map[string]any{"today": today, "month": month, "online": online, "downMbps": c.DownMbps, "upMbps": c.UpMbps, "signals": signals, "events": events, "issues": sys.health(r, st), "activeAlerts": alerts}, nil
 	default:
 		return nil, errMethod
 	}

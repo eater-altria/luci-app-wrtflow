@@ -156,10 +156,16 @@ func (d *diskWorker) read(ctx context.Context, r *Runtime, op string, raw json.R
 	if decodeArgs(raw, &struct{}{}) != nil {
 		return nil, errInvalid
 	}
-	st := d.info()
-	d.server.RLock()
-	st.Earliest = d.server.h.first()
-	d.server.RUnlock()
+	h, _, err := r.View(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if err = queryLock(ctx, &d.mu); err != nil {
+		return nil, err
+	}
+	st := d.status
+	d.mu.Unlock()
+	st.Earliest = h.first()
 	if st.Bytes > 0 && st.LastSave > st.Earliest && st.Earliest > 0 {
 		days := min(float64(d.options.Load().Days), float64(st.LastSave-st.Earliest)/float64(day)*float64(st.Limit)/float64(st.Bytes))
 		st.EstimatedDays = &days

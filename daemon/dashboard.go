@@ -16,7 +16,11 @@ type dashboardIndex struct {
 }
 
 func (r *Runtime) dashboard(ctx context.Context, q Query) (Result, error) {
-	h := *r.History()
+	history, st, err := r.View(ctx)
+	if err != nil {
+		return Result{}, err
+	}
+	h := *history
 	clients := r.Devices()
 	idx := dashboardIndex{owner: map[string]string{}, first: map[string]int64{}}
 	h.entities = maps.Clone(h.entities)
@@ -45,5 +49,5 @@ func (r *Runtime) dashboard(ctx context.Context, q Query) (Result, error) {
 		}
 		h.entities[key] = e
 	}
-	return h.queryContext(ctx, q, r.Status(), r.now().Unix(), &idx)
+	return h.queryContext(ctx, q, st, r.now().Unix(), &idx)
 }

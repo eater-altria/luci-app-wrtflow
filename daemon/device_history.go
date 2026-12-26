@@ -48,7 +48,9 @@ func (b *deviceBook) read(ctx context.Context, r *Runtime, op string, raw json.R
 		if decodeArgs(raw, &struct{}{}) != nil {
 			return nil, errInvalid
 		}
-		b.Lock()
+		if err := queryLock(ctx, b); err != nil {
+			return nil, err
+		}
 		defer b.Unlock()
 		return map[string]any{"devices": b.inventory(now, true, true), "full": len(b.records) >= deviceCapacity}, nil
 	}
@@ -66,7 +68,9 @@ func (b *deviceBook) read(ctx context.Context, r *Runtime, op string, raw json.R
 	if e != nil {
 		return nil, errInvalid
 	}
-	b.Lock()
+	if err := queryLock(ctx, b); err != nil {
+		return nil, err
+	}
 	var v deviceView
 	owners := map[string]string{}
 	ipOwners := map[string]string{}
@@ -113,7 +117,10 @@ func (b *deviceBook) read(ctx context.Context, r *Runtime, op string, raw json.R
 	}
 	evidence := map[string]int64{}
 	latest := r.Latest()
-	h := r.History()
+	h, _, viewErr := r.View(ctx)
+	if viewErr != nil {
+		return nil, viewErr
+	}
 	periods := map[string]*devicePeriod{"current": {}, "selected": {}}
 	for k := range starts {
 		periods[k] = &devicePeriod{}

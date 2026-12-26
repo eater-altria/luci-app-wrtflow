@@ -45,6 +45,18 @@ func (s *Server) currentStatus() Status {
 func (s *Server) snapshot() *History {
 	s.Lock()
 	defer s.Unlock()
+	return s.cachedHistory()
+}
+
+func (s *Server) readView(ctx context.Context) (*History, Status, error) {
+	if err := queryLock(ctx, s); err != nil {
+		return nil, Status{}, err
+	}
+	defer s.Unlock()
+	return s.cachedHistory(), s.status, nil
+}
+
+func (s *Server) cachedHistory() *History {
 	if s.cached == nil {
 		s.cached = s.h.snapshot()
 	}
@@ -114,6 +126,7 @@ func newService(ctx context.Context, c serviceOptions, now func() time.Time) (*s
 	}
 	s := &Server{h: newHistory(c.days), status: Status{Router: cleanName(c.router), Days: c.days, DeviceError: "starting", DiskLimit: int64(c.limit) * MiB}}
 	r := newRuntime(s.snapshot, s.currentStatus)
+	r.readView = s.readView
 	r.now = now
 	start := now()
 	sys := &systemService{started: start.Unix()}
