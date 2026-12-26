@@ -21,43 +21,141 @@ const issues = {
 }
 const kinds = { 'wan.down': '断开', 'wan.up': '恢复', 'wan.redial': '疑似重拨', 'wan.ip': '接口地址' }
 const name = (map, k) => (Object.hasOwn(map, k) ? map[k] : '未知')
+function stats(pairs) {
+  return (
+    '<dl class="wq-stats">' +
+    pairs.map(([label, value]) => '<div><dt>' + label + '</dt><dd>' + value + '</dd></div>').join('') +
+    '</dl>'
+  )
+}
+const measured = (v) => Number.isFinite(v) && v >= 0
+function trend(rows, speed, date) {
+  const valid = (r) =>
+    speed
+      ? r.ok && measured(r.down) && measured(r.up)
+      : r.covered > 0 && measured(r.onlinePct) && r.onlinePct <= 100
+  const samples = rows.filter(valid)
+  if (samples.length < 2) return ''
+  const limit = speed ? Math.max(1, ...samples.flatMap((r) => [r.down, r.up])) : 100
+  const pitch = 300 / rows.length
+  const width = Math.min(28, pitch * 0.8)
+  const marks = rows
+    .map((row, i) => {
+      const mid = (i + 0.5) * pitch
+      if (!valid(row)) return '<path class="wq-gap" d="M' + (mid - 1) + ' 71h2" />'
+      const bar = (v, x, w, tone) => {
+        const height = 70 * (v / limit)
+        return `<rect class="${tone}" x="${x}" width="${w}" y="${tone === 'wq-off' ? 2 : 72 - height}" height="${height}" rx="${Math.min(2, w * 0.15)}"/>`
+      }
+      if (speed)
+        return (
+          bar(row.down, mid - width / 2, width * 0.46, 'wq-a') +
+          bar(row.up, mid + width * 0.04, width * 0.46, 'wq-b')
+        )
+      return (
+        bar(row.onlinePct, mid - width / 2, width, 'wq-a') +
+        bar(100 - row.onlinePct, mid - width / 2, width, 'wq-off')
+      )
+    })
+    .join('')
+  const sameDay = speed && date(rows[0].at).split(' ')[0] === date(rows.at(-1).at).split(' ')[0]
+  const label = (row) => (speed ? date(row.at).split(' ')[sameDay ? 1 : 0] || date(row.at) : esc(row.date))
+  const caption = speed ? '历次测速（Mbps）' : '每日在线率'
+  const legend = speed ? '<span>下载</span><span>上传</span>' : '<span>在线</span><span>离线</span>'
+  return `<figure class="wq-trend"><figcaption>${caption}<small>${num(limit, speed ? '' : '%')}</small></figcaption>
+ <svg viewBox="0 0 300 75" preserveAspectRatio="none" aria-hidden="true"><path class="wq-axis" d="M0 2H300 M0 37H300 M0 72H300"/>${marks}</svg>
+ <div class="wq-range"><span>${label(rows[0])}</span><span>${label(rows.at(-1))}</span></div>
+ <div class="wq-legend">${legend}${samples.length !== rows.length ? '<span>缺测</span>' : ''}</div></figure>`
+}
+function history(key, title, body) {
+  return `<details data-history="${key}"><summary>${title}</summary>${body}</details>`
+}
 function report(d, ctx) {
   const date = (t) =>
     Number.isSafeInteger(t) ? esc(new Date(t * 1000).toLocaleString('zh-CN', { timeZone: ctx.zone })) : '—'
   const title = (t, b) => '<section><h3>' + t + '</h3>' + b + '</section>'
+  const days = d.days.filter((x) => x.covered > 0 && measured(x.onlinePct) && x.onlinePct <= 100)
+  const total = (k) => days.reduce((sum, x) => sum + x[k], 0)
+  const covered = total('covered')
+  const availability = covered
+    ? stats([
+        ['区间在线率', num(100 * (1 - total('offline') / covered), '%')],
+        ['断网次数', num(total('count'))],
+        ['离线累计', num(total('offline'), ' 秒')]
+      ]) +
+      trend(d.days, false, date) +
+      history(
+        'days',
+        '每日明细',
+        list(d.days, (x) =>
+          x.covered > 0
+            ? `<strong>${esc(x.date)} · 在线 ${num(x.onlinePct, '%')}</strong><p>覆盖 ${num(x.covered, ' 秒')} · 断网 ${num(x.count, ' 次')} · 累计 ${num(x.offline, ' 秒')} · 最长 ${num(x.longest, ' 秒')}</p>`
+            : esc(x.date) + ' · 无覆盖'
+        )
+      )
+    : '<p>所选时段暂无 WAN 覆盖</p>'
+  const latest = [...d.speeds].reverse().find((s) => s.ok)
+  const speeds =
+    (latest
+      ? stats([
+          ['下载 Mbps', num(latest.down)],
+          ['上传 Mbps', num(latest.up)]
+        ]) +
+        '<p>最近成功 · ' +
+        date(latest.at) +
+        '</p>'
+      : '') +
+    trend(d.speeds, true, date) +
+    (d.speeds.length
+      ? history(
+          'speed',
+          '测速明细',
+          list(
+            d.speeds,
+            (s) =>
+              `<strong>${date(s.at)} · ${s.ok ? '完成' : '未完成'}</strong><p>下载 ${num(s.down, ' Mbps')} · 上传 ${num(s.up, ' Mbps')} · 空载 ${ms(s.idle)} · 负载 ${ms(s.loaded)}</p><p>测速载荷 ↓ ${measured(s.downBytes) ? format(s.downBytes) : '—'} ↑ ${measured(s.upBytes) ? format(s.upBytes) : '—'}</p>`
+          )
+        )
+      : '<p>所选时段暂无测速记录</p>')
+  const diagnostics = d.issues.length
+    ? list(d.issues, (s) => {
+        const [k, ids] = s.split(':')
+        return (
+          name(issues, k) +
+          ' · ' +
+          (ids === 'telemetry' ? 'WAN 接口状态' : ctx.privacy ? '目标已隐藏' : esc(ids))
+        )
+      })
+    : ''
   return (
-    title(
-      'WAN · ' + name(states, d.wan),
-      list(
-        d.days.filter((x) => x.covered > 0),
-        (x) =>
-          `<strong>${esc(x.date)} · 在线 ${num(x.onlinePct, '%')}</strong><p>覆盖 ${num(x.covered, ' 秒')} · 断网 ${num(x.count, ' 次')} · 累计 ${num(x.offline, ' 秒')} · 最长 ${num(x.longest, ' 秒')}</p>`
-      ) + '<p>仅统计已观测时段，接口在线不保证互联网可达。</p>'
-    ) +
+    title('WAN · ' + name(states, d.wan), availability + '<p>在线率仅统计有覆盖的时段。</p>') +
+    title('测速历史' + (d.running ? ' · 进行中' : ''), speeds) +
     title(
       '实时探测',
       list(
         d.probes,
         (p) =>
-          `<strong>${ctx.privacy ? '目标' : esc(p.id)} · ${esc(p.kind)} · ${p.path === 'proxy' ? '代理' : '直接'} · ${p.state ? name(states, p.state) : '确认中'}</strong><p>${date(p.at)} · ${num(p.samples, ' 次')} · 平均 RTT ${ms(p.rtt)} · 抖动 ${ms(p.jitter)} · 丢包 ${num(p.lossPct, '%')}</p><p>最近 DNS ${ms(p.dns)} · 建连 ${ms(p.connect)} · 首字节 ${ms(p.response)}</p>`
+          `<strong>${ctx.privacy ? '目标' : esc(p.id)} · ${esc(p.kind)} · ${p.path === 'proxy' ? '代理' : '直接'} · ${p.state ? name(states, p.state) : '确认中'}</strong>${stats(
+            [
+              ['平均 RTT', ms(p.rtt)],
+              ['抖动', ms(p.jitter)],
+              ['丢包', num(p.lossPct, '%')]
+            ]
+          )}<p>${date(p.at)} · ${num(p.samples, ' 次')}</p><p>${[
+            ['DNS', p.dns],
+            ['建连', p.connect],
+            ['首字节', p.response]
+          ]
+            .filter(([, v]) => measured(v))
+            .map(([k, v]) => k + ' ' + ms(v))
+            .join(' · ')}</p>`
       ) +
-        list(d.issues, (s) => {
-          const [k, ids] = s.split(':')
-          return (
-            name(issues, k) +
-            ' · ' +
-            (ids === 'telemetry' ? 'WAN 接口状态' : ctx.privacy ? '目标已隐藏' : esc(ids))
-          )
-        }) +
-        '<p>诊断仅供排查。丢包按失败次数估算，权限、目标服务及透明代理都可能影响结果。直接路径未显式设置代理，不能保证绕过透明代理。代理失败也可能来自目标。</p>'
-    ) +
-    title(
-      '测速历史' + (d.running ? ' · 进行中' : ''),
-      list(
-        d.speeds,
-        (s) =>
-          `<strong>${date(s.at)} · ${s.ok ? '完成' : '未完成'}</strong><p>下载 ${num(s.down, ' Mbps')} · 上传 ${num(s.up, ' Mbps')} · 空载 ${ms(s.idle)} · 负载 ${ms(s.loaded)}</p><p>测速载荷 ↓ ${Number.isFinite(s.downBytes) ? format(s.downBytes) : '—'} ↑ ${Number.isFinite(s.upBytes) ? format(s.upBytes) : '—'}</p>`
-      )
+        diagnostics +
+        history(
+          'help',
+          '如何解读探测结果',
+          '<p>接口在线不保证互联网可达。丢包按探测失败次数估算，权限和目标服务也可能影响结果。直接路径未显式设置代理，无法排除透明代理。代理失败也可能来自目标。</p>'
+        )
     ) +
     title(
       '重拨与地址变化',
@@ -65,9 +163,24 @@ function report(d, ctx) {
         d.changes,
         (x) =>
           `${date(x.at)} · ${ctx.privacy ? 'WAN' : esc(x.name)} · ${name(kinds, x.kind)} ${ctx.privacy && x.address ? '••••' : esc(x.address)}`
-      ) + '<p>显示接口分配地址，经过 NAT 时可能与公网出口不同。</p>'
+      ) + '<p>接口地址经过 NAT 后可能与公网出口不同。</p>'
     )
   )
+}
+function renderReport(output, html) {
+  const previous = [...output.querySelectorAll('section')].map((s) => s.scrollTop)
+  const opened = new Set([...output.querySelectorAll('details[open]')].map((el) => el.dataset.history))
+  const focus = output.contains(document.activeElement)
+    ? document.activeElement.closest('details')?.dataset.history
+    : null
+  output.innerHTML = html
+  for (const item of output.querySelectorAll('details')) {
+    item.open = opened.has(item.dataset.history)
+    if (item.dataset.history === focus) item.querySelector('summary').focus({ preventScroll: true })
+  }
+  output.querySelectorAll('section').forEach((s, i) => {
+    s.scrollTop = previous[i] || 0
+  })
 }
 function field(key, label, value, min, max) {
   return `<label>${label}<input name="${key}" ${min != null ? 'type="number" required min="' + min + '" max="' + max + '"' : 'type="password" autocomplete="new-password" maxlength="1024"'} value="${esc(value)}"></label>`
@@ -263,7 +376,7 @@ export async function mount(root, ctx) {
     try {
       const d = await ctx.read('quality.summary', { from: ctx.from, to: ctx.to, zone: ctx.zone })
       if (ctx.signal.aborted || ticket !== seq) return
-      output.innerHTML = report(d, ctx)
+      renderReport(output, report(d, ctx))
       status.textContent = ''
       running = !!d.running
       updateButton()
