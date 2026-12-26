@@ -448,9 +448,10 @@ func (c *settings) handleContext(ctx context.Context, write bool, args json.RawM
 // The state files contain no module preferences or notification credentials.
 // Gzip checks the complete stream, including its trailer, on every restore.
 type stateStore struct {
-	dir   string
-	mu    sync.Mutex
-	saved map[string][sha256.Size]byte
+	dir            string
+	mu             sync.Mutex
+	saved          map[string][sha256.Size]byte
+	restoredCursor uint64
 }
 
 func (ss *stateStore) write(key string, value any) error {
@@ -540,6 +541,7 @@ func (ss *stateStore) save(r *Runtime, only string) error {
 
 func (ss *stateStore) load(r *Runtime) {
 	// Called once before the service starts. Skip damaged modules independently.
+	ss.restoredCursor = 0
 	var failed []string
 	keys := append([]string{"events"}, r.order...)
 	for _, key := range keys {
@@ -559,6 +561,7 @@ func (ss *stateStore) load(r *Runtime) {
 				} else if len(events) > 0 {
 					r.events = events
 					r.seq = events[len(events)-1].ID
+					ss.restoredCursor = r.seq
 				}
 			}
 		} else if err == nil {

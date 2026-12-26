@@ -87,9 +87,8 @@ func recordBoot(r *Runtime, path string) {
 		// Allow one cursor range and at most one event buffer of warnings
 		// from restoring private state and settings, which may already have
 		// been quarantined by the interrupted process.
-		if n := len(r.events); n > 0 {
-			limit = max(limit, r.events[n-1].ID+1<<16+256)
-		}
+		// Current startup warnings cannot vouch for a previous receipt.
+		limit = max(limit, ss.restoredCursor+1<<16+256)
 		if decodeArgs(raw, &p) == nil && len(p.Digest) == len(digest) && p.After > 0 && p.After <= limit && p.After < 1<<53-1<<41 {
 			// A clock correction can put the fresh wall-based cursor
 			// behind an interrupted start. Reserve the old cursor before

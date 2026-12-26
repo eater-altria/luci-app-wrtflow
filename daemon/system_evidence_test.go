@@ -306,3 +306,38 @@ func TestInterruptedBootAfterStartupWarning(t *testing.T) {
 		}
 	}
 }
+
+func TestCurrentStartupWarningsCannotAuthorizeOldCursor(t *testing.T) {
+	const id = "03d9340b-c936-414d-aeb2-4ca18d9c3ea3"
+	path := filepath.Join(t.TempDir(), "id")
+	if err := os.WriteFile(path, []byte(id), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, gap := range []uint64{256, 257, 65537} {
+		dir := t.TempDir()
+		ss := &stateStore{dir: dir}
+		last := Event{ID: 7258118400000002, At: t0, Kind: "system.start", Level: "info"}
+		if err := ss.write("events", []Event{last}); err != nil {
+			t.Fatal(err)
+		}
+		digest := sha256.Sum256([]byte(id))
+		if err := ss.write("boot", pendingReboot{digest[:], last.ID + 65536 + gap}); err != nil {
+			t.Fatal(err)
+		}
+		r := isolatedRuntime()
+		r.state = &stateStore{dir: dir}
+		r.state.load(r)
+		r.Emit("system.storage", "devices", "storage warning", "warning")
+		r.seq += 65536
+		r.Emit("system.config", "quality", "config warning", "warning")
+		recordBoot(r, path)
+		events := r.Events()
+		want := 3
+		if gap == 256 {
+			want++
+		}
+		if len(events) != want || events[0] != last || (events[len(events)-1].Kind == "system.reboot") != (gap == 256) {
+			t.Errorf("unexpected events at gap %d: %+v", gap, events)
+		}
+	}
+}
