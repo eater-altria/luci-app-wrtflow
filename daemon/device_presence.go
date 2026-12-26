@@ -349,8 +349,13 @@ func (b *deviceBook) seed(r *Runtime, h *History) {
 			d.address(k, e.IP, e.Seen)
 			d.address(k, e.IPv6, e.Seen)
 		}
-		if first[k] > 0 {
-			d.discovered(first[k])
+		// Rollups can start before the first physical observation.
+		at := e.First
+		if at == 0 {
+			at = first[k]
+		}
+		if at > 0 && at <= now {
+			d.discovered(at)
 		}
 	}
 	b.publish(r)

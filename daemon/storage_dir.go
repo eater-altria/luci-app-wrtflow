@@ -231,6 +231,17 @@ func walkDay(files []segment, read func(segment) (storedArchive, error), emit ro
 		if e != nil {
 			return false, false, e
 		}
+		if daily {
+			for k, e := range a.Entities {
+				if !strings.HasPrefix(k, "d:") {
+					continue
+				}
+				prior := base.Entities[k]
+				if e.Seen > prior.Seen || e.First > 0 && (prior.First == 0 || e.First < prior.First) {
+					keep = true
+				}
+			}
+		}
 		if err = order.add(f, a); err != nil {
 			return
 		}
@@ -261,7 +272,7 @@ func (s *Store) compactDay(files []segment, d, now int64) error {
 				if _, ok := h.entities[v.Key]; !ok && len(h.entities) >= maxEntities {
 					return errSegmentLimit
 				}
-				h.entities[v.Key] = a.Entities[v.Key]
+				h.entities[v.Key] = mergeEvidence(h.entities[v.Key], a.Entities[v.Key])
 			}
 		}
 		// Keep each source independently verifiable after any unlink.
@@ -277,7 +288,14 @@ func (s *Store) compactDay(files []segment, d, now int64) error {
 	if first == len(files) || files[first].start >= d+day {
 		return nil
 	}
-	daily, keep, err := walkDay(dayGroup(files[first:]), s.readLive, emit)
+	read := func(f segment) (storedArchive, error) {
+		a, err := s.readLive(f)
+		if err == nil {
+			err = attachSightings(h.entities, a.Entities, f.start, f.start+f.width)
+		}
+		return a, err
+	}
+	daily, keep, err := walkDay(dayGroup(files[first:]), read, emit)
 	if err != nil {
 		return err
 	}

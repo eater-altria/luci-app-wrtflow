@@ -16,9 +16,8 @@ type dashboardIndex struct {
 }
 
 // Historical identities can outlive the device directory. Resolve only
-// missing lifetimes, using the earliest measured counter in the requested
-// range, then the observed timestamp. A catalog miss is not proof of idle
-// traffic before discovery. Each query owns its index.
+// missing lifetimes from the snapshot. Only legacy rows without a first
+// timestamp need a local counter search. Each query owns its index.
 func (idx *dashboardIndex) fallback(ctx context.Context, h *History, q Query) error {
 	if idx.first == nil {
 		// A pure ownership projection carries no lifecycle information.
@@ -27,6 +26,10 @@ func (idx *dashboardIndex) fallback(ctx context.Context, h *History, q Query) er
 	var missing map[string]struct{}
 	for k, e := range h.entities {
 		if !strings.HasPrefix(k, "d:") || idx.first[k] > 0 {
+			continue
+		}
+		if e.First > 0 {
+			idx.first[k] = e.First
 			continue
 		}
 		if missing == nil {
@@ -51,7 +54,7 @@ func (idx *dashboardIndex) fallback(ctx context.Context, h *History, q Query) er
 				key = owner
 			}
 			if _, ok := missing[key]; ok {
-				idx.first[key] = f.Start
+				idx.first[key] = earlierEvidence(idx.first[key], f.Start)
 				delete(missing, key)
 			}
 		}
@@ -84,6 +87,7 @@ func (r *Runtime) dashboard(ctx context.Context, q Query) (Result, error) {
 		for _, member := range d.Members {
 			if member != key {
 				memberInfo := h.entities[member]
+				e.First = earlierEvidence(e.discovery(), memberInfo.discovery())
 				if memberInfo.Seen > e.Seen {
 					e.Seen = memberInfo.Seen
 				}

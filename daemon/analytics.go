@@ -458,7 +458,14 @@ func analyticsRead(ctx context.Context, r *Runtime, op string, raw json.RawMessa
 		return nil, analyticsLimit
 	}
 	for k, e := range h.entities {
-		if strings.HasPrefix(k, "d:") && overlaps(e.Seen, e.Seen) {
+		if !strings.HasPrefix(k, "d:") {
+			continue
+		}
+		last := e.Seen
+		if e.First > 0 || e.Role == "device" {
+			last = q.To
+		}
+		if overlaps(e.discovery(), last) {
 			observed[k] = true
 		}
 	}
@@ -482,12 +489,12 @@ func analyticsRead(ctx context.Context, r *Runtime, op string, raw json.RawMessa
 			continue
 		}
 		counter := firstCounter[d.Key]
-		seen := h.entities[d.Key].Seen
+		seen := h.entities[d.Key].discovery()
 		include := observed[d.Key] || overlaps(d.First, d.Last)
 		for _, k := range d.Members {
 			if observed[k] && owners[k] == nil && strings.HasPrefix(k, "d:") {
 				include = true
-				if at := h.entities[k].Seen; at > 0 && (seen == 0 || at < seen) {
+				if at := h.entities[k].discovery(); at > 0 && (seen == 0 || at < seen) {
 					seen = at
 				}
 				if at := firstCounter[k]; at > 0 && (counter == 0 || at < counter) {
@@ -495,15 +502,26 @@ func analyticsRead(ctx context.Context, r *Runtime, op string, raw json.RawMessa
 				}
 			}
 		}
+		// A physical fallback must not expose a logical group outside
+		// its catalog lifetime. A direct counter remains evidence in its
+		// own frame, even if the catalog timestamps discovery at the end.
+		if d.First > 0 && counter == 0 {
+			last := d.Last
+			if last == 0 {
+				last = q.To
+			}
+			include = overlaps(d.First, last)
+		}
 		if !include {
+			delete(observed, d.Key)
+			for _, k := range d.Members {
+				delete(observed, k)
+			}
 			continue
 		}
 		first := d.First
 		if first == 0 {
-			first = counter
-			if first == 0 {
-				first = seen
-			}
+			first = earlierEvidence(counter, seen)
 		}
 		row := device(d.Key, d.Name, d.Group, first)
 		owners[d.Key] = row
@@ -516,10 +534,7 @@ func analyticsRead(ctx context.Context, r *Runtime, op string, raw json.RawMessa
 	p.Fallback = len(catalog) == 0
 	discover := func(k string) {
 		if strings.HasPrefix(k, "d:") && owners[k] == nil {
-			first := firstCounter[k]
-			if first == 0 {
-				first = h.entities[k].Seen
-			}
+			first := earlierEvidence(firstCounter[k], h.entities[k].discovery())
 			owners[k] = device(k, h.entities[k].Name, "", first)
 			p.Fallback = true
 		}

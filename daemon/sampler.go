@@ -785,8 +785,28 @@ func (h *History) recordTraffic(o Observation) (Observation, bool) {
 		if e.Name == "" {
 			e.Name = prev.Name
 		}
+		if strings.HasPrefix(v.Key, "d:") {
+			e = mergeEvidence(prev, e)
+		}
 		h.entities[v.Key] = e
 		values = append(values, v)
+	}
+	// Discovery metadata may be supplied even if the counter collection
+	// failed or yielded no value for this device. Never invent a column.
+	for k, e := range o.Entities {
+		if !strings.HasPrefix(k, "d:") || e.Key != k || e.Seen <= 0 || e.Seen > o.End {
+			continue
+		}
+		prev, known := h.entities[k]
+		if known && prev.Seen >= e.Seen {
+			continue
+		}
+		if !known && len(h.entities) >= maxEntities {
+			h.limited = true
+			refused = true
+			continue
+		}
+		h.entities[k] = mergeEvidence(prev, e)
 	}
 	if refused {
 		o.issue("entity_limit", "历史实体已达上限，部分统计缺失", "检查终端数量及保留策略。")

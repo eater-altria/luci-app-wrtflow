@@ -10,10 +10,8 @@ func TestDashboardSeenWithoutCatalog(t *testing.T) {
 	a, c := isolatedService(t)
 	const k = "d:02:00:00:00:00:01"
 	start := t0 + 1185
-	// Keep the entity in the archive with an earlier counter outside the
-	// query window. No client counter is measured inside this interval.
-	a.server.h.entities[k] = Entity{Key: k, Role: "device", Seen: start - 5}
-	a.server.h.add(Frame{start - 10, start - 5, true, []Value{{k, Bytes{1, 0}}}})
+	// Only a sighting, with no earlier counter. TestF10Discovery
+	// separately exercises the same interval with a prior measurement.
 	for i := int64(0); i < 3; i++ {
 		o := serviceFrame(start + i*5)
 		if i == 1 {
@@ -48,6 +46,8 @@ func TestDashboardSeenWithoutCatalog(t *testing.T) {
 	}
 	b.startHistory()
 	check("restart", b, 0)
+	b.r.modules["devices"].Run(context.Background(), b.r)
+	check("seed", b, 0)
 }
 func TestDashboardCatalogOverflow(t *testing.T) {
 	a, c := isolatedService(t)

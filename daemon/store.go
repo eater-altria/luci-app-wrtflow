@@ -213,6 +213,15 @@ func readArchive(f segment) (a storedArchive, err error) {
 			if v.Key <= prev || (v.Key != "wan" && a.Entities[v.Key].Key != v.Key) {
 				return a, errors.New("invalid archive columns")
 			}
+			// Legacy segments have no first timestamp. Reconstruct once
+			// while validating the already ordered values, before rollup.
+			if r.Clients && strings.HasPrefix(v.Key, "d:") {
+				e := a.Entities[v.Key]
+				if e.First == 0 {
+					e.First = earlierEvidence(e.Seen, r.Start)
+					a.Entities[v.Key] = e
+				}
+			}
 			prev = v.Key
 		}
 		last = r.End
@@ -221,6 +230,22 @@ func readArchive(f segment) (a storedArchive, err error) {
 		return a, errors.New("invalid peak index")
 	}
 	return a, nil
+}
+
+// A sighting belongs to the interval ending at Seen. Include only
+// observations inside this segment, never the full history directory.
+func attachSightings(dst, src map[string]Entity, from, to int64) error {
+	for k, e := range src {
+		if !strings.HasPrefix(k, "d:") || e.Seen <= from || e.Seen > to {
+			continue
+		}
+		prev, ok := dst[k]
+		if !ok && len(dst) >= maxEntities {
+			return errSegmentLimit
+		}
+		dst[k] = mergeEvidence(prev, e)
+	}
+	return nil
 }
 
 func (s *Store) load(h *History, now int64) error {
@@ -244,6 +269,25 @@ func (s *Store) load(h *History, now int64) error {
 	s.firstRow = firstObservation{}
 	s.rebuild = nil
 	index := newRecoveryIndex(h)
+	// Keep optional sightings separate so they cannot evict measured
+	// columns. An archive can carry evidence without any device values.
+	hints := make(map[string]Entity)
+	read := func(f segment) (storedArchive, error) {
+		a, err := s.readLive(f)
+		if err == nil {
+			for k, e := range a.Entities {
+				if !strings.HasPrefix(k, "d:") || e.Seen <= max(cut, f.start) || e.Seen > min(now, f.start+f.width) {
+					continue
+				}
+				if prev, ok := hints[k]; ok || len(hints) < maxEntities {
+					hints[k] = mergeEvidence(prev, e)
+				} else {
+					h.limited = true
+				}
+			}
+		}
+		return a, err
+	}
 	s.saved = 0
 	h.sampleDuration = 0
 	h.latestTiming = sampleTiming{}
@@ -287,12 +331,22 @@ func (s *Store) load(h *History, now int64) error {
 				h.shardEnd.Store(f.start/hour*hour + hour)
 			}
 		}
-		if _, _, err = walkDay(group, s.readLive, emit); err != nil {
+		if _, _, err = walkDay(group, read, emit); err != nil {
 			return err
 		}
 	}
 	s.rebuild = nil
 	index.finish()
+	for k, e := range hints {
+		prev, ok := h.entities[k]
+		if !ok && (len(h.entities) >= maxEntities || index.overflow) {
+			h.limited = true
+			continue
+		}
+		e = mergeEvidence(prev, e)
+		e.Present = false
+		h.entities[k] = e
+	}
 	h.trim(now)
 	h.durable.Store(s.saved)
 	return nil
@@ -410,7 +464,7 @@ func (s *Store) write(h *History, start, width int64) error {
 		a.Frames = roll(a.Frames, a.Peaks, r, h.peaks[f.Start], 0)
 		for _, v := range r.Values {
 			if v.Key != "wan" {
-				a.Entities[v.Key] = h.entities[v.Key]
+				a.Entities[v.Key] = mergeEvidence(a.Entities[v.Key], h.entities[v.Key])
 			}
 		}
 	})
@@ -450,6 +504,9 @@ func (s *Store) write(h *History, start, width int64) error {
 				return errors.New("overlapping history")
 			}
 		}
+	}
+	if err := attachSightings(a.Entities, h.entities, max(start, h.first()), min(start+width, h.last())); err != nil {
+		return err
 	}
 	if len(a.Entities) > maxEntities {
 		return errSegmentLimit
@@ -970,6 +1027,9 @@ func (s *Store) saveShards(h *History, start, last int64) error {
 					}
 				}
 			})
+			if e := attachSightings(frozen.entities, h.entities, cut, end); e != nil {
+				return e
+			}
 			h.replayEnd.Store(end)
 			s.replay = &shardReplay{frozen, start, end}
 		}
@@ -1045,9 +1105,7 @@ func (idx *recoveryIndex) observe(e Entity) {
 	}
 	if pos := idx.positions[key]; pos != nil {
 		queue.MoveToBack(pos)
-		if e.Seen < idx.h.entities[key].Seen {
-			return
-		}
+		e = mergeEvidence(idx.h.entities[key], e)
 	} else {
 		if len(idx.positions) >= maxEntities {
 			idx.overflow = true

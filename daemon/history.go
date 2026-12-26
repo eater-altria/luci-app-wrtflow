@@ -68,8 +68,39 @@ type Entity struct {
 	IP      string `json:"ip,omitempty"`
 	IPv6    string `json:"ipv6,omitempty"`
 	MAC     string `json:"mac,omitempty"`
+	First   int64  `json:"first,omitempty"`
 	Seen    int64  `json:"seen,omitempty"`
 	Present bool   `json:"present,omitempty"`
+}
+
+// First is physical evidence, independent of catalog ownership. With
+// just one sighting Seen itself is sufficient until the next observation.
+func earlierEvidence(a, b int64) int64 {
+	if a <= 0 || b > 0 && b < a {
+		return b
+	}
+	return a
+}
+
+func (e Entity) discovery() int64 {
+	if e.First > 0 {
+		return e.First
+	}
+	return e.Seen
+}
+
+func mergeEvidence(old, fresh Entity) Entity {
+	if old.Key == "" {
+		return fresh
+	}
+	first := earlierEvidence(old.discovery(), fresh.discovery())
+	if old.Seen > fresh.Seen {
+		fresh = old
+	}
+	if strings.HasPrefix(fresh.Key, "d:") {
+		fresh.First = first
+	}
+	return fresh
 }
 
 // Sparse devices may come and go without changing client coverage.
@@ -438,6 +469,17 @@ func (h *History) add(f Frame) bool {
 	h.sampleDuration = 0
 	if f.Start < h.last() || f.Start >= f.End || f.End-f.Start > sampleSeconds*3 {
 		return false
+	}
+	if f.Clients {
+		for _, v := range f.Values {
+			if !strings.HasPrefix(v.Key, "d:") {
+				continue
+			}
+			if e, ok := h.entities[v.Key]; ok && (e.First == 0 || f.Start < e.First) {
+				e.First = earlierEvidence(e.discovery(), f.Start)
+				h.entities[v.Key] = e
+			}
+		}
 	}
 	h.live = true
 	f.Values = slices.Clone(f.Values)
