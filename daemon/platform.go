@@ -31,15 +31,17 @@ func decodeArgs(data json.RawMessage, out any) error {
 }
 
 type WANState struct {
-	Name     string `json:"name"`
-	Device   string `json:"device"`
-	Index    string `json:"index"`
-	Up       bool   `json:"up"`
-	Known    bool   `json:"known"`
-	IPv4     string `json:"ipv4,omitempty"`
-	IPv6     string `json:"ipv6,omitempty"`
-	Protocol string `json:"protocol,omitempty"`
-	Uptime   int64  `json:"uptime,omitempty"`
+	Name          string `json:"name"`
+	Device        string `json:"device"`
+	Carrier       string `json:"carrier,omitempty"`
+	CounterDevice string `json:"counterDevice,omitempty"`
+	Index         string `json:"index"`
+	Up            bool   `json:"up"`
+	Known         bool   `json:"known"`
+	IPv4          string `json:"ipv4,omitempty"`
+	IPv6          string `json:"ipv6,omitempty"`
+	Protocol      string `json:"protocol,omitempty"`
+	Uptime        int64  `json:"uptime,omitempty"`
 	// Netifd still reported an online session when the carrier failed.
 	carrierDown bool
 }

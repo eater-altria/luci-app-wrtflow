@@ -34,6 +34,7 @@ func (s serviceSpec) valid() bool {
 type trafficConfig struct {
 	Revision uint64                  `json:"revision,omitempty"`
 	Counters map[string]counterLimit `json:"counterLimits,omitempty"`
+	Carriers map[string]string       `json:"pppoeCarriers,omitempty"`
 	WANs     []string                `json:"wans,omitempty"`
 	LANs     []string                `json:"lans,omitempty"`
 	Exclude  []string                `json:"excludeInterfaces,omitempty"`
@@ -66,6 +67,18 @@ func validateTrafficLAN(raw json.RawMessage, defaultLAN string) (any, error) {
 			}
 			seen[n] = true
 		}
+	}
+	// The user selects a specific logical network and a dedicated device.
+	// Topology is checked at sampling time, including after a reconnect.
+	if len(c.Carriers) > len(c.WANs) {
+		return nil, errInvalid
+	}
+	carriers := map[string]bool{}
+	for name, dev := range c.Carriers {
+		if !slices.Contains(c.WANs, name) || !validInterface.MatchString(dev) || dev == "lo" || carriers[dev] {
+			return nil, errInvalid
+		}
+		carriers[dev] = true
 	}
 	for _, n := range c.Exclude {
 		if !validInterface.MatchString(n) {
