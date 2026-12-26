@@ -28,7 +28,7 @@ function invoke(socket, q) {
     client.setEncoding('utf8')
     client.setTimeout(15000, () => client.destroy(new Error('timeout')))
     client.once('error', reject)
-    client.once('connect', () => client.end(JSON.stringify(q) + '\n'))
+    client.once('connect', () => client.write(JSON.stringify(q) + '\n'))
     client.on('data', (chunk) => {
       buffer += chunk
     })
@@ -153,6 +153,12 @@ export async function livePreview({
                 Object.keys(q.args.config).some(
                   (k) =>
                     !['days', 'limitMiB', 'backupHours', 'backupCount'].includes(k) &&
+                    !(
+                      k === 'backupDir' &&
+                      [join(dir, 'alpha', 'wrtflow'), join(dir, 'beta', 'wrtflow')].includes(
+                        q.args.config[k]
+                      )
+                    ) &&
                     q.args.config[k] !== ''
                 )
               )

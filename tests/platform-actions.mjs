@@ -1,0 +1,259 @@
+import assert from 'node:assert/strict'
+import { mkdir, readFile, writeFile } from 'node:fs/promises'
+import { join } from 'node:path'
+import { chromium } from 'playwright-core'
+import { livePreview, buildFixture } from '../tools/preview-live.mjs'
+import { views } from '../web/views.js'
+
+const bin = buildFixture()
+const browser = await chromium.launch({
+  channel: process.env.CHROME_CHANNEL || 'chrome',
+  args: ['--disable-background-networking']
+})
+const errors = []
+const marks = []
+const pass = (label) => {
+  marks.push(label)
+  console.log('PASS', label)
+}
+const root = '.work/platform'
+await mkdir(root, { recursive: true })
+const member = 'd:02:20:26:00:00:01',
+  owner = 'd:02:20:26:00:00:00'
+const mainData = (r) => r.url().includes('/data?')
+const method = (m) => (r) => {
+  if (!/\/(manage|api)$/.test(r.url())) return false
+  return JSON.parse(new URLSearchParams(r.request().postData()).get('request'))?.method === m
+}
+const settle = (p) =>
+  p.waitForFunction(
+    () =>
+      document.querySelector('#skeleton').hidden &&
+      document.querySelector('#dashboard').getAttribute('aria-busy') !== 'true'
+  )
+const idle = (p) =>
+  p.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))))
+const waitText = (p, selector, text) =>
+  p.waitForFunction(([s, t]) => document.querySelector(s)?.innerText.includes(t), [selector, text])
+async function exported(p, kind) {
+  await p.click('[data-action=export]')
+  const [file] = await Promise.all([p.waitForEvent('download'), p.click('[data-save=' + kind + ']')])
+  return readFile(await file.path(), 'utf8')
+}
+async function privacy(p) {
+  await p.click('.sidebar [data-action=preferences]')
+  await p.click('[data-option=privacy]')
+  await p.click('#preferences .primary')
+}
+async function scenario(count, write, fn) {
+  const server = await livePreview({ count, writable: write, bin })
+  const ctx = await browser.newContext({
+    timezoneId: 'UTC',
+    locale: 'zh-CN',
+    reducedMotion: 'reduce',
+    viewport: { width: 1440, height: 990 }
+  })
+  ctx.setDefaultTimeout(11000)
+  const page = async (view) => {
+    const p = await ctx.newPage()
+    p.on('pageerror', (e) => errors.push(e.message))
+    p.on('request', (r) => {
+      if (!r.url().startsWith(server.base + '/') && !r.url().startsWith('blob:'))
+        errors.push('unexpected external request')
+    })
+    p.on('dialog', (d) => d.accept())
+    if (view) {
+      await p.goto(server.base + '/#' + view)
+      await settle(p)
+    }
+    return p
+  }
+  try {
+    await fn(server, page)
+  } catch (e) {
+    for (const [n, p] of ctx.pages().entries())
+      if (!p.isClosed()) {
+        await p.screenshot({ path: root + '/action-error-' + n + '.png' }).catch(() => {})
+        console.error(p.url(), (await p.locator('body').innerText()).slice(-420))
+      }
+    throw e
+  } finally {
+    await ctx.close()
+    await server.stop()
+  }
+}
+
+async function devices(server, page) {
+  const p = await page()
+  const [first] = await Promise.all([p.waitForResponse(mainData), p.goto(server.base + '/#devices')])
+  const initial = await first.json()
+  await p.waitForSelector('[data-manage]')
+  await settle(p)
+  await p.click('#pause')
+  assert.equal(await p.getAttribute('#pause', 'aria-label'), '恢复刷新')
+  const a = initial.rows.find((x) => x.key === owner),
+    b = initial.rows.find((x) => x.key === member)
+  assert.ok(a.down && b.down)
+  assert.equal(await p.locator('#rows tr').count(), 10)
+  async function edit(action, keys, value) {
+    if ((await p.getAttribute('[data-manage]', 'aria-expanded')) !== 'true') await p.click('[data-manage]')
+    if (!(await p.isVisible('[data-apply]'))) await p.click('.dv-management summary')
+    for (const key of keys) await p.check('[data-key="' + key + '"]')
+    await p.selectOption('.dv-management [name=action]', action)
+    if (value) await p.fill('.dv-management [name=value]', value)
+    const [answer, history] = await Promise.all([
+      p.waitForResponse(method('devices.' + (value ? 'update' : action))),
+      p.waitForResponse(mainData),
+      p.click('[data-apply]')
+    ])
+    assert.ok((await answer.json()).data)
+    const data = await history.json()
+    await settle(p)
+    return data
+  }
+  const merged = await edit('merge', [owner, member])
+  assert.equal(merged.from, initial.from)
+  assert.equal(merged.to, initial.to)
+  assert.ok(!merged.rows.some((x) => x.key === member))
+  for (const key of ['up', 'down'])
+    assert.equal(merged.rows.find((x) => x.key === owner)[key], a[key] + b[key])
+  assert.equal(await p.getAttribute('#pause', 'aria-label'), '恢复刷新')
+  await p.waitForFunction(() => document.querySelectorAll('#rows tr').length === 9)
+  assert.equal(await p.locator('#rows tr[data-target="' + member + '"]').count(), 0)
+  const saved = JSON.parse(await exported(p, 'json'))
+  assert.ok(!JSON.stringify(saved).includes(member))
+  pass('paused merge updates totals, visible rows and export')
+  const to = Math.floor(initial.to / 60) * 60,
+    from = to - 420
+  const civil = (at) => new Date(at * 1000).toISOString().slice(0, 16)
+  await p.click('#calendar')
+  await p.fill('#from', civil(from))
+  await p.fill('#to', civil(to))
+  const [custom] = await Promise.all([p.waitForResponse(mainData), p.click('#date-form [type=submit]')])
+  const before = await custom.json()
+  await settle(p)
+  const split = await edit('split', [owner])
+  assert.equal(split.from, from)
+  assert.equal(split.to, to)
+  for (const key of ['down', 'up']) {
+    const group = split.rows.filter((x) => [owner, member].includes(x.key))
+    assert.equal(group.length, 2)
+    assert.equal(group[0][key] + group[1][key], before.rows.find((x) => x.key === owner)[key])
+  }
+  await p.waitForFunction(() => document.querySelectorAll('#rows tr').length === 10)
+  pass('custom period split conserves per-member bytes')
+  await edit('tags', [owner, member], 'work,storage')
+  await p.fill('.dv-tools [name=query]', 'storage')
+  await p.waitForFunction(() => document.querySelectorAll('#rows tr').length === 2)
+  await p.fill('.dv-tools [name=query]', '')
+  const [summary, detail] = await Promise.all([
+    p.waitForResponse(mainData),
+    p.waitForResponse(method('devices.detail')),
+    p.click('#rows button[data-target="' + owner + '"]')
+  ])
+  const m = await summary.json(),
+    d = (await detail.json()).data
+  const args = JSON.parse(new URLSearchParams(detail.request().postData()).get('request')).args
+  assert.deepEqual([args.from, args.to], [m.from, m.to])
+  for (const dir of ['down', 'up']) assert.equal(d.periods.selected[dir], m.total[dir])
+  await waitText(p, '.dv-content', '家庭存储')
+  pass('batch tags, filtering, rank navigation, matching detail boundaries')
+  const other = await page('overview')
+  await other.waitForSelector('#plot-area svg')
+  await privacy(other)
+  await p.waitForFunction(
+    () => !document.body.innerText.includes('家庭存储') && !document.querySelector('.dv-edit form')
+  )
+  for (const tab of [p, other]) {
+    assert.doesNotMatch(await tab.locator('body').innerText(), /家庭存储|192\.0\.2\.|02:20:26:00:/i)
+    for (const kind of ['devices', 'series', 'interfaces', 'json', 'svg'])
+      assert.doesNotMatch(await exported(tab, kind), /家庭存储|192\.0\.2\.|02:20:26:00:/i)
+  }
+  await other.reload()
+  await other.waitForSelector('#plot-area svg')
+  assert.doesNotMatch(await other.locator('body').innerText(), /家庭存储|192\.0\.2\./)
+  await privacy(other)
+  await waitText(p, '.dv-content', '家庭存储')
+  pass('cross-tab privacy, CSV, JSON and SVG, reload and clear')
+  await other.close()
+  await p.close()
+}
+
+async function recover(server, page) {
+  const p = await page()
+  let release
+  const gate = new Promise((resolve) => {
+    release = resolve
+  })
+  await p.route(
+    '**/data?*',
+    async (r) => {
+      await gate
+      await r.fulfill({ status: 503, json: { error: 'unavailable' } })
+    },
+    { times: 1 }
+  )
+  await p.goto(server.base + '/#overview')
+  await p.waitForSelector('#skeleton')
+  release()
+  await p.waitForSelector('#error [data-action=retry]')
+  await p.click('#error [data-action=retry]')
+  await p.waitForSelector('#plot-area svg')
+  await settle(p)
+  assert.ok(await p.isHidden('#error'))
+  pass('skeleton, unavailable history and real retry')
+  for (const name of ['hour', 'today', 'week', 'month', 'live']) {
+    const [r] = await Promise.all([p.waitForResponse(mainData), p.click('[data-range=' + name + ']')])
+    const data = await r.json()
+    assert.ok(!data.error && data.to > data.from)
+    await settle(p)
+    assert.equal(await p.getAttribute('[data-range=' + name + ']', 'aria-pressed'), 'true')
+  }
+  await p.click('#peak')
+  await p.press('#plot-area', 'ArrowLeft')
+  assert.ok(await p.isVisible('#tooltip'))
+  await p.click('#zoom-in')
+  assert.ok(await p.isEnabled('#reset-zoom'))
+  await p.dblclick('#plot-area')
+  assert.ok(await p.isDisabled('#reset-zoom'))
+  await p.click('[data-line=up]')
+  assert.equal(await p.getAttribute('[data-line=up]', 'aria-pressed'), 'false')
+  pass('time presets, keyboard cursor, legend toggle and zoom reset')
+  await p.route('**/data?*', (r) => r.fulfill({ status: 401, json: { error: 'forbidden' } }), { times: 1 })
+  await p.click('[data-range=hour]')
+  await p.waitForSelector('#error [data-action=login]')
+  assert.doesNotMatch(await p.locator('body').innerText(), /192\.0\.2\.|家庭存储|书房电脑/)
+  pass('authentication expiry clears private values')
+  await p.close()
+}
+
+async function empty(server, page) {
+  const p = await page('overview')
+  await p.waitForSelector('#chart-empty')
+  assert.equal(await p.locator('#plot-area svg').count(), 0)
+  assert.equal(await p.locator('#rows tr').count(), 0)
+  await p.setViewportSize({ width: 320, height: 800 })
+  for (const [view] of views) {
+    await p.goto(server.base + '/#' + view)
+    await settle(p)
+    await idle(p)
+    assert.ok(await p.isHidden('#error'), view)
+    const txt = await p.locator('body').innerText()
+    assert.doesNotMatch(txt, /undefined|\[object Object\]|NaN|加载失败|读取失败/, view)
+    assert.ok(await p.evaluate(() => document.documentElement.scrollWidth <= innerWidth), view)
+    if (view === 'settings') assert.ok(await p.isDisabled('[data-op=backup]'))
+  }
+  pass('zero devices, all empty and read-only views at 320px')
+}
+
+try {
+  await scenario(10, true, async (...args) => {
+    await devices(...args)
+    await recover(...args)
+  })
+  await scenario(0, false, empty)
+  assert.deepEqual(errors, [])
+} finally {
+  await browser.close()
+  await writeFile(root + '/actions.json', JSON.stringify({ marks, errors }, null, 2))
+}

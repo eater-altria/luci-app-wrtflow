@@ -81,7 +81,7 @@ func TestBrowserFixture(t *testing.T) {
 		add("lan", "lan", "局域网", Bytes{sum.Up / 3, sum.Down / 4})
 		add("i:br-home", "lan", "br-home", Bytes{sum.Up, sum.Down})
 		add("s:tcp:8443:8080:192.0.2.2", "service", "媒体服务", Bytes{sum.Down / 25, sum.Up / 8})
-		add("hairpin:tcp:8443:8080:192.0.2.2", "service", "内网回流", Bytes{sum.Up / 12, sum.Down / 13})
+		add("hairpin:tcp:8443:8080:192.0.2.2", "service", "媒体服务", Bytes{sum.Up / 12, sum.Down / 13})
 		router := Bytes{uint64(560 * width), uint64(117 * width)}
 		add("router", "router", "路由器", router)
 		sum.add(router)
@@ -137,10 +137,16 @@ func TestBrowserFixture(t *testing.T) {
 	// intentionally disabled for ephemeral, synthetic data.
 	go func() {
 		defer close(done)
+		check := time.NewTicker(250 * time.Millisecond)
+		defer check.Stop()
 		for {
 			select {
 			case <-ctx.Done():
 				return
+			case <-check.C:
+				if app.disk.rescan.Load() {
+					app.disk.refresh(app.disk.options.Load(), app.r.now().Unix())
+				}
 			case job := <-app.disk.jobs:
 				app.disk.perform(job)
 			}
