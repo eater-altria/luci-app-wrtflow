@@ -165,3 +165,44 @@ func TestA03ShutdownLastOp(t *testing.T) {
 		t.Errorf("lastOp=%q result=%q", s.LastOp, s.LastResult)
 	}
 }
+
+// During a cold boot the old journal lives on a volume that has not yet
+// arrived. New samples collected while waiting belong to this boot.
+func TestDelayedJournalPreservesColdBootSamples(t *testing.T) {
+	a, c := isolatedService(t)
+	a.server.publish(a.r, serviceFrame(t0), 5, true)
+	a.disk.perform(diskJob{op: "backup", config: a.disk.options.Load()})
+	file := filepath.Join(c.history, filepath.Base(a.disk.info().Backups[0].Name))
+	if err := os.Rename(file, filepath.Join(c.history, journal)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(c.history, c.history+".off"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(c.history+".off", c.history); err != nil {
+		t.Fatal(err)
+	}
+	now := t0 + 3*day
+	b, err := newService(context.Background(), c, func() time.Time { return time.Unix(now, 0) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.startHistory()
+	if b.disk.loaded {
+		t.Fatal("expected storage failure")
+	}
+	b.server.publish(b.r, serviceFrame(now-5), 5, true)
+	if err := os.Remove(c.history); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(c.history+".off", c.history); err != nil {
+		t.Fatal(err)
+	}
+	d := b.disk
+	d.perform(diskJob{op: "reload", config: d.options.Load()})
+	h := b.r.History()
+	result := mustQuery(t, h, Query{t0, now, "wan"}, now)
+	if h.last() != now || result.Total.Down != 1100 || result.Covered != 10 || d.info().LastResult != "ok" {
+		t.Fatalf("last=%d, bytes=%d coverage=%d status=%s", h.last()-t0, result.Total.Down, result.Covered, d.info().LastResult)
+	}
+}

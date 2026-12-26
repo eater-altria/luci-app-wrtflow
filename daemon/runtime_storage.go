@@ -73,6 +73,7 @@ type diskWorker struct {
 	status      diskStatus
 	jobs        chan diskJob
 	loaded      bool
+	wasLoaded   bool
 	prepared    bool
 	lastCompact int64
 	guards      map[string]*Store
@@ -424,7 +425,10 @@ func (d *diskWorker) load(c *storageConfig, now int64) error {
 	h := newHistory(c.Days)
 	budget := profiles[d.sys.options.Load().Profile]
 	h.setBudget(budget.Readings, budget.Frames)
-	if d.interrupted == nil {
+	// A journal discovered before this process has ever loaded the volume
+	// belongs to a prior boot. None of this boot's observations were part
+	// of that rollback. A later interruption has an explicit job cutoff.
+	if d.wasLoaded && d.interrupted == nil {
 		if _, err := os.Lstat(filepath.Join(d.store.dir, journal)); err == nil {
 			d.server.RLock()
 			end := d.server.h.last()
@@ -442,6 +446,7 @@ func (d *diskWorker) load(c *storageConfig, now int64) error {
 	d.server.installWithPolicy(h, cutoff, d.r.now().Unix(), d)
 	d.interrupted = nil
 	d.loaded = true
+	d.wasLoaded = true
 	return nil
 }
 
