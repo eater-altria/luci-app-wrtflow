@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"runtime/debug"
 	"strconv"
 	"testing"
 	"time"
@@ -370,4 +372,132 @@ func TestAnalyticsFullRetentionWithReserve(t *testing.T) {
 	if _, err := analyticsRead(context.Background(), r, "report", raw); err != analyticsLimit {
 		t.Fatal(err)
 	}
+}
+
+func TestAnalyticsAdvancedShortQuery(t *testing.T) {
+	app, _ := isolatedService(t)
+	defer debug.SetMemoryLimit(debug.SetMemoryLimit(profiles["advanced"].HeapMiB * MiB))
+	app.server.budgets("advanced", 90)
+	h := app.server.h
+	const start = int64(1735732800)
+	const now = start + 1100
+	app.r.now = func() time.Time { return time.Unix(now, 0) }
+	v := []Value{{"wan", Bytes{500, 100}}}
+	for i := 0; i < 500; i++ {
+		k := fmt.Sprintf("d:02:00:00:00:%02x:%02x", i/256, i%256)
+		v = append(v, Value{k, Bytes{1, 1}})
+		h.entities[k] = Entity{Key: k, Role: "device", Seen: now - 1}
+	}
+	for a := start; a < now; a++ {
+		if !h.add(Frame{a, a + 1, true, v}) {
+			t.Fatal(a)
+		}
+	}
+	if h.readings != 551100 || h.readings > h.readingLimit {
+		t.Fatal(h.readings, h.readingLimit)
+	}
+	dashboard, err := app.r.dashboard(context.Background(), Query{now - 60, now, "wan"})
+	if err != nil || dashboard.Total != (Bytes{30000, 6000}) || dashboard.Covered != 60 {
+		t.Fatal(err, dashboard.Total, dashboard.Covered)
+	}
+	t.Logf("readings %d/%d dashboard %v covered %d", h.readings, h.readingLimit, dashboard.Total, dashboard.Covered)
+	q := analyticsArgs{
+		analyticsRange: analyticsRange{now - 60, now}, Zone: "UTC", BillDay: 1,
+		Compare: &analyticsRange{start, start + quarter}, Keys: []string{v[1].Key},
+	}
+	raw, _ := json.Marshal(q)
+	data, err := app.api.call(context.Background(), apiRequest{1, "analytics.report", raw}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := data.(*analyticsReport)
+	if p.Current.Covered != 60 || p.Current.Amount.Down != 30000 || p.Current.Amount.Up != 6000 ||
+		len(p.Devices) != 500 || len(p.Lines) != 2 || p.Billing.Covered != 1100 || p.Billing.Amount.Down != 550000 ||
+		p.Previous.Windows != 1 || p.Previous.P95 != nil || p.Current.Windows != 0 {
+		t.Fatal(p.Current, p.Previous, p.Billing, len(p.Devices))
+	}
+}
+
+func TestAnalyticsAdvancedMonth(t *testing.T) {
+	h := newHistory(90)
+	p := profiles["advanced"]
+	h.setBudget(p.Readings, p.Frames)
+	const start = int64(1735689600)
+	const now = start + 30*day
+	for a := start; a < now; {
+		step, tier := int64(quarter), 0
+		if a >= start+12*day {
+			step, tier = minute, 1
+		}
+		h.tiers[tier] = append(h.tiers[tier], Frame{a, a + step, false, []Value{{"wan", Bytes{uint64(step) * 2, uint64(step)}}}})
+		h.readings++
+		a += step
+	}
+	if h.readings <= maxFrames || h.readings > h.frameLimit {
+		t.Fatal(h.readings, h.frameLimit)
+	}
+	r := newRuntime(h.snapshot, nil)
+	r.now = func() time.Time { return time.Unix(now, 0) }
+	q := analyticsArgs{analyticsRange: analyticsRange{start, now}, Compare: &analyticsRange{start, start + 20*quarter}, Zone: "UTC", BillDay: 1}
+	report := analyticsFixture(t, r, q)
+	c, b := report.Current, report.Billing
+	if c.Windows != 2880 || c.P95 == nil || c.P95.Total != 3 || report.Previous.P95 == nil || report.Previous.P95.Total != 3 ||
+		b.Covered != 30*day || b.Amount.Total != float64(90*day) || b.Estimate == nil ||
+		b.Estimate.Total != float64(93*day) || len(report.Lines[0].Points) > 240 {
+		t.Fatal(c, report.Previous, b)
+	}
+	q.From = now - minute
+	q.Compare.To -= quarter
+	short := analyticsFixture(t, r, q)
+	if short.Current.Covered != minute || short.Current.Amount.Total != 180 || short.Current.P95 != nil ||
+		short.Previous.Windows != 19 || short.Previous.P95 != nil || short.Billing.Covered != b.Covered ||
+		*short.Billing.Amount != *b.Amount || *short.Billing.Estimate != *b.Estimate {
+		t.Fatal(short.Current, short.Previous, short.Billing)
+	}
+}
+
+func TestAnalyticsDisjointScanLimits(t *testing.T) {
+	h := newHistory(90)
+	h.readingLimit = 2
+	h.tiers[0] = []Frame{
+		{100, 200, false, []Value{{"wan", Bytes{100, 0}}}},
+		{200, 300, false, make([]Value, 4097)},
+		{300, 400, false, []Value{{"wan", Bytes{200, 0}}}},
+	}
+	r := newRuntime(h.snapshot, nil)
+	r.now = func() time.Time { return time.Unix(1735689600, 0) }
+	q := analyticsArgs{analyticsRange: analyticsRange{350, 400}, Compare: &analyticsRange{100, 150}, Zone: "UTC", BillDay: 1}
+	p := analyticsFixture(t, r, q)
+	if p.Current.Amount.Down != 100 || p.Previous.Amount.Down != 50 || p.Billing.Covered != 0 {
+		t.Fatal(p)
+	}
+	reject := func() {
+		t.Helper()
+		raw, _ := json.Marshal(q)
+		if _, err := analyticsRead(context.Background(), r, "report", raw); err != analyticsLimit {
+			t.Fatal(err)
+		}
+	}
+	h.readingLimit = 1
+	reject()
+	q.Compare = &analyticsRange{300, 325}
+	p = analyticsFixture(t, r, q)
+	if p.Current.Amount.Down != 100 || p.Previous.Amount.Down != 50 {
+		t.Fatal(p)
+	}
+	h.readingLimit = maxReadings
+	q.From = 200
+	reject()
+	q.From = 350
+	r.SetDevices(make([]DeviceInfo, 4097))
+	reject()
+	r.SetDevices(nil)
+	// Individually bounded frames must not bypass the combined output limit.
+	q.From = 100
+	h.tiers[0] = []Frame{{100, 200, true, nil}, {200, 300, true, nil}}
+	for i := 0; i < 4097; i++ {
+		frame := &h.tiers[0][i/4096]
+		frame.Values = append(frame.Values, Value{fmt.Sprintf("d:%04d", i), Bytes{1, 1}})
+	}
+	reject()
 }
