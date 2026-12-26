@@ -527,3 +527,36 @@ func TestAnalyticsDiscoveryUnion(t *testing.T) {
 		t.Fatalf("coverage %d %d %d points %v", p.Devices[0].Covered, p.Devices[1].Covered, p.Groups[0].Covered, p.Lines[1].Points)
 	}
 }
+
+func TestAnalyticsSeenWithoutCounters(t *testing.T) {
+	h := newHistory(7)
+	for a := int64(100); a < 115; a += 5 {
+		o := Observation{Frame: Frame{a, a + 5, a != 105, nil}}
+		if a == 105 {
+			o.Entities = map[string]Entity{deviceA: {Key: deviceA, Role: "device", Seen: 110}}
+			o.Values = []Value{{deviceA, Bytes{4, 2}}}
+		}
+		admitted, ok := h.recordTraffic(o)
+		if !ok || len(admitted.Values) != 0 {
+			t.Fatal(admitted)
+		}
+	}
+	r := newRuntime(h.snapshot, nil)
+	q := analyticsArgs{analyticsRange: analyticsRange{100, 115}, Zone: "UTC", BillDay: 1, Keys: []string{deviceA}}
+	for _, catalog := range [][]DeviceInfo{nil, {{Key: deviceB, Members: []string{deviceA}}}} {
+		r.SetDevices(catalog)
+		if catalog != nil {
+			q.Keys = []string{deviceB}
+		}
+		for _, seen := range []int64{110, 113} {
+			e := h.entities[deviceA]
+			e.Seen = seen
+			h.entities[deviceA] = e
+			p := analyticsFixture(t, r, q)
+			want := 115 - seen
+			if p.Devices[0].Covered != want || p.Groups[0].Covered != want || p.Lines[1].Points[0][4] != 0 || p.Lines[1].Points[2][4] != uint64(want) {
+				t.Errorf("seen=%d catalog=%d coverage=%d group=%d points=%v", seen, len(catalog), p.Devices[0].Covered, p.Groups[0].Covered, p.Lines[1].Points)
+			}
+		}
+	}
+}

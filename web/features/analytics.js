@@ -4,17 +4,44 @@ import { esc, format, percent, duration, stamp, csv } from '../lib.js'
 const maxSpan = 366 * 86400 + 7200
 function comparison(from, to, mode) {
   function shift(t) {
+    // Do calendar arithmetic without passing through a local DST transition.
     const d = new Date(t * 1000)
-    if (mode === 'month') {
-      const date = d.getDate()
-      d.setDate(1)
-      d.setMonth(d.getMonth() - 1)
-      d.setDate(Math.min(date, new Date(d.getFullYear(), d.getMonth() + 1, 0).getDate()))
-    } else d.setDate(d.getDate() - (mode === 'day' ? 1 : 7))
-    return +d / 1000
+    const y = d.getFullYear(),
+      m = d.getMonth(),
+      day = d.getDate()
+    const target =
+      mode === 'month'
+        ? new Date(Date.UTC(y, m - 1, Math.min(day, new Date(Date.UTC(y, m, 0)).getUTCDate())))
+        : new Date(Date.UTC(y, m, day - (mode === 'day' ? 1 : 7)))
+    const h = d.getHours(),
+      minute = d.getMinutes(),
+      sec = d.getSeconds()
+    // The Date constructor chooses the earlier occurrence of an ambiguous clock.
+    const local = new Date(
+      target.getUTCFullYear(),
+      target.getUTCMonth(),
+      target.getUTCDate(),
+      h,
+      minute,
+      sec
+    )
+    if (local.getHours() === h && local.getMinutes() === minute && local.getDate() === target.getUTCDate())
+      return +local / 1000
+    // A nonexistent clock belongs at the jump, not that many minutes after it.
+    const wall = +target / 1000 + h * 3600 + minute * 60 + sec
+    let hi = +local / 1000,
+      lo = hi - 86400
+    while (lo + 1 < hi) {
+      const mid = Math.floor((lo + hi) / 2)
+      if (mid - new Date(mid * 1000).getTimezoneOffset() * 60 < wall) lo = mid
+      else hi = mid
+    }
+    return hi
   }
+  const endDate = new Date(to * 1000)
+  const midnight = endDate.getHours() === 0 && endDate.getMinutes() === 0 && endDate.getSeconds() === 0
   const start = shift(from),
-    end = shift(to - 1) + 1
+    end = midnight ? shift(to - 1) + 1 : shift(to)
   if (start > 0 && end > start && end - start <= maxSpan && end <= 4133980800)
     return { from: start, to: end }
   const duration = to - from
@@ -536,8 +563,7 @@ export function mount(root, ctx) {
   let stopLayout,
     heatData,
     heatID = 0,
-    span = 'current',
-    heatEnd
+    span = 'current'
   function heat() {
     if (!heatData) return
     const c = heatData.current
@@ -552,6 +578,9 @@ export function mount(root, ctx) {
   }
   async function switchHeat(mode) {
     const id = ++heatID
+    const keep = mode === span && mode === '30' && heatData
+    const ownerFrom = ctx.from,
+      ownerTo = ctx.to
     span = mode
     for (const b of root.querySelectorAll('[data-span]'))
       b.setAttribute('aria-pressed', b.dataset.span === mode)
@@ -561,18 +590,19 @@ export function mount(root, ctx) {
       return
     }
     const end = report.current.to
-    heatEnd = end
     const d = new Date((end - 1) * 1000)
     const from =
       +(mode === '30'
         ? new Date(d.getFullYear(), d.getMonth(), d.getDate() - 29)
         : new Date(+year.value, 0, 1)) / 1000
     const to = mode === '30' ? end : +new Date(+year.value + 1, 0, 1) / 1000
-    heatData = null
-    stopLayout?.()
-    stopLayout = null
-    heatRoot.replaceChildren()
-    el('.an-range').textContent = '正在读取热力图…'
+    if (!keep) {
+      heatData = null
+      stopLayout?.()
+      stopLayout = null
+      heatRoot.replaceChildren()
+    }
+    el('.an-range').textContent = (keep ? range(heatData.current) + ' · ' : '') + '正在读取热力图…'
     try {
       const data = await ctx.read('analytics.report', { from, to, zone, keys: [] })
       if (disposed || ctx.signal.aborted || id !== heatID) return
@@ -580,8 +610,12 @@ export function mount(root, ctx) {
       const { current, calendar, heat: hours } = data
       heatData = { current, calendar, heat: hours }
       heat()
-    } catch {
+    } catch (err) {
       if (disposed || ctx.signal.aborted || id !== heatID) return
+      if (err?.name === 'AbortError' && (ownerFrom !== ctx.from || ownerTo !== ctx.to)) return
+      heatData = null
+      stopLayout?.()
+      stopLayout = null
       el('.an-range').textContent = '热力图读取失败，请检查区间后重试。'
       heatRoot.innerHTML = '<button data-heat-retry>重试</button>'
     }
@@ -596,7 +630,8 @@ export function mount(root, ctx) {
         year.add(new Option(y + ' 年', y))
       year.value = previous || String(anchor)
     }
-    if (span === 'current' || (span === '30' && heatEnd !== report.current.to)) return switchHeat(span)
+    if (span === 'current' || !heatData || (span === '30' && heatData.current.to !== report.current.to))
+      return switchHeat(span)
   }
   const exportButtons = root.querySelectorAll('[data-export]')
   function enableExport(enabled) {
@@ -616,14 +651,27 @@ export function mount(root, ctx) {
     for (const selector of ['.an-list', '.an-chart', '.an-peaks', '.an-point'])
       el(selector).replaceChildren()
   }
-  let inFlight
+  let inFlight, frozen
+  function viewRange() {
+    if (ctx.paused && frozen?.from === ctx.from && frozen?.to === ctx.to && report) return report.current
+    return ctx
+  }
+  function freezeLateRead(id, paused, from, to) {
+    if (id !== serial || paused || !ctx.paused || !report) return false
+    frozen = { from, to }
+    enableExport(true)
+    status.textContent = ''
+    return true
+  }
   function load() {
     inFlight = readReport()
     return inFlight
   }
   async function readReport() {
     const id = ++serial
-    const { from, to } = ctx
+    const { from, to } = viewRange()
+    const paused = !!ctx.paused
+    if (!paused || (from === ctx.from && to === ctx.to)) frozen = null
     pending = { from, to }
     enableExport(false)
     status.textContent = '正在读取流量…'
@@ -639,6 +687,7 @@ export function mount(root, ctx) {
         keys: [...chosen]
       })
       if (disposed || ctx.signal.aborted || serial !== id) return
+      if (freezeLateRead(id, paused, from, to)) return
       if (!validReport(data) || data.current.from !== from || data.current.to !== to)
         throw new Error('invalid_report')
       if (!report) span = 'current'
@@ -660,6 +709,7 @@ export function mount(root, ctx) {
       return syncHeat()
     } catch {
       if (disposed || serial !== id || ctx.signal.aborted) return
+      if (freezeLateRead(id, paused, from, to)) return
       heatID++
       heatData = null
       report = null
@@ -699,8 +749,8 @@ export function mount(root, ctx) {
       !pending &&
       !disposed &&
       !ctx.signal.aborted &&
-      report.current.from === ctx.from &&
-      report.current.to === ctx.to &&
+      report.current.from === viewRange().from &&
+      report.current.to === viewRange().to &&
       !ctx.privacy &&
       ['csv', 'json'].includes(d.export)
     )

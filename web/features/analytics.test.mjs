@@ -4,7 +4,7 @@ import { build } from 'esbuild'
 import { chromium } from 'playwright-core'
 import { fileURLToPath } from 'node:url'
 
-async function analyticsPage(t) {
+async function analyticsPage(t, timezoneId = 'UTC') {
   const { outputFiles } = await build({
     stdin: {
       contents: "export {featureHost} from '../host.js';export {mount} from './analytics.js'",
@@ -16,7 +16,7 @@ async function analyticsPage(t) {
   })
   const browser = await chromium.launch({ channel: process.env.CHROME_CHANNEL || 'chrome', headless: true })
   t.after(() => browser.close())
-  const page = await browser.newPage({ offline: true, timezoneId: 'UTC' })
+  const page = await browser.newPage({ offline: true, timezoneId })
   page.setDefaultTimeout(5000)
   await page.setContent('<main></main>')
   await page.addScriptTag({ content: outputFiles[0].text })
@@ -93,8 +93,12 @@ test('analytics refresh, privacy and missing overlays with the real host', async
     const device = { key: 'd:02:00:00:00:00:01', name: 'PrivatePhone' }
     const link = { key: 'i:wan', name: 'PrivateLink' }
     window.calls = []
-    const read = async (_, args) => {
+    const read = async (_, args, signal) => {
       calls.push(args)
+      if (window.blockHeat && !args.compare)
+        await new Promise((_, reject) =>
+          signal.addEventListener('abort', () => reject(signal.reason), { once: true })
+        )
       if (window.block) {
         window.block = false
         await new Promise((resolve) => (window.release = resolve))
@@ -129,6 +133,8 @@ test('analytics refresh, privacy and missing overlays with the real host', async
         throw e
       }
     )
+    window.refreshRange = (from, to, preempt) =>
+      host.update(app.mount, { from, to, privacy: false }, { read, preempt })
     window.update = (from, privacy = false) =>
       host.update(app.mount, { from: 1700000000 + from, to: 1700500000, privacy })
   })
@@ -140,6 +146,28 @@ test('analytics refresh, privacy and missing overlays with the real host', async
     }, privacy)
     await page.waitForSelector('[data-line]')
   }
+  await t.test('rolling heatmap retains selected hour and focus', async () => {
+    await reset()
+    await page.setViewportSize({ width: 320, height: 780 })
+    await page.click('[data-span="30"]')
+    await page.focus('[data-hour="115"]')
+    await page.evaluate(() => refreshRange(1700001005, 1700500005, false))
+    assert.equal(await page.evaluate(() => document.activeElement.dataset.hour), '115')
+    assert.match(await page.innerText('.an-hours output'), /周五 19/)
+  })
+  for (const mode of ['30', 'year'])
+    await t.test('same-end preemption resumes ' + mode, async () => {
+      await reset()
+      await page.evaluate(() => (window.blockHeat = true))
+      await page.click('[data-span="' + mode + '"]')
+      await page.evaluate(() => {
+        window.blockHeat = false
+        return refreshRange(1700001100, 1700500000, true)
+      })
+      assert.equal(await page.locator('[data-heat-retry]').count(), 0)
+      assert.equal(await page.locator('[data-hour]').count(), 168)
+      assert.equal(await page.locator('[data-date]').count(), mode === '30' ? 30 : 365)
+    })
   await t.test('slow polling publishes a result and coalesces queued periods', async () => {
     await reset()
     const result = await page.evaluate(async () => {
@@ -478,3 +506,153 @@ test('heatmaps keep civil weeks, keyboard navigation and the report range', asyn
       }
   })
 })
+
+test('pause rejects a delayed refresh while retaining settings and navigation', async (t) => {
+  const p = await analyticsPage(t)
+  await p.evaluate(() => {
+    window.calls = []
+    window.c = {
+      from: 1700000000,
+      to: 1700000600,
+      paused: false,
+      signal: new AbortController().signal,
+      refresh: (fn) => (window.tick = fn),
+      read: async (_, q) => {
+        calls.push(q)
+        if (window.delay) await new Promise((r) => (window.release = r))
+        if (window.aborted) throw new DOMException('Aborted', 'AbortError')
+        const current = {
+          from: q.from,
+          to: q.to,
+          windows: 0,
+          covered: 5,
+          resolution: 5,
+          average: { down: 100, up: 0, total: 100 }
+        }
+        return {
+          current,
+          previous: { ...current, ...q.compare },
+          billing: current,
+          step: 60,
+          events: [],
+          devices: [],
+          groups: [],
+          interfaces: [],
+          lines: [],
+          calendar: {},
+          heat: Array(168).fill({ covered: 0, down: 0, up: 0 })
+        }
+      }
+    }
+    app.mount(document.querySelector('main'), c)
+  })
+  await p.waitForSelector('.an-summary p')
+  const initial = await p.innerText('.an-summary p')
+  await p.evaluate(async () => {
+    window.delay = true
+    c.from += 5
+    c.to += 5
+    const r = tick()
+    c.paused = true
+    window.delay = false
+    release()
+    await r
+  })
+  assert.equal(await p.innerText('.an-summary p'), initial)
+  assert.equal(await p.isEnabled('[data-export=json]'), true)
+  assert.match(await p.innerText('.an-summary'), /100 B\/s/)
+  await p.evaluate(async () => {
+    c.paused = false
+    c.from += 5
+    c.to += 5
+    window.delay = true
+    const r = tick()
+    c.paused = true
+    window.aborted = true
+    window.delay = false
+    release()
+    await r
+    window.aborted = false
+  })
+  assert.equal(await p.innerText('.an-summary p'), initial)
+  assert.ok(await p.isVisible('.an-results'))
+  await p.evaluate(async () => {
+    c.from -= 10
+    c.to -= 10
+    c.bits = true
+    await tick()
+  })
+  assert.equal(await p.innerText('.an-summary p'), initial)
+  assert.match(await p.innerText('.an-summary'), /800 bit\/s/)
+  await p.evaluate(async () => {
+    c.from -= 600
+    await tick()
+  })
+  assert.notEqual(await p.innerText('.an-summary p'), initial)
+})
+
+for (const [zone, start, end, period, wantFrom, wantTo] of [
+  [
+    'Australia/Sydney',
+    '2023-11-15T02:30',
+    '2023-11-15T02:45',
+    'month',
+    '2023-10-15T02:30+11:00',
+    '2023-10-15T02:45+11:00'
+  ],
+  [
+    'America/New_York',
+    '2024-03-11T01:30',
+    '2024-03-11T02:30',
+    'day',
+    '2024-03-10T01:30-05:00',
+    '2024-03-10T03:00-04:00'
+  ],
+  [
+    'America/New_York',
+    '2024-11-04T01:10',
+    '2024-11-04T01:50',
+    'day',
+    '2024-11-03T01:10-04:00',
+    '2024-11-03T01:50-04:00'
+  ],
+  [
+    'America/New_York',
+    '2024-11-04T00:00',
+    '2024-11-04T03:00',
+    'day',
+    '2024-11-03T00:00-04:00',
+    '2024-11-03T03:00-05:00'
+  ],
+  [
+    'Australia/Lord_Howe',
+    '2024-10-07T02:10',
+    '2024-10-07T03:00',
+    'day',
+    '2024-10-06T02:30+11:00',
+    '2024-10-06T03:00+11:00'
+  ]
+])
+  test('civil comparison ' + zone + ' ' + start, async (t) => {
+    const p = await analyticsPage(t, zone)
+    const compare = await p.evaluate(
+      ([start, end, period]) => {
+        let query
+        app.mount(document.querySelector('main'), {
+          from: Date.parse(start) / 1000,
+          to: Date.parse(end) / 1000,
+          signal: new AbortController().signal,
+          refresh() {},
+          read: async (_, q) => {
+            query = q
+            throw Error()
+          }
+        })
+        document.querySelector('[name=period]').value = period
+        document.querySelector('form').requestSubmit()
+        return query.compare
+      },
+      [start, end, period]
+    )
+    assert.deepEqual(compare, { from: Date.parse(wantFrom) / 1000, to: Date.parse(wantTo) / 1000 })
+  })

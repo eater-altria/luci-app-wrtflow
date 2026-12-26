@@ -462,6 +462,16 @@ func analyticsRead(ctx context.Context, r *Runtime, op string, raw json.RawMessa
 			observed[k] = true
 		}
 	}
+	// A current sample crossing the left edge is discovery evidence even
+	// when it cannot be used to display a live rate for this interval.
+	s := r.Latest()
+	if s.Valid && s.Clients && s.Start > 0 && s.Start < q.From && s.End > q.From && s.End <= q.To && s.End <= p.Now && len(s.Values) <= 4096 {
+		for _, v := range s.Values {
+			if observed[v.Key] && firstCounter[v.Key] == 0 {
+				firstCounter[v.Key] = s.Start
+			}
+		}
+	}
 	members := 0
 	for _, d := range catalog {
 		members += len(d.Members)
@@ -472,10 +482,14 @@ func analyticsRead(ctx context.Context, r *Runtime, op string, raw json.RawMessa
 			continue
 		}
 		counter := firstCounter[d.Key]
+		seen := h.entities[d.Key].Seen
 		include := observed[d.Key] || overlaps(d.First, d.Last)
 		for _, k := range d.Members {
 			if observed[k] && owners[k] == nil && strings.HasPrefix(k, "d:") {
 				include = true
+				if at := h.entities[k].Seen; at > 0 && (seen == 0 || at < seen) {
+					seen = at
+				}
 				if at := firstCounter[k]; at > 0 && (counter == 0 || at < counter) {
 					counter = at
 				}
@@ -487,6 +501,9 @@ func analyticsRead(ctx context.Context, r *Runtime, op string, raw json.RawMessa
 		first := d.First
 		if first == 0 {
 			first = counter
+			if first == 0 {
+				first = seen
+			}
 		}
 		row := device(d.Key, d.Name, d.Group, first)
 		owners[d.Key] = row
@@ -499,7 +516,11 @@ func analyticsRead(ctx context.Context, r *Runtime, op string, raw json.RawMessa
 	p.Fallback = len(catalog) == 0
 	discover := func(k string) {
 		if strings.HasPrefix(k, "d:") && owners[k] == nil {
-			owners[k] = device(k, h.entities[k].Name, "", firstCounter[k])
+			first := firstCounter[k]
+			if first == 0 {
+				first = h.entities[k].Seen
+			}
+			owners[k] = device(k, h.entities[k].Name, "", first)
 			p.Fallback = true
 		}
 		if strings.HasPrefix(k, "i:") && links[k] == nil {
@@ -687,7 +708,6 @@ func analyticsRead(ctx context.Context, r *Runtime, op string, raw json.RawMessa
 	if bill.Covered >= day && bill.Covered*5 >= (p.Now-p.Billing.From)*4 {
 		p.Billing.Estimate = analyticsRate(bill.Bytes, float64(bill.Covered)/float64(p.Billing.To-p.Billing.From))
 	}
-	s := r.Latest()
 	var live float64
 	if s.Valid && s.Start >= q.From && s.End > s.Start && s.End <= q.To && s.End <= p.Now && s.End >= p.Now-30 && s.Seconds > 0 && !math.IsInf(s.Seconds, 0) && len(s.Values) <= 4096 {
 		if s.Clients {
