@@ -644,6 +644,7 @@ test('settings in an offline browser', async (t) => {
     await click('[data-op=restore]')
     const warning = await page.innerText('[data-warning]')
     assert.match(warning, /提交后.*样本.*保留|保留.*提交后.*样本/)
+    assert.match(warning, /备份末尾之后.*容量和保留期/)
     assert.match(warning, /配置不变/)
     assert.doesNotMatch(warning, /暂停采集/)
     await click('[data-cancel]')

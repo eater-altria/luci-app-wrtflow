@@ -558,7 +558,7 @@ export function mount(root, ctx) {
       $('[data-choice]').textContent = choice.label
       $('[data-warning]').textContent = {
         restore:
-          '所选备份将替换提交恢复任务前的历史。提交后收到的样本会保留，配置不变。请先备份当前历史，并核对备份来源。',
+          '所选备份将替换原历史，配置不变。提交后收到的样本仅保留备份末尾之后的部分，仍受容量和保留期限制。请先备份并核对来源。',
         delete: '将永久删除以下备份，无法撤销。当前历史不受影响。',
         maintain: '将按已保存的天数和容量上限整理历史。过期及超额记录会被删除，无法撤销。'
       }[op]
