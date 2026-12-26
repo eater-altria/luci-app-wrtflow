@@ -49,6 +49,7 @@ export function featureHost(container, connect, report) {
         const api = await connect(signal)
         if (signal.aborted) return
         Object.assign(page.ctx, api, {
+          writable: !context.privacy && api.writable === true,
           signal,
           refresh(fn) {
             page.callbacks.add(fn)
@@ -61,6 +62,8 @@ export function featureHost(container, connect, report) {
           if (typeof api[method] !== 'function') continue
           page.ctx[method] = async (...args) => {
             if (signal.aborted) throw signal.reason
+            if ((method === 'write' || method === 'save') && !page.ctx.writable)
+              throw new Error('forbidden')
             try {
               return await api[method](...args)
             } catch (err) {

@@ -323,7 +323,7 @@ function route() {
       true
   container.hidden = true
   document.querySelector('.export').hidden = s.external
-  document.title = $('heading').textContent = views.find(([v]) => v === s.view)[2]
+  document.title = $('heading').title = $('heading').textContent = views.find(([v]) => v === s.view)[2]
   $('menu').close()
   s.filter = ''
   s.limit = 30
@@ -529,7 +529,7 @@ function displayControls() {
     `<label><input type="checkbox" data-option="${name}" ${checked ? 'checked' : ''}>${label}</label>`
   $('settings-options').innerHTML =
     option('privacy', '隐私模式', s.privacy) +
-    '<p class="note">隐藏看板和导出中的设备标识。地址栏中的详情链接仍包含原始键。</p>' +
+    '<p class="note">隐藏看板和导出中的设备标识，暂停管理写入。切换会关闭当前编辑并丢弃未保存内容。详情链接仍包含原始键。</p>' +
     option('bits', '速率使用比特每秒', s.bits) +
     option('hour12', '使用 12 小时制', s.hour12) +
     (document.fullscreenEnabled
@@ -543,8 +543,16 @@ function displayControls() {
       .map(([id, label]) => option(id, label, !s.omitted.includes(id)))
       .join('')
 }
-function refreshDisplay() {
+function refreshDisplay(previousPrivacy = s.privacy) {
   applyDisplay(s)
+  if (previousPrivacy !== s.privacy) {
+    // Invalidate callbacks before cleanup, including callbacks from pending mounts.
+    Object.assign(s, { page: {}, names: null, visible: null, pinned: null })
+    host.dispose()
+    extension.dispose()
+    $('feature').replaceChildren()
+    $('device-extension').replaceChildren()
+  }
   if (s.privacy) {
     s.filter = $('search').value = ''
     $('toast').hidden = true
@@ -553,6 +561,13 @@ function refreshDisplay() {
     for (const id of ['event-list', 'export-info', 'help', 'toast']) $(id).replaceChildren()
     // Hidden plots have zero width, so a resize-based redraw cannot clear them.
     renderChart(null, s)
+    if (s.external) {
+      for (const id of ['rows', 'ring', 'slices', 'source-options', 'source-name', 'detail']) {
+        $(id).replaceChildren()
+        delete $(id)._source
+      }
+      $('source').title = ''
+    }
     if (s.external || s.view !== 'overview') {
       $('overview-cards').replaceChildren()
       $('overview-cards')._html = null
@@ -560,9 +575,13 @@ function refreshDisplay() {
   }
   render()
   if (s.external) load(false)
-  else if (s.view === 'devices' && data && modules[s.view]) extension.update(modules[s.view], ctx())
+  else if (s.view === 'devices' && data?.target === s.target && modules[s.view]) {
+    $('device-extension').hidden = false
+    extension.update(modules[s.view], ctx())
+  }
 }
 $('settings-options').onchange = (e) => {
+  const previousPrivacy = s.privacy
   const {
     checked,
     dataset: { option }
@@ -572,7 +591,7 @@ $('settings-options').onchange = (e) => {
     if (!checked) s.omitted.push(option)
   } else if (['privacy', 'bits', 'hour12'].includes(option)) s[option] = checked
   saveDisplay()
-  refreshDisplay()
+  refreshDisplay(previousPrivacy)
 }
 applyDisplay(null)
 try {
@@ -580,6 +599,7 @@ try {
 } catch {}
 window.addEventListener('storage', (e) => {
   if (failure === 'session' || e.key !== storeKey) return
+  const previousPrivacy = s.privacy
   try {
     applyDisplay(JSON.parse(e.newValue))
   } catch {
@@ -589,7 +609,7 @@ window.addEventListener('storage', (e) => {
     displayControls()
     showOrder()
   }
-  refreshDisplay()
+  refreshDisplay(previousPrivacy)
 })
 const actions = {
   fullscreen: async () => {
