@@ -6,9 +6,16 @@ WRTFlow 在 OpenWrt 和 ImmortalWrt 上持续记录家庭网络流量。可以�
 
 ![WRTFlow 总览。截图由本机预览服务使用 80 台合成设备生成，曲线留白表示没有采样](docs/overview.png)
 
-## 第一次使用
+## 下载与安装
 
-1. 以固件实际的包管理器和完整架构名选包。当前本地构建版本为 `2.0.0-r3`，提供 `aarch64_generic` 和 `x86_64` 的 APK、IPK。未发布新版本，旧版发布页的下载文件不能用作本次升级包。
+[WRTFlow v2.0.0](https://github.com/eater-altria/luci-app-wrtflow/releases/tag/v2.0.0) 的软件包版本为 `2.0.0-r3`。安装包未签名，请先核对 [SHA256SUMS](https://github.com/eater-altria/luci-app-wrtflow/releases/download/v2.0.0/SHA256SUMS)。
+
+| 处理器与固件架构 | 使用 apk 的固件 | 使用 opkg 的固件 |
+| --- | --- | --- |
+| ARM64 · `aarch64_generic` | [APK](https://github.com/eater-altria/luci-app-wrtflow/releases/download/v2.0.0/luci-app-wrtflow-2.0.0-r3.aarch64_generic.apk) | [IPK](https://github.com/eater-altria/luci-app-wrtflow/releases/download/v2.0.0/luci-app-wrtflow_2.0.0-r3_aarch64_generic.ipk) |
+| x86-64 · `x86_64` | [APK](https://github.com/eater-altria/luci-app-wrtflow/releases/download/v2.0.0/luci-app-wrtflow-2.0.0-r3.x86_64.apk) | [IPK](https://github.com/eater-altria/luci-app-wrtflow/releases/download/v2.0.0/luci-app-wrtflow_2.0.0-r3_x86_64.ipk) |
+
+1. 使用 apk 时运行 `cat /etc/apk/arch`，使用 opkg 时运行 `opkg print-architecture`。按固件支持的完整架构名选包，不要强制跨架构安装。
 2. 按[安装与回滚指南](MIGRATION.md)检查依赖、空间和校验值。已有 1.x 时先保存原包、配置和完整历史，再覆盖升级。2.x 保留原件，独立维护活动副本，旧版与新版后续采样不会自动合并。
 3. 重新登录 LuCI，打开 **状态 → 流量监测**。直接访问路径为 `/cgi-bin/luci/admin/status/wrtflow`。只有读取权限的账户可以查看，管理操作和 LuCI 配置保存分别需要写权限。
 4. 在 **网络诊断** 核对逻辑 WAN、LAN 和实际出口。至少等两个有效样本，再与 **网络接口** 对照。在 **系统设置** 填入上下行带宽后，才有对应的利用率。

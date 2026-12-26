@@ -18,7 +18,7 @@
 | H 集成 | 17 个只读和 13 个管理方法、LuCI HTTP、ubus、SSE、Prometheus、Webhook、InfluxDB、Nikki、MQTT 及 HA。隔离 HA 通过发现和清理 | Nikki 使用配置的 Mihomo 控制器可见数据，活跃连接字节不能当成完整历史或再次累加。未修改用户的代理或 Broker |
 | I 界面 | 十个入口、设备和接口详情、仪表盘配置、单位和时间偏好、图表、隐私、全屏、刷新和键盘触控。304 组布局、跨标签和浏览器写入回归通过 | 桌面 Chrome 的窄视口不能代表所有手机内核及 LuCI 主题 |
 | J 验证 | 回归、故障、双架构、真实内核、并发、浏览器、性能和安装后只读核验 | 按用户调整，128 MiB 专项退出本轮验收。保留宿主单端口失败对照 |
-| K 交付 | 源码、构建脚本、用户、迁移、架构、接口、复验和性能文档随仓库交付 | 无远程推送、外部发布或发行版签名 |
+| K 交付 | 源码、构建脚本、用户、迁移、架构、接口、复验和性能文档随仓库交付 | 两种架构的安装包及 SHA-256 清单随 v2.0.0 提供，安装包未签名 |
 
 ## 测试数量与边界
 
@@ -64,4 +64,4 @@
 | `luci-app-wrtflow_2.0.0-r3_aarch64_generic.ipk` | 3,401,388 | `e3e1863b510f4a0e1755d50400bdc5509f2e045556cc3f4cdafa956d2d1d7bb7` |
 | `luci-app-wrtflow_2.0.0-r3_x86_64.ipk` | 3,745,735 | `230884c0b34273787d04aa510d4b74b0f16f054465e15ca3bac6da2897889219` |
 
-仅将两份 APK 上传至指定的私有 WebDAV。先上传 ARM64 并回读核对，随后构建 x86-64 并回读核对。没有上传历史、路由器配置或密钥。源码及校验清单保留在本机。升级前后及回退操作见[迁移指南](MIGRATION.md)。
+[v2.0.0 发布页](https://github.com/eater-altria/luci-app-wrtflow/releases/tag/v2.0.0)提供以上四份安装包、源码归档、许可文件和 [SHA256SUMS](https://github.com/eater-altria/luci-app-wrtflow/releases/download/v2.0.0/SHA256SUMS)。安装和回退操作见[迁移指南](MIGRATION.md)。
