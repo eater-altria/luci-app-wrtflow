@@ -238,7 +238,7 @@ func (cfg *trafficSettings) readTraffic(ctx context.Context, r *Runtime, op stri
 	var comparison trafficComparison
 	if op == "diagnostics" {
 		sample = r.Latest()
-		comparison.selectWANs(sample.Telemetry.WANs)
+		comparison.selectWANs(sample.Telemetry.WANs, h.entities)
 	}
 	step := max(sampleSeconds, (q.To-q.From+95)/96)
 	bins := []trafficBucket{}
@@ -383,6 +383,9 @@ func (cfg *trafficSettings) readTraffic(ctx context.Context, r *Runtime, op stri
 		diff.Down += b.Down
 		diff.Up += b.Up
 		diff.Seconds += b.Seconds
+	}
+	if comparison.lanDirection {
+		issues = append(issues, Issue{"info", "pppoe_direction", "部分 PPPoE 接口按内网方向计量，双层对照不可用", "请检查网桥成员和接口角色。受影响线路的历史读数方向无法确认。"})
 	}
 	if comparison.gap() && !slices.ContainsFunc(issues, func(i Issue) bool { return i.Code == "pppoe_gap" }) {
 		issues = append(issues, Issue{"info", "pppoe_gap", "PPPoE 会话与承载接口在共同采样时段内流量差异较大", "请核对当前接口映射、封装、共享承载和流量卸载设置。仅凭差值无法确定原因。"})

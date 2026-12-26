@@ -17,10 +17,11 @@ type trafficPPPoE struct {
 const trafficCompareLimit = 8
 
 type trafficComparison struct {
-	pairs   []trafficPPPoE
-	slots   map[string]int
-	values  [2 * trafficCompareLimit]Bytes
-	present uint16
+	pairs        []trafficPPPoE
+	slots        map[string]int
+	values       [2 * trafficCompareLimit]Bytes
+	present      uint16
+	lanDirection bool
 }
 
 func (c *trafficComparison) slot(device string) int {
@@ -36,7 +37,7 @@ func (c *trafficComparison) slot(device string) int {
 	return i
 }
 
-func (c *trafficComparison) selectWANs(wans []WANState) {
+func (c *trafficComparison) selectWANs(wans []WANState, entities map[string]Entity) {
 	wans = wans[:min(len(wans), trafficCompareLimit)]
 selected:
 	for _, w := range wans {
@@ -63,6 +64,15 @@ selected:
 			Name: w.Name, Logical: w.Device, Carrier: w.Carrier, Source: source,
 			logicalSlot: c.slot(w.Device), carrierSlot: c.slot(w.Carrier),
 		})
+	}
+	// measuredLink reverses RX/TX for LAN interfaces. The role is not
+	// recorded per frame, so swapping historical bytes back is unsafe.
+	// Keep the mapping and source, but never match a LAN slot.
+	for key := range c.slots {
+		if entities[key].Role == "lan" {
+			delete(c.slots, key)
+			c.lanDirection = true
+		}
 	}
 }
 
