@@ -451,8 +451,9 @@ func (s *intService) publish(ctx context.Context, r *Runtime, c intConfig) {
 		if finished {
 			return
 		}
+		points, err := intPushPoints(ctx, r, c, true)
 		first := m == nil
-		if first {
+		if first && err == nil && ctx.Err() == nil {
 			m = intConnect(ctx, c.MQTT)
 		}
 		if first && m != nil {
@@ -460,7 +461,7 @@ func (s *intService) publish(ctx context.Context, r *Runtime, c intConfig) {
 			conn := m.Conn
 			stop = context.AfterFunc(ctx, func() { conn.Close() })
 		}
-		ok := m != nil && ctx.Err() == nil && s.batch(m, c.MQTT, intPointList(r, c, true), first)
+		ok := err == nil && m != nil && ctx.Err() == nil && s.batch(m, c.MQTT, points, first)
 		if ok && c.MQTT.Cleanup {
 			finished = true
 			s.Lock()

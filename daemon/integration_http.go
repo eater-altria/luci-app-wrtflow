@@ -72,8 +72,13 @@ func intExchange(ctx context.Context, h intEndpoint, path string, body []byte, l
 	return result
 }
 func (s *intService) sendMetrics(ctx context.Context, r *Runtime, c intConfig) {
+	points, err := intPushPoints(ctx, r, c, false)
+	if err != nil {
+		s.record(ctx, "influx", false)
+		return
+	}
 	var b strings.Builder
-	for _, p := range intPoints(r, c) {
+	for _, p := range points {
 		b.WriteString("wrtflow,metric=" + p.name)
 		if p.key != "" {
 			b.WriteString(",entity=" + p.key)

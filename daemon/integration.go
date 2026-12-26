@@ -237,11 +237,13 @@ func init() {
 				default:
 				}
 			}
-		}, Read: func(_ context.Context, r *Runtime, op string, a json.RawMessage) (any, error) {
+		}, Read: func(ctx context.Context, r *Runtime, op string, a json.RawMessage) (any, error) {
 			if decodeArgs(a, &struct{}{}) != nil {
 				return nil, errInvalid
 			}
-			s.Lock()
+			if err := queryLock(ctx, s); err != nil {
+				return nil, err
+			}
 			c := s.cfg
 			if op == "summary" {
 				defer s.Unlock()
@@ -274,7 +276,11 @@ func init() {
 			if !c.Prometheus {
 				return nil, errors.New("disabled")
 			}
-			return intProm(intPoints(r, c)), nil
+			points, err := intReadPoints(ctx, r, c, false)
+			if err != nil {
+				return nil, err
+			}
+			return intProm(points), ctx.Err()
 		}, Write: s.confirmCleanup, Run: s.run, Snapshot: s.snapshot, Restore: s.restore}
 	})
 }
@@ -343,10 +349,31 @@ type intPoint struct {
 	binary                 bool
 }
 
-func intPoints(r *Runtime, c intConfig) []intPoint { return intPointList(r, c, false) }
+// A blocked sampler must not consume the entire push interval. Never
+// interpret a cancelled read as an empty set of retained MQTT topics.
+func intPushPoints(ctx context.Context, r *Runtime, c intConfig, includeMissing bool) ([]intPoint, error) {
+	ctx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	return intReadPoints(ctx, r, c, includeMissing)
+}
+
+// Prefer a status-only read on runtimes that provide it. Older runtimes
+// share their cached read view and honour cancellation at the server lock.
+func intStorageStatus(ctx context.Context, r *Runtime) (Status, error) {
+	if reader, ok := any(r).(interface {
+		StatusContext(context.Context) (Status, error)
+	}); ok {
+		return reader.StatusContext(ctx)
+	}
+	_, st, err := r.View(ctx)
+	return st, err
+}
 
 // MQTT also needs configured series that have no current measurement.
-func intPointList(r *Runtime, c intConfig, includeMissing bool) []intPoint {
+func intReadPoints(ctx context.Context, r *Runtime, c intConfig, includeMissing bool) ([]intPoint, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	var out []intPoint
 	add := func(n, k, v, u string, b bool) { out = append(out, intPoint{n, k, v, u, b}) }
 	has := func(k string) bool { return slices.Contains(c.Metrics, k) }
@@ -360,6 +387,9 @@ func intPointList(r *Runtime, c intConfig, includeMissing bool) []intPoint {
 		}
 		// The selected identity is independent of the availability of a sample.
 		for _, d := range r.Devices() {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 			if sample.Clients && strings.HasPrefix(d.Key, "d:") && slices.Contains(c.Entities, d.Key) {
 				vals[d.Key] = Bytes{}
 			}
@@ -419,6 +449,9 @@ func intPointList(r *Runtime, c intConfig, includeMissing bool) []intPoint {
 	if has("devices") && sample.Valid && sample.Clients {
 		n := 0
 		for _, d := range r.Devices() {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 			if !d.Archived && d.State == "online" {
 				n++
 			}
@@ -429,7 +462,10 @@ func intPointList(r *Runtime, c intConfig, includeMissing bool) []intPoint {
 		add("online_devices", "", "", "", false)
 	}
 	if has("system") && r.status != nil {
-		st := r.Status()
+		st, err := intStorageStatus(ctx, r)
+		if err != nil {
+			return nil, err
+		}
 		add("storage_bytes", "", strconv.FormatInt(st.DiskBytes, 10), "B", false)
 		add("storage_limit_bytes", "", strconv.FormatInt(st.DiskLimit, 10), "B", false)
 	}
@@ -445,7 +481,10 @@ func intPointList(r *Runtime, c intConfig, includeMissing bool) []intPoint {
 			add(f[1], "", "", f[2], f[2] == "bool")
 		}
 	}
-	return out
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 func intProm(points []intPoint) string {
 	var b strings.Builder
