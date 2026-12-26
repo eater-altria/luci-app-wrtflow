@@ -83,3 +83,5 @@ LuCI 经 ubus 回退读取时，保留 request 输入和 response 字符串。�
 - `quality.summary` 的实时目标区分显式 IPv4、IPv6 和未知族。不同端点的记录不得因重用显示 ID 而聚合。接口变化、已确认外部地址变化、PPPoE 拨号和普通重连分别标记。可选 `publicip` 探测只接受用户指定的 HTTPS 纯文本 IP 端点，发送最少信息，地址不明时不推断。`quality.publicIPChanged` 和 `quality.pppoeRedials` 分别表示确认的公网地址变化和近一小时确认的 PPPoE 重拨次数。保留 `wan.ip`、`wan.redial` 的原接口级语义。告警可独立选择公网变更和 PPPoE 重拨，小时增幅评估可读最近基线及测量覆盖。
 - `web/lib.js` 的 `units` 跟随字节单位偏好切换，`bitrateUnits` 始终十进制。图表可按 `units[1]` 是否为 `KiB` 区分进制。`stamp(t,'display')` 是用户选定的日期和时分秒，`export`、`input` 保留稳定的传输格式。自然周从浏览器当地周一零点开始，自然月从一日零点开始，截止到实际已过时间。保留滚动 7、30 天。分组排行展开成员、选择设备进入原详情，避免把组名写进 URL。
 - 旧数据缺少新证据时显示未知。未配置任何新功能时，现有配置须可原样加载。新增目标、规则和历史需按[回退指南](MIGRATION.md)保留升级前的私有状态，禁止向旧解析器盲目覆盖。
+
+`analytics.report.groups[].deviceIndexes` 按同一份报告的 `devices` 数组提供从零开始的下标。设备目录未知、索引重复或越界时不拼接其他时刻的数据。旧版未返回成员索引时，分组排行仍可查，展开成员显示不可用。
