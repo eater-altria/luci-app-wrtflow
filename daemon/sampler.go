@@ -216,6 +216,19 @@ func (o *Observation) issue(code, msg, advice string) {
 	o.Telemetry.Issues = append(o.Telemetry.Issues, Issue{"warning", code, msg, advice})
 }
 
+// Retry only when a new netifd snapshot can help. Partial also reports
+// unrelated conditions such as offload warnings and service coverage.
+func needsTopologyRefresh(issues []Issue) bool {
+	for _, issue := range issues {
+		switch issue.Code {
+		case "wan_unknown", "wan_down", "lan_down", "no_prefix", "no_wan", "no_lan",
+			"link_down", "wan_overlap", "wan_conflict", "lan_link", "counter_reset":
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Sampler) refresh(ctx context.Context, c trafficConfig, now time.Time) {
 	s.nextNetwork = now.Add(30 * time.Second)
 	var doc struct {
@@ -503,8 +516,11 @@ func (s *Sampler) observeContext(ctx context.Context, now int64) (out Observatio
 	}
 
 	wan, lan, epoch := s.interfaces(&o, lans, wans, links)
-	if len(wan) == 0 || len(lan) == 0 || o.Telemetry.Partial && !s.offload && !s.software {
-		s.nextNetwork = clock.Add(5 * time.Second)
+	if len(wan) == 0 || len(lan) == 0 || needsTopologyRefresh(o.Telemetry.Issues) {
+		// A one-second sampling cadence must not keep pushing the retry out.
+		if retry := clock.Add(5 * time.Second); retry.Before(s.nextNetwork) {
+			s.nextNetwork = retry
+		}
 	}
 	s.prev = now
 	excluded := func(n Network) bool { return slices.Contains(c.Exclude, n.L3) || slices.Contains(c.Exclude, n.Device) }
