@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -203,8 +204,9 @@ func (g *gateway) reply(c net.Conn, write bool) {
 	}
 	end := time.Now().Add(ttl)
 	c.SetDeadline(end)
-	var raw json.RawMessage
-	if json.NewDecoder(io.LimitReader(c, maxRequest+1)).Decode(&raw) != nil || len(raw) > maxRequest {
+	// Exactly one complete newline-delimited frame per connection.
+	raw, err := bufio.NewReader(io.LimitReader(c, maxRequest+1)).ReadBytes('\n')
+	if err != nil || !json.Valid(raw) {
 		_, _ = io.WriteString(c, "{\"version\":1,\"error\":\"invalid_arguments\"}\n")
 		return
 	}
@@ -235,7 +237,8 @@ func (g *gateway) accept(l net.Listener, write bool, n int) {
 }
 
 func rpcExchange(path string, payload []byte) ([]byte, error) {
-	if len(payload) > maxRequest || !json.Valid(payload) {
+	var frame bytes.Buffer
+	if len(payload) > maxRequest || json.Compact(&frame, payload) != nil {
 		return nil, errInvalid
 	}
 	c, err := net.DialTimeout("unix", path, time.Second)
@@ -248,7 +251,7 @@ func rpcExchange(path string, payload []byte) ([]byte, error) {
 		deadline = 15 * time.Second
 	}
 	c.SetDeadline(time.Now().Add(deadline))
-	if _, err = c.Write(append(payload, '\n')); err != nil {
+	if _, err = c.Write(append(frame.Bytes(), '\n')); err != nil {
 		return nil, err
 	}
 	buf, err := io.ReadAll(io.LimitReader(c, maxResponse+2))
@@ -273,9 +276,9 @@ func rpcPlugin(args []string, input io.Reader, output io.Writer) error {
 		Request string `json:"request"`
 		Session string `json:"ubus_rpc_session"`
 	}
-	d := json.NewDecoder(io.LimitReader(input, 2*maxRequest+1024))
-	d.DisallowUnknownFields()
-	if d.Decode(&params) != nil {
+	const maxEnvelope = 2*maxRequest + 1024
+	body, inputErr := io.ReadAll(io.LimitReader(input, maxEnvelope+1))
+	if inputErr != nil || len(body) > maxEnvelope || decodeArgs(body, &params) != nil {
 		return errInvalid
 	}
 	if params.Version == 0 {

@@ -115,3 +115,28 @@ func TestRPCSignature(t *testing.T) {
 		t.Fatal("unregistered rpcd method")
 	}
 }
+
+func TestGatewayRejectsTrailingFrames(t *testing.T) {
+	g := testGateway(t)
+	called := false
+	g.r.modules["test"] = Module{Write: func(ctx context.Context, r *Runtime, op string, args json.RawMessage) (any, error) {
+		called = true
+		return 42, nil
+	}}
+	a, b := net.Pipe()
+	go g.reply(a, true)
+	b.SetDeadline(time.Now().Add(time.Second))
+	if _, err := io.WriteString(b, "{\"version\":1,\"method\":\"test.change\"} {}\n"); err != nil {
+		t.Fatal(err)
+	}
+	reply, err := io.ReadAll(b)
+	b.Close()
+	if err != nil || called || !strings.Contains(string(reply), "invalid_arguments") {
+		t.Errorf("bad frame executed %v %s", err, reply)
+	}
+	for _, text := range []string{"{} {}", "{}" + strings.Repeat(" ", maxRequest*3)} {
+		if err := rpcPlugin([]string{"call", "manage"}, strings.NewReader(text), io.Discard); !errors.Is(err, errInvalid) {
+			t.Error("rpc stdin accepted trailing input")
+		}
+	}
+}

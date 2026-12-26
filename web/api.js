@@ -13,7 +13,7 @@ async function exchange(path, payload, signal, token) {
     const options = {
       credentials: 'same-origin',
       mode: 'same-origin',
-      redirect: 'error',
+      redirect: 'manual',
       cache: 'no-store',
       signal: controller.signal
     }
@@ -24,7 +24,8 @@ async function exchange(path, payload, signal, token) {
       options.body = body
     }
     const response = await fetch(endpoint(path), options)
-    if (response.redirected || response.status === 401) throw new Error('session')
+    if (response.type === 'opaqueredirect' || response.redirected || response.status === 401)
+      throw new Error('session')
     if (!response.headers.get('content-type')?.includes('application/json'))
       throw new Error(response.status === 403 ? 'session' : 'unavailable')
     const result = await response.json()
