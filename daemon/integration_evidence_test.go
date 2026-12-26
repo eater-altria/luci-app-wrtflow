@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -32,6 +33,23 @@ func checkEvidencePoint(t *testing.T, r *Runtime, s *intService, group, name, wa
 		}
 	} else if topics[state+"/availability"] != "online" || topics[state] != want {
 		t.Errorf("missing value %s", want)
+	} else {
+		var metrics []struct {
+			Name  string
+			Value json.Number
+		}
+		if err := json.Unmarshal([]byte(summary), &metrics); err != nil {
+			t.Fatal(err)
+		}
+		found := 0
+		for _, m := range metrics {
+			if m.Name == name && m.Value.String() == want {
+				found++
+			}
+		}
+		if found != 1 {
+			t.Errorf("MQTT aggregate missing %s=%s: %s", name, want, summary)
+		}
 	}
 }
 
@@ -69,7 +87,8 @@ func TestIntegrationConnectionEvidence(t *testing.T) {
 		{"[" + good + "]", 1, false}, {"[null]", 0, true}, {"[null," + good + ",false,{}]", 1, true},
 		{`[{"download":1}]`, 0, true}, {`[{"download":null,"upload":0}]`, 0, true},
 		{`[{"download":1,"upload":0,"upload":2}]`, 0, true},
-		{"null", 0, true}, {"[]", 0, false}, {`[{"download":0,"upload":0}]`, 1, false}, {"[" + good + "]", 1, false},
+		// A nil collection is a known zero, unlike the invalid [null] record above.
+		{"null", 0, false}, {"[]", 0, false}, {`[{"download":0,"upload":0}]`, 1, false}, {"[" + good + "]", 1, false},
 	} {
 		t.Run(fmt.Sprint(i), func(t *testing.T) {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {

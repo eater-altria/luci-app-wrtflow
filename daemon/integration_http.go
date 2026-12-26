@@ -205,6 +205,11 @@ func intCollection(reader io.Reader, key string, limit int, visit func(string, j
 		if e != nil {
 			return invalid()
 		}
+		// Mihomo may encode an idle connection list as null. Continue
+		// parsing the object to reject duplicate keys and malformed tails.
+		if key == "connections" && start == nil {
+			continue
+		}
 		object := key == "proxies"
 		if object && start != json.Delim('{') || !object && start != json.Delim('[') {
 			return "invalid"
