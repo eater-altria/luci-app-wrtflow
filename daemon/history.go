@@ -223,7 +223,7 @@ type History struct {
 	live                               bool
 	tiers                              [][]Frame
 	entities                           map[string]Entity
-	deviceRefs                         map[string]int // transient, only allocated on admission pressure
+	deviceRefs                         map[string]int // transient, built on first expiry or admission pressure
 	peaks                              map[int64][]peakRate
 	readings, readingLimit, frameLimit int
 	retention                          int64
@@ -444,8 +444,9 @@ func (h *History) trim(now int64) {
 	}
 }
 
-// Loading may still append to the first rollup. Finish it before clipping.
-func (h *History) reduce(cut int64) {
+// Retire whole frames before deciding whether a physical column is still
+// referenced. Partial frames keep their references until the last byte expires.
+func (h *History) expireFrames(cut int64) int {
 	for len(h.reserve) > 0 && h.reserve[0].End <= max(h.durable.Load(), cut) {
 		h.dropReserve()
 	}
@@ -456,6 +457,12 @@ func (h *History) reduce(cut int64) {
 		}
 		n += len(h.tiers[t])
 	}
+	return n
+}
+
+// Loading may still append to the first rollup. Finish it before clipping.
+func (h *History) reduce(cut int64) {
+	n := h.expireFrames(cut)
 	for h.readings > h.readingLimit || n > h.frameLimit {
 		h.limited = true
 		// Try coarsening before eviction. Even a lone frame can join a previous bucket.

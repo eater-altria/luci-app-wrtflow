@@ -741,8 +741,8 @@ func (o *Observation) clients(deltas map[Pair]Bytes, fresh map[Pair]int64, hints
 func (h *History) record(o Observation) bool { _, ok := h.recordTraffic(o); return ok }
 
 // Build the historical index once on demand, including the checkpoint
-// reserve. Protect every incoming measurement regardless of input order.
-func (h *History) discoveryVictims(o Observation) []string {
+// reserve. Subsequent inserts, promotions and removals maintain it incrementally.
+func (h *History) ensureDeviceRefs() {
 	if h.deviceRefs == nil {
 		h.deviceRefs = make(map[string]int)
 		for _, tier := range h.orderedTiers() {
@@ -751,6 +751,11 @@ func (h *History) discoveryVictims(o Observation) []string {
 			}
 		}
 	}
+}
+
+// Protect every incoming measurement regardless of input order.
+func (h *History) discoveryVictims(o Observation) []string {
+	h.ensureDeviceRefs()
 	incoming := make(map[string]bool, len(o.Values))
 	for _, v := range o.Values {
 		incoming[v.Key] = true
@@ -786,17 +791,28 @@ func (h *History) recordTraffic(o Observation) (Observation, bool) {
 		o.issue("frame_gap", "采样区间异常，本段已留空", "检查系统时间与采样延迟。")
 		return o, false
 	}
+	cut := o.End - h.retention
+	expired := false
 	for k, e := range h.entities {
 		if e.Role == "device" {
 			e.Present = o.End-e.Seen <= 300
 		} else {
 			e.Present = false
 		}
-		if e.Seen < o.End-h.retention && !e.Present {
-			delete(h.entities, k)
-		} else {
-			h.entities[k] = e
+		if e.Seen < cut && !e.Present {
+			// Seen can precede the end of a sparse rollup. Its First still
+			// determines the denominator when trimming the retained tail.
+			if strings.HasPrefix(k, "d:") && !expired {
+				h.expireFrames(cut)
+				h.ensureDeviceRefs()
+				expired = true
+			}
+			if h.deviceRefs[k] == 0 {
+				delete(h.entities, k)
+				continue
+			}
 		}
+		h.entities[k] = e
 	}
 	values := make([]Value, 0, len(o.Values))
 	refused := false
