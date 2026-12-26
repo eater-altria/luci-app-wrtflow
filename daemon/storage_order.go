@@ -1,6 +1,9 @@
 package main
 
-import "slices"
+import (
+	"errors"
+	"slices"
+)
 
 // Rows sharing this exact set of source files disappear together when
 // compacted inputs are unlinked. Never aggregate across changes in this set.
@@ -108,13 +111,39 @@ func validateInventory(files []segment, read func(segment) (storedArchive, error
 // Single-file days and disjoint hours cannot have cross-file conflicts.
 // Only open overlapping ranges before maintenance or final installation.
 func validateOverlaps(files []segment) error {
+	return checkOverlaps(files, readArchive)
+}
+
+// Live preflight may quarantine repeatably damaged files. Re-plan from
+// disk after a move, including quota and the remaining overlap topology.
+// Restore staging and backup verification always use the strict reader.
+func (s *Store) liveOverlaps(files []segment) ([]segment, error) {
+	moved := false
+	err := checkOverlaps(files, func(f segment) (storedArchive, error) {
+		a, e := s.readLive(f)
+		if errors.Is(e, errQuarantined) {
+			moved = true
+		}
+		return a, e
+	})
+	if err != nil || !moved {
+		return files, err
+	}
+	files, err = s.files()
+	if err != nil {
+		return nil, err
+	}
+	return files, validateOverlaps(files)
+}
+
+func checkOverlaps(files []segment, read func(segment) (storedArchive, error)) error {
 	for len(files) > 0 {
 		group := dayGroup(files)
 		files = files[len(group):]
 		for i := 1; i < len(group); i++ {
 			prev := group[i-1]
 			if group[i].start < prev.start+prev.width {
-				if err := validateSources(group, nil); err != nil {
+				if err := validateInventory(group, read); err != nil {
 					return err
 				}
 				break

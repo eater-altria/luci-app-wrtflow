@@ -48,6 +48,9 @@ type migrationProof struct {
 	Committed  bool   `json:"committed"`
 	Generation uint64 `json:"generation,omitempty"`
 	Empty      bool   `json:"empty,omitempty"`
+	Isolation  string `json:"isolation,omitempty"`
+	Segment    string `json:"segment,omitempty"`
+	Evidence   string `json:"evidence,omitempty"`
 }
 
 func migrationHash(data []byte) string { return fmt.Sprintf("%x", sha256.Sum256(data)) }
@@ -168,6 +171,11 @@ func readMigrationProof(path string) (migrationProof, error) {
 	if err != nil || decodeArgs(b, &p) != nil || !validMigrationHash(p.ID) || (p.Committed || p.Receipt != "") && !validMigrationHash(p.Receipt) {
 		return p, errMigrationReceipt
 	}
+	if p.Isolation != "" || p.Segment != "" || p.Evidence != "" {
+		if !p.Committed || p.Empty || p.Generation == 0 || !isolationName.MatchString(p.Isolation) || !segmentName.MatchString(p.Segment) || !validMigrationHash(p.Evidence) {
+			return p, errMigrationReceipt
+		}
+	}
 	return p, nil
 }
 func (p migrationProof) save(path string) error {
@@ -187,9 +195,22 @@ type migrationState struct {
 
 func (s *Store) setMigrationEmpty(empty bool) error {
 	state := s.migration
-	if state == nil || state.proof.Generation != 0 && state.proof.Empty == empty {
+	if state == nil {
 		return nil
 	}
+	if state.proof.Isolation != "" {
+		return errMigrationReceipt
+	}
+	if state.proof.Generation != 0 && state.proof.Empty == empty {
+		return nil
+	}
+	next := state.proof
+	next.Empty = empty
+	return s.advanceProof(next)
+}
+
+func (s *Store) advanceProof(next migrationProof) error {
+	state := s.migration
 	if err := s.check(); err != nil {
 		return err
 	}
@@ -197,9 +218,7 @@ func (s *Store) setMigrationEmpty(empty bool) error {
 	if err != nil || !current.Committed || state.proof.Generation == ^uint64(0) {
 		return errMigrationReceipt
 	}
-	next := state.proof
 	next.Generation++
-	next.Empty = empty
 	switch current {
 	case next:
 		// A previous private rename succeeded before parent sync failed.
@@ -362,6 +381,7 @@ func (d *diskWorker) prepareMigration() error {
 	}
 	// Once committed the active history evolves independently through saves,
 	// compaction and restores. Only a pending publication must match exactly.
+	validate := proof.Committed
 	if !proof.Committed {
 		actual, e := legacyStamp(current)
 		if e != nil || actual != origin.Seed {
@@ -380,12 +400,26 @@ func (d *diskWorker) prepareMigration() error {
 		if err = proof.save(proofPath); err != nil {
 			return err
 		}
-		if damaged {
-			if e = next.validateActive(current); e != nil {
-				return fmt.Errorf("migration_active: %w", e)
-			}
+		validate = damaged
+	}
+	next.migration = &migrationState{proofPath, proof}
+	if proof.Isolation != "" {
+		if err = next.resumeIsolation(); err != nil {
+			return err
 		}
-	} else if _, e := os.Lstat(filepath.Join(active, journal)); os.IsNotExist(e) {
+		current, err = next.files()
+		if err != nil {
+			return err
+		}
+		proof = next.migration.proof
+	}
+	// Revoke any previous empty permission before validation can isolate files.
+	if len(current) > 0 {
+		if err = next.setMigrationEmpty(false); err != nil {
+			return err
+		}
+	}
+	if _, e := os.Lstat(filepath.Join(active, journal)); os.IsNotExist(e) {
 		if len(current) == 0 {
 			if proof.Generation == 0 {
 				return errLegacyEmpty
@@ -394,27 +428,13 @@ func (d *diskWorker) prepareMigration() error {
 				return errMigrationReceipt
 			}
 		}
-		if e = next.validateActive(current); e != nil {
-			return fmt.Errorf("migration_active: %w", e)
+		if validate {
+			if e = next.validateActive(current); e != nil {
+				return fmt.Errorf("migration_active: %w", e)
+			}
 		}
 	} else if e != nil {
 		return e
-	}
-	// Upgrade old committed proofs without authorizing an unexpected empty directory.
-	// A pending restore can still fail preflight. Keep a legacy empty
-	// proof unchanged until install has validated the recovery transaction.
-	if proof.Generation == 0 && len(current) > 0 {
-		proof.Generation = 1
-		proof.Empty = false
-		if err = proof.save(proofPath); err != nil {
-			return err
-		}
-	}
-	next.migration = &migrationState{proofPath, proof}
-	if len(current) > 0 {
-		if err = next.setMigrationEmpty(false); err != nil {
-			return err
-		}
 	}
 	stamp, err := legacyStamp(files)
 	if err != nil {

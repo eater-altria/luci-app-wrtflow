@@ -253,6 +253,9 @@ func (s *Store) load(h *History, now int64) error {
 	if err := s.check(); err != nil {
 		return err
 	}
+	if err := s.resumeIsolation(); err != nil {
+		return err
+	}
 	if err := s.cleanPending(false); err != nil {
 		return err
 	}
@@ -296,11 +299,20 @@ func (s *Store) load(h *History, now int64) error {
 	h.replayEnd.Store(0)
 	h.shardEnd.Store(0)
 	h.uncertain.Store(0)
-	emit := func(a storedArchive, r Frame, _ rowSources) error {
+	emit := func(a storedArchive, r Frame, src rowSources) error {
 		if r.Start < h.last() {
 			return errDailyConflict
 		}
-		if r.End > now || r.End <= lower {
+		// A fully expired source can disappear at any point during quota
+		// retirement. Keep it for conflict checks, never as the denominator
+		// for a surviving shard. A verified daily row remains authoritative.
+		width := int64(day)
+		if src.hour != "" {
+			width = hour
+		} else if src.shard != "" {
+			width = shardWidth
+		}
+		if r.End > now || r.End <= lower || r.Start/width*width+width <= cut {
 			return nil
 		}
 		if r.End > cut {
@@ -413,7 +425,7 @@ func (s *Store) write(h *History, start, width int64) error {
 			old, err := s.readLive(segment{path, start, width, 0})
 			if errors.Is(err, errQuarantined) {
 				// Reconstitute an unsharded hour from the retained live rows when possible.
-				if width == hour {
+				if s.rebuild != nil && s.rebuild.path == path {
 					from = start
 				}
 			} else if err != nil {
@@ -584,6 +596,11 @@ func (s *Store) prune(h *History, now int64, compact bool) error {
 	if err != nil {
 		return err
 	}
+	return s.pruneFiles(h, now, compact, files)
+}
+
+func (s *Store) pruneFiles(h *History, now int64, compact bool, files []segment) error {
+	var err error
 	files, err = s.discard(files, now-h.retention, false)
 	if err != nil {
 		return err
@@ -657,6 +674,20 @@ func (s *Store) discard(files []segment, cut int64, quota bool) ([]segment, erro
 	// Plan against the original inventory before unlinking anything.
 	// The daily file sorts first. While it remains, its older inputs may
 	// still be needed to verify a row straddling the retention cutoff.
+	needsCheck := quota && s.usage > s.limit
+	for _, f := range files {
+		if needsCheck || f.start >= cut {
+			break
+		}
+		needsCheck = f.start+f.width <= cut
+	}
+	if needsCheck {
+		var err error
+		files, err = s.liveOverlaps(files)
+		if err != nil {
+			return nil, err
+		}
+	}
 	remaining := s.usage
 	var remove []bool
 	for off := 0; off < len(files) && (files[off].start < cut || quota && remaining > s.limit); {
@@ -677,16 +708,11 @@ func (s *Store) discard(files []segment, cut int64, quota bool) ([]segment, erro
 				removing = true
 			}
 		}
-		if removing {
-			if err := validateOverlaps(group); err != nil {
+		if removing && daily && len(group) > 1 {
+			// Once the day is retired, all intermediate suffixes of
+			// the sorted hour/shard stream must be independently valid.
+			if err := validateOverlaps(group[1:]); err != nil {
 				return nil, err
-			}
-			if daily && len(group) > 1 {
-				// Once the day is retired, all intermediate suffixes of
-				// the sorted hour/shard stream must be independently valid.
-				if err := validateOverlaps(group[1:]); err != nil {
-					return nil, err
-				}
 			}
 		}
 		off += len(group)
@@ -810,22 +836,24 @@ func (s *Store) save(h *History, now int64, compact bool) error {
 	if _, err := os.Lstat(filepath.Join(s.dir, journal)); !os.IsNotExist(err) {
 		return errors.New("restore pending")
 	}
+	if err := s.resumeIsolation(); err != nil {
+		return err
+	}
 	if err := s.confirmRename(h); err != nil {
 		return err
 	}
 	// Validate independent sources before maintenance can remove even an
 	// expired file. The ordinary single-file checkpoint stays on its fast path.
-	if compact {
-		inventory, err := s.files()
-		if err != nil {
-			return err
-		}
-		if err = validateOverlaps(inventory); err != nil {
-			return err
-		}
+	files, err := s.files()
+	if err != nil {
+		return err
+	}
+	files, err = s.liveOverlaps(files)
+	if err != nil {
+		return err
 	}
 	if h.last() <= s.saved && s.replay == nil {
-		if err := s.prune(h, now, compact); err != nil || s.rebuild == nil {
+		if err := s.pruneFiles(h, now, compact, files); err != nil || s.rebuild == nil {
 			return err
 		}
 		// The earliest-row scan may itself have quarantined the live hour.
@@ -838,10 +866,6 @@ func (s *Store) save(h *History, now int64, compact bool) error {
 			return err
 		}
 		return s.prune(h, now, false)
-	}
-	files, err := s.files()
-	if err != nil {
-		return err
 	}
 	files, err = s.discard(files, now-h.retention, false)
 	if err != nil {
@@ -1234,20 +1258,31 @@ func (s *Store) readLive(f segment) (storedArchive, error) {
 	if e != nil {
 		return storedArchive{}, e
 	}
+	if e = s.beginIsolation(f, dir, before); e != nil {
+		if s.migration == nil || s.migration.proof.Isolation == "" {
+			_ = os.Remove(dir)
+		}
+		return storedArchive{}, e
+	}
 	current, e := os.Lstat(f.path)
 	if e != nil || !os.SameFile(current, before) || current.Size() != before.Size() || !current.ModTime().Equal(before.ModTime()) {
-		_ = os.Remove(dir)
+		if s.migration == nil || s.migration.proof.Isolation == "" {
+			_ = os.Remove(dir)
+		}
 		return storedArchive{}, errors.New("segment changed during validation")
 	}
 	if e = os.Rename(f.path, filepath.Join(dir, filepath.Base(f.path))); e != nil {
-		_ = os.Remove(dir)
+		if s.migration == nil || s.migration.proof.Isolation == "" {
+			_ = os.Remove(dir)
+		}
 		return storedArchive{}, e
 	}
 	s.damaged = true
 	if f.width == hour && f.start < s.saved && s.saved <= f.start+hour {
 		// A sharded hour has an independent prefix. Do not replay
 		// samples already held in sibling files into that prefix.
-		split := false
+		_, dailyErr := os.Lstat(filepath.Join(s.dir, fileName(f.start/day*day, day)))
+		split := !os.IsNotExist(dailyErr)
 		for t := f.start; t < f.start+hour; t += shardWidth {
 			if _, err := os.Lstat(filepath.Join(s.dir, fileName(t, shardWidth))); !os.IsNotExist(err) {
 				split = true
@@ -1260,6 +1295,12 @@ func (s *Store) readLive(f segment) (storedArchive, error) {
 	}
 	s.usage = max(0, s.usage-f.bytes)
 	logErr("archive "+filepath.Base(f.path), err)
+	if s.migration != nil && s.migration.proof.Isolation != "" {
+		if e = s.resumeIsolation(); e != nil {
+			return storedArchive{}, e
+		}
+		return storedArchive{}, errQuarantined
+	}
 	if e = syncDirectory(dir); e != nil {
 		return storedArchive{}, e
 	}
