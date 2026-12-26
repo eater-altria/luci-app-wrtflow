@@ -323,15 +323,69 @@ test('heatmaps keep civil weeks, keyboard navigation and the report range', asyn
     assert.match(await page.innerText('.an-point'), /无采样/)
     assert.equal(await page.evaluate(() => reads[0].from === reads.at(-1).from), true)
   })
+  await t.test('cross-block navigation and resize keep the selected cell visible', async () => {
+    await page.setViewportSize({ width: 320, height: 800 })
+    await page.click('[data-span="year"]')
+    await page.selectOption('.an-calendar select', { label: '2023-12' })
+    assert.equal(await page.getAttribute(':focus', 'data-date'), '2023-12-01')
+    await page.locator('[data-hour="28"]').press('ArrowRight')
+    assert.equal(await page.getAttribute(':focus', 'data-hour'), '29')
+    await page.selectOption('.an-hours select', '23')
+    assert.equal(await page.getAttribute(':focus', 'data-hour'), '47')
+    await page.keyboard.press('ArrowRight')
+    assert.equal(await page.getAttribute(':focus', 'data-hour'), '47')
+    for (const width of [1440, 320]) {
+      await page.setViewportSize({ width, height: 800 })
+      await page.evaluate(
+        () => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+      )
+      assert.equal(await page.getAttribute(':focus', 'data-hour'), '47')
+      assert.equal(
+        await page.evaluate(() => {
+          const b = document.activeElement.getBoundingClientRect()
+          return document.elementFromPoint(b.x + b.width / 2, b.y + b.height / 2) === document.activeElement
+        }),
+        true
+      )
+    }
+  })
   await t.test('responsive viewport and focus', async () => {
     await page.addScriptTag({ path: fileURLToPath(import.meta.resolve('axe-core/axe.min.js')) })
     await page.emulateMedia({ reducedMotion: 'reduce' })
     await page.click('[data-span="year"]')
     await page.waitForSelector('[data-date="2023-12-31"]')
-    for (const width of [320, 375, 768, 1280, 1920])
+    for (const width of [320, 375, 390, 430, 768, 769, 899, 900, 1024, 1280, 1440, 1920])
       for (const colorScheme of ['light', 'dark']) {
         await page.setViewportSize({ width, height: 900 })
         await page.emulateMedia({ colorScheme })
+        for (const span of ['current', '30', 'year']) {
+          await page.click('[data-span="' + span + '"]')
+          await page.waitForFunction(
+            (n) => document.querySelectorAll('[data-date]').length === n,
+            { current: 1, 30: 30, year: 365 }[span]
+          )
+          await page.evaluate(
+            () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))
+          )
+          const bad = await page.evaluate(() => {
+            const grid = document.querySelector('.an-heat').getBoundingClientRect()
+            return Array.from(document.querySelectorAll('.an-heat :is(button,span,select,output,.an-grid)'))
+              .flatMap((e) => {
+                const b = e.getBoundingClientRect()
+                return b.width &&
+                  (b.left < 0 ||
+                    b.right > innerWidth ||
+                    b.left < grid.left - 0.5 ||
+                    b.right > grid.right + 0.5 ||
+                    e.scrollWidth > e.clientWidth + 1 ||
+                    (innerWidth <= 768 && e.matches('button') && (b.width < 44 || b.height < 44)))
+                  ? [[e.className, e.dataset.cell, b.left, b.right]]
+                  : []
+              })
+              .slice(0, 2)
+          })
+          assert.deepEqual(bad, [], width + ' ' + colorScheme + ' ' + span + ' ' + JSON.stringify(bad))
+        }
         assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), width)
         await page.locator('[data-date]').first().press('End')
         assert.equal(await page.getAttribute(':focus', 'data-date'), '2023-12-31')

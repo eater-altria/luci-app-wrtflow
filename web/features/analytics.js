@@ -162,31 +162,19 @@ function drawHeat(root, p, key) {
     const previous = root.querySelector('.' + section.className)
     const old = previous?.querySelector('[tabindex="0"]')
     const restore = old && old === document.activeElement
-    const scroll = previous?.querySelector('.an-grid')?.scrollLeft || 0
+    const restoreJump = previous?.querySelector('select') === document.activeElement
     const title = daily ? '流量日历' : '周小时累计'
     const levels = [0, 1, 2, 3, 4].map((i) => '<i data-level="' + i + '"></i>').join('')
     section.innerHTML = `<div class="an-flex"><h3>${title}</h3><span class="an-scale">${high ? '0 B ' + levels + ' ' + format(high) : ''}</span></div><output></output><div class="an-grid" role="group" aria-label="${title}" tabindex="-1"></div>`
     const grid = section.querySelector('.an-grid')
     const output = section.querySelector('output')
-    function place(node, x, y, text) {
-      node.style.gridArea = y + 2 + ' / ' + (x + 2)
-      node.textContent = text
-      grid.append(node)
-    }
-    week.forEach((name, y) => place(document.createElement('span'), -1, y, name))
-    let selected, lastMonth, lastColumn
+    let selected
     const buttons = cells.map((c, i) => {
       const x = daily ? Math.floor((i + offset) / 7) : i % 24
       const y = daily ? (i + offset) % 7 : Math.floor(i / 24)
       const date = dates[i]
       const hour = String(x).padStart(2, '0')
       const name = daily ? date + ' ' + week[y] : week[y] + ' ' + hour + ' 时'
-      const month = daily ? date.slice(0, 7) : null
-      if (daily ? month !== lastMonth && x !== lastColumn : y === 0) {
-        place(document.createElement('span'), x, -1, daily ? +date.slice(5, 7) + '月' : hour)
-        lastMonth = month
-        lastColumn = x
-      }
       const b = document.createElement('button')
       b.type = 'button'
       b.tabIndex = -1
@@ -203,7 +191,8 @@ function drawHeat(root, p, key) {
         (c?.covered ? format(n) + ' · 已采集 ' + duration(c.covered) : '无采样')
       b.dataset.cell = b.title = info
       b.setAttribute('aria-label', daily ? +date.slice(-2) + ' 日 · ' + info : info)
-      place(b, x, y, daily ? String(+date.slice(-2)) : c?.covered ? (n ? '' : '0') : '–')
+      b.textContent = daily ? String(+date.slice(-2)) : c?.covered ? (n ? '' : '0') : '–'
+      grid.append(b)
       b.onfocus = b.onclick = () => choose(b)
       b.onkeydown = (e) => {
         const next = {
@@ -227,15 +216,22 @@ function drawHeat(root, p, key) {
       b.tabIndex = 0
       output.textContent = b.dataset.cell
     }
-    if (daily && dates.length > 45) {
+    if (!daily || dates.length > 45) {
       const jump = document.createElement('select')
-      jump.setAttribute('aria-label', '跳至月份')
-      jump.add(new Option('跳至月份', ''))
-      dates.forEach((date, i) => {
-        if (!i || date.endsWith('-01')) jump.add(new Option(date.slice(0, 7), String(i)))
-      })
+      const label = daily ? '跳至月份' : '跳至小时'
+      jump.setAttribute('aria-label', label)
+      jump.add(new Option(label, ''))
+      if (!daily) {
+        for (let h = 0; h < 24; h++) jump.add(new Option(String(h).padStart(2, '0') + ' 时', String(h)))
+      } else
+        dates.forEach((date, i) => {
+          if (!i || date.endsWith('-01')) jump.add(new Option(date.slice(0, 7), String(i)))
+        })
       jump.onchange = () => {
-        if (jump.value !== '') buttons[+jump.value].focus()
+        if (jump.value !== '') {
+          const row = daily ? 0 : Math.floor(Number(selected.dataset.hour) / 24)
+          buttons[row * 24 + Number(jump.value)].focus()
+        }
         jump.value = ''
       }
       section.firstElementChild.append(jump)
@@ -243,12 +239,66 @@ function drawHeat(root, p, key) {
     choose(selected || buttons[0])
     if (previous) previous.replaceWith(section)
     else root.append(section)
-    grid.scrollLeft = scroll
+    // Reposition existing buttons so resizing never discards keyboard focus.
+    let columns
+    function layout() {
+      const style = getComputedStyle(grid)
+      const gap = parseFloat(style.columnGap)
+      const available = grid.clientWidth - parseFloat(style.paddingRight) - 3 * parseFloat(style.fontSize)
+      const capacity = Math.max(
+        1,
+        Math.floor(available / (parseFloat(style.getPropertyValue('--cell')) + gap))
+      )
+      const count = daily
+        ? Math.min(capacity, Math.ceil((dates.length + offset) / 7))
+        : [24, 12, 8, 6, 4, 3, 2, 1].find((n) => n <= capacity)
+      if (columns === count) return false
+      columns = count
+      grid.querySelectorAll('span').forEach((e) => e.remove())
+      function axis(text, row, col) {
+        const label = document.createElement('span')
+        label.textContent = text
+        label.style.gridArea = row + ' / ' + col
+        grid.append(label)
+      }
+      let lastX = -1,
+        lastMonth
+      buttons.forEach((b, i) => {
+        const x = daily ? Math.floor((i + offset) / 7) : i % 24
+        const y = daily ? (i + offset) % 7 : Math.floor(i / 24)
+        const col = 2 + (x % columns)
+        const row = 1 + 8 * Math.floor(x / columns)
+        b.style.gridArea = row + y + 1 + ' / ' + col
+        if (daily ? x === lastX : y !== 0) return
+        lastX = x
+        if (col === 2) week.forEach((name, n) => axis(name, row + n + 1, 1))
+        if (!daily) axis(String(x).padStart(2, '0'), row, col)
+        else {
+          const month = dates[i].slice(5, 7)
+          if (col === 2 || month !== lastMonth) axis(Number(month) + '月', row, col)
+          lastMonth = month
+        }
+      })
+      return true
+    }
+    layout()
     if (restore) selected.focus({ preventScroll: true })
+    if (restoreJump) section.querySelector('select')?.focus({ preventScroll: true })
+    return layout
   }
   if (!root.querySelector('.an-calendar')) root.replaceChildren()
-  matrix(true)
-  matrix(false)
+  const calendar = matrix(true),
+    hours = matrix(false)
+  const observer = new ResizeObserver(() => {
+    const movedCalendar = calendar()
+    const movedHours = hours()
+    const focused = document.activeElement
+    if ((movedCalendar || movedHours) && root.contains(focused) && focused.matches('[data-cell]')) {
+      focused.scrollIntoView({ block: 'nearest' })
+    }
+  })
+  observer.observe(root)
+  return () => observer.disconnect()
 }
 export function mount(root, ctx) {
   const zone = Intl.DateTimeFormat().resolvedOptions().timeZone || ctx.zone
@@ -457,7 +507,8 @@ export function mount(root, ctx) {
   }
   const year = el('.an-year'),
     heatRoot = el('.an-heat')
-  let heatData,
+  let stopLayout,
+    heatData,
     heatID = 0,
     span = 'current',
     heatDay
@@ -470,7 +521,8 @@ export function mount(root, ctx) {
       zone +
       (c.resolution > 3600 ? ' · 源帧最长 ' + duration(c.resolution) + '，跨格流量为估算。' : '') +
       (c.covered ? '' : ' · 所选区间无 WAN 采样')
-    drawHeat(heatRoot, heatData, el('.an-dir').value)
+    stopLayout?.()
+    stopLayout = drawHeat(heatRoot, heatData, el('.an-dir').value)
   }
   async function switchHeat(mode) {
     const id = ++heatID
@@ -491,6 +543,8 @@ export function mount(root, ctx) {
         : new Date(+year.value, 0, 1)) / 1000
     const to = mode === '30' ? end : +new Date(+year.value + 1, 0, 1) / 1000
     heatData = null
+    stopLayout?.()
+    stopLayout = null
     heatRoot.replaceChildren()
     el('.an-range').textContent = '正在读取热力图…'
     try {
@@ -636,6 +690,7 @@ export function mount(root, ctx) {
   readForm()
   return () => {
     disposed = true
+    stopLayout?.()
     cleanup?.()
   }
 }
