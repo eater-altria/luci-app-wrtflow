@@ -90,7 +90,7 @@ func (b *deviceBook) read(ctx context.Context, r *Runtime, op string, raw json.R
 	owners := map[string]string{}
 	ipOwners := map[string]string{}
 	var connections []string
-	if b.hints.connections && now-b.hints.at <= 45 {
+	if b.hints.connections && b.hints.at <= now && now-b.hints.at <= 45 {
 		connections = []string{}
 	}
 	for _, x := range b.views(now, true) {
@@ -204,6 +204,9 @@ func (b *deviceBook) read(ctx context.Context, r *Runtime, op string, raw json.R
 		// at discovery. Only infer idle time during the known lifetime.
 		coveredStart := f.Start
 		if !present {
+			if v.First == 0 {
+				return
+			}
 			coveredStart = max(coveredStart, v.First)
 			if coveredStart >= f.End {
 				return

@@ -182,7 +182,7 @@ func (b *deviceBook) run(ctx context.Context, r *Runtime) {
 }
 func (d *deviceRecord) address(k, ip string, now int64) {
 	ip = deviceCanonical(ip)
-	if ip == "" {
+	if ip == "" || now <= 0 {
 		return
 	}
 	for i, a := range d.Addresses {
@@ -206,10 +206,19 @@ func (b *deviceBook) sample(r *Runtime, s Sample) {
 	if now <= 0 || now == b.prev {
 		return
 	}
-	if now < b.prev {
-		b.prev = now
-		b.hints = deviceHintsCache{}
+	// A restored book has no previous sample. Its evidence still needs
+	// validation against the first new clock reading.
+	if now < b.prev || b.prev == 0 {
+		if now < b.prev || b.hints.at > now {
+			b.hints = deviceHintsCache{}
+		}
 		for _, d := range b.records {
+			if d.First > now {
+				d.First = 0
+			}
+			if d.Last > now {
+				d.Last = 0
+			}
 			d.Clock.rollback(now)
 			if d.Union != nil {
 				d.Union.rollback(now)
@@ -218,6 +227,9 @@ func (b *deviceBook) sample(r *Runtime, s Sample) {
 			d.active = 0
 			d.state = "unknown"
 		}
+	}
+	if now < b.prev {
+		b.prev = now
 		b.publish(r)
 		return
 	}
@@ -264,7 +276,7 @@ func (b *deviceBook) sample(r *Runtime, s Sample) {
 					d.observeAt(b.hints.at)
 				}
 			}
-			d.First = min(d.First, b.hints.at)
+			d.discovered(b.hints.at)
 			for _, ip := range h.ips {
 				d.address(k, ip, b.hints.at)
 			}
@@ -290,7 +302,7 @@ func (b *deviceBook) sample(r *Runtime, s Sample) {
 			state := "offline"
 			if d.active > 0 && now-d.active <= 90 && s.Valid {
 				state = "online"
-			} else if !covered || hints[id] != nil || now-d.Last < 1800 {
+			} else if d.Last == 0 || !covered || hints[id] != nil || now-d.Last < 1800 {
 				state = "unknown"
 			}
 			d.Clock.advance(previous, now, delta, d.state, state)
@@ -319,8 +331,9 @@ func (b *deviceBook) seed(r *Runtime, h *History) {
 	})
 	b.Lock()
 	defer b.Unlock()
+	now := r.now().Unix()
 	for k, e := range h.entities {
-		if e.Seen <= 0 || !deviceKey(k) {
+		if e.Seen <= 0 || e.Seen > now || !deviceKey(k) {
 			continue
 		}
 		d := b.records[k]
@@ -337,7 +350,7 @@ func (b *deviceBook) seed(r *Runtime, h *History) {
 			d.address(k, e.IPv6, e.Seen)
 		}
 		if first[k] > 0 {
-			d.First = min(d.First, first[k])
+			d.discovered(first[k])
 		}
 	}
 	b.publish(r)
@@ -368,12 +381,19 @@ func (c *deviceClock) transition(now int64, state string) {
 	}
 }
 
+func (d *deviceRecord) discovered(at int64) {
+	if d.First == 0 || at < d.First {
+		d.First = at
+	}
+}
 func (d *deviceRecord) observeAt(at int64) {
-	d.First = min(d.First, at)
+	d.discovered(at)
 	d.Last = at
 }
 func (c *deviceClock) rollback(now int64) {
 	c.Continuous = 0
 	c.Timeline = slices.DeleteFunc(c.Timeline, func(t deviceTransition) bool { return t.At > now })
-	c.transition(now, "unknown")
+	if len(c.Timeline) > 0 {
+		c.transition(now, "unknown")
+	}
 }

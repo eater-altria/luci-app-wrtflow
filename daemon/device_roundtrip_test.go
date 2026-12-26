@@ -81,3 +81,84 @@ func TestDeviceServiceEvidence(t *testing.T) {
 	b.sample(r, s)
 	check(95, 110, 0)
 }
+
+func TestDeviceMergedClockRollback(t *testing.T) {
+	for _, restart := range []bool{false, true} {
+		r, b, _ := deviceFixture()
+		a, c := Value{deviceA, Bytes{10, 0}}, Value{deviceB, Bytes{20, 0}}
+		b.sample(r, deviceTick(1995, a, c))
+		deviceGroupOp(t, b, r, "merge")
+		s := deviceTick(2000, a, c)
+		s.Entities = map[string]Entity{deviceB: {IP: "192.0.2.7"}}
+		b.sample(r, s)
+		before := b.views(2000, true)[0]
+		restore := func() {
+			t.Helper()
+			raw, err := json.Marshal(b.snapshot())
+			if err != nil {
+				t.Fatal(err)
+			}
+			b = new(deviceBook)
+			if err = b.restore(raw); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if restart {
+			restore()
+			if v := b.views(1000, true)[0]; v.First != 0 || v.Last != 0 || v.Fresh || len(v.Addresses) != 0 {
+				t.Errorf("prior to first sample: %+v", v)
+			}
+		}
+		b.sample(r, deviceTick(1000))
+		b.sample(r, deviceTick(1005, a))
+		v := b.views(1005, true)[0]
+		if v.First != 1005 || v.Last != 1005 || v.Revision != before.Revision || len(v.Members) != 2 || len(v.Addresses) != 0 || v.Online != 5 || v.Known != 5 || v.Continuous != 0 || r.Devices()[0].Last != 1005 {
+			t.Errorf("restart=%v: %+v", restart, v)
+		}
+		for _, clock := range []deviceClock{v.deviceClock, b.records[deviceA].Clock, b.records[deviceB].Clock} {
+			for _, e := range clock.Timeline {
+				if e.At > 1005 {
+					t.Errorf("future transition: %+v", e)
+				}
+			}
+		}
+		restore()
+		deviceGroupOp(t, b, r, "split")
+		b.sample(r, deviceTick(3000))
+		if d := b.records[deviceB]; d.First != 0 || d.Last != 0 || d.state != "unknown" || d.Clock.Online != 5 || len(d.Addresses) != 0 {
+			t.Errorf("unobserved member: %+v", d)
+		}
+		b.sample(r, deviceTick(3005, c))
+		if d := b.records[deviceB]; d.First != 3005 || d.Last != 3005 {
+			t.Error(d)
+		}
+	}
+}
+
+func TestDeviceUnknownDiscoveryAfterRollback(t *testing.T) {
+	r, b, h := deviceFixture()
+	a := Value{deviceA, Bytes{1, 0}}
+	b.sample(r, deviceTick(2000, a))
+	b.sample(r, deviceTick(1000))
+	h.add(deviceTick(1005).Frame)
+	if v := deviceSelected(t, r, b, 1000, 1005); v.Seconds != 0 || v.Rank != 0 || v.PeakAt != 0 {
+		t.Fatal(v)
+	}
+	if b.restore([]byte(`{"d:02:00:00:00:00:02":{}}`)) == nil {
+		t.Fatal("accepted empty legacy record")
+	}
+	b.sample(r, deviceTick(1005, a))
+	b.sample(r, deviceTick(2000, a))
+	b.sample(r, deviceTick(1500))
+	if d := b.records[deviceA]; d.First != 1005 || d.Last != 0 {
+		t.Fatal(d)
+	}
+	raw, _ := json.Marshal(b.snapshot())
+	if err := b.restore(raw); err != nil {
+		t.Fatal(err)
+	}
+	b.sample(r, deviceTick(1505, a))
+	if d := b.records[deviceA]; d.First != 1005 || d.Last != 1505 {
+		t.Fatal(d)
+	}
+}

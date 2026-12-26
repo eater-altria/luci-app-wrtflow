@@ -40,6 +40,48 @@ test('device edits in two browser sessions against the Go preview', async (t) =>
     await p.waitForResponse((r) => method(r) === 'devices.detail')
     await p.waitForResponse((r) => method(r) === 'alerts.history')
   }
+  await t.test(
+    'a post-submit edit equal to the old baseline survives polling and acknowledgement',
+    async () => {
+      await open(a, 4)
+      let release, arrived
+      const gate = new Promise((resolve) => {
+        release = resolve
+      })
+      const ready = new Promise((resolve) => {
+        arrived = resolve
+      })
+      await a.route(
+        '**/manage',
+        async (route) => {
+          const response = await route.fetch()
+          arrived()
+          await gate
+          await route.fulfill({ response })
+        },
+        { times: 1 }
+      )
+      const note = '[name=note]'
+      const saved = a.waitForResponse((r) => r.url().endsWith('/manage'))
+      await a.fill(note, 'draft-A')
+      await a.click('.dv-edit form button')
+      let during
+      try {
+        await ready
+        await a.fill(note, '')
+        await poll(a)
+        during = await a.inputValue(note)
+      } finally {
+        release()
+      }
+      assert.ok((await (await saved).json()).data)
+      await poll(a)
+      assert.deepEqual([during, await a.inputValue(note)], ['', ''])
+      assert.ok((await submit(a)).data)
+      await open(b, 4)
+      assert.equal(await b.inputValue(note), '')
+    }
+  )
   await t.test('a dirty field survives refresh without overriding a saved change', async () => {
     await Promise.all(pages.map((p) => open(p, 1)))
     await a.fill('[name=note]', 'draft A')
@@ -195,6 +237,22 @@ test('device management regressions', async (t) => {
     },
     Array.from({ length: 7 }, (_, i) => key(i))
   )
+  await t.test('unknown discovery times do not display the Unix epoch', async () => {
+    await p.evaluate(async () => {
+      const old = rows[0]
+      rows[0] = { ...old, first: 0, last: 0 }
+      await start(true)
+      rows[0] = old
+    })
+    const dates = await p
+      .locator('.dv-kpis .dv-line')
+      .evaluateAll((nodes) =>
+        nodes
+          .filter((n) => /首次发现|最后发现/.test(n.textContent))
+          .map((n) => n.querySelector('strong').textContent)
+      )
+    assert.deepEqual(dates, ['—', '—'])
+  })
   await t.test('tag boundaries survive editor round trip', async () => {
     await p.evaluate(() => start(true))
     await p.click('.dv-edit summary')

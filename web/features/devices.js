@@ -29,7 +29,7 @@ const valid = (d) =>
   Object.hasOwn(states, d.state) &&
   d.profile &&
   typeof d.name === 'string'
-const when = (t) => (Number.isFinite(t) ? stamp(t, 'export') : '—')
+const when = (t) => (Number.isFinite(t) && t > 0 ? stamp(t, 'export') : '—')
 const type = (d) => d.profile.kind || deviceIcon({ name: d.name, role: 'device' })
 const glyph = (d) =>
   icon(
@@ -309,9 +309,13 @@ export function mount(root, ctx) {
   let expanded = false,
     page = 0
   const baseline = new Map()
+  // While awaiting the acknowledgement the server may already expose the
+  // submitted profile. Do not rebase this editor on an intermediate poll.
+  let pendingEditor
   const propOf = (field) => (field.type === 'checkbox' ? 'checked' : 'value')
   const dirty = (field) => baseline.has(field.name) && field[propOf(field)] !== baseline.get(field.name)
   function syncEditor(d) {
+    if (pendingEditor) return
     latest = d
     const members = JSON.stringify(d.members)
     const changed = primary !== d.key || membership !== members
@@ -469,6 +473,7 @@ export function mount(root, ctx) {
     detached = false
     conflicts = []
     baseline.clear()
+    pendingEditor = undefined
     selected.clear()
     warn('')
     edit.replaceChildren()
@@ -605,6 +610,7 @@ export function mount(root, ctx) {
       return
     }
     busy = true
+    pendingEditor = submitted
     try {
       let unsaved = false
       try {
@@ -612,6 +618,7 @@ export function mount(root, ctx) {
       } catch (err) {
         if (err?.message !== 'state_not_saved') {
           if (!canWrite()) return
+          pendingEditor = undefined
           if (err?.message === 'device_changed') {
             ctx.toast('档案已变化，请核对后重新提交。')
             await refresh()
@@ -627,14 +634,21 @@ export function mount(root, ctx) {
         message += '请手动刷新流量排行。'
       }
       if (!canWrite()) return
-      if (submitted && keys[0] === primary) {
-        for (const [k, value] of submitted) baseline.set(k, value)
+      if (submitted && pendingEditor === submitted && keys[0] === primary) {
+        for (const [k, value] of submitted) {
+          const field = edit.querySelector(`[name="${k}"]`)
+          // Keep a subsequent edit dirty even if it restores the old value.
+          const saved = k === 'tags' ? formatTags(profile.tags) : profile[k]
+          baseline.set(k, field[propOf(field)] === value ? value : saved)
+        }
       }
+      pendingEditor = undefined
       selected.clear()
       warn(message)
       ctx.toast(message || '设备档案已更新')
       await refresh()
     } finally {
+      pendingEditor = undefined
       busy = false
     }
   }
@@ -743,6 +757,7 @@ export function mount(root, ctx) {
     detached = false
     conflicts = []
     baseline.clear()
+    pendingEditor = undefined
     selected.clear()
     rows = []
     openKeys = []

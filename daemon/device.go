@@ -47,6 +47,7 @@ type deviceClock struct {
 }
 type deviceRecord struct {
 	Revision     string `json:"revision,omitempty"`
+	UnknownLast  bool   `json:"unknownLast,omitempty"`
 	Profile      deviceProfile
 	Text64       bool `json:"text64,omitempty"`
 	Host, Parent string
@@ -159,6 +160,7 @@ func (b *deviceBook) snapshot() any {
 	out := map[string]deviceRecord{}
 	for k, d := range b.records {
 		v := *d
+		v.UnknownLast = d.Last == 0
 		if d.Union != nil {
 			v.Union = d.Union.clone()
 		}
@@ -210,7 +212,17 @@ func (b *deviceBook) restore(raw json.RawMessage) error {
 		if d.Text64 && d.snapshotText(false) != nil {
 			return errInvalid
 		}
-		if !deviceValid(d.Profile) || !deviceText(d.Host, 96) || d.First <= 0 || d.Last < d.First || d.Last > 253402300799 || len(d.Addresses) > 8 || !d.Clock.valid(d.Last) || d.Union != nil && !d.Union.valid(d.Last) {
+		// Only a snapshot that explicitly recorded the rollback can lack
+		// timestamps. Reject missing fields in malformed legacy profiles.
+		if d.UnknownLast {
+			if d.Last != 0 || d.First < 0 || d.First > 253402300799 {
+				return errInvalid
+			}
+			d.UnknownLast = false
+		} else if d.First <= 0 || d.Last < d.First || d.Last > 253402300799 {
+			return errInvalid
+		}
+		if !deviceValid(d.Profile) || !deviceText(d.Host, 96) || len(d.Addresses) > 8 || !d.Clock.valid(d.Last) || d.Union != nil && !d.Union.valid(d.Last) {
 			return errInvalid
 		}
 		if p := d.Parent; p != "" {
@@ -220,7 +232,7 @@ func (b *deviceBook) restore(raw json.RawMessage) error {
 			}
 		}
 		for _, a := range d.Addresses {
-			if a.Key != k || !deviceIP(a.IP) || a.At < d.First || a.At > 253402300799 {
+			if a.Key != k || !deviceIP(a.IP) || a.At <= 0 || a.At < d.First || a.At > 253402300799 {
 				return errInvalid
 			}
 		}
@@ -241,6 +253,7 @@ func (b *deviceBook) restore(raw json.RawMessage) error {
 	b.Lock()
 	defer b.Unlock()
 	b.records = m
+	b.hints = deviceHintsCache{}
 	b.prev = 0
 	return nil
 }
@@ -337,7 +350,7 @@ func (b *deviceBook) page(now int64, rich, compact bool, offset, limit int) ([]d
 		m := groups[k]
 		d := b.records[k]
 		p := d.Profile
-		v := deviceView{DeviceInfo: DeviceInfo{Key: k, Name: p.Name, Group: p.Group, Archived: p.Archived, Members: m, First: d.First, State: b.groupState(m)}, Profile: p, deviceClock: d.Clock}
+		v := deviceView{DeviceInfo: DeviceInfo{Key: k, Name: p.Name, Group: p.Group, Archived: p.Archived, Members: m, State: b.groupState(m)}, Profile: p, deviceClock: d.Clock}
 		if d.Union != nil {
 			v.deviceClock = *d.Union
 		}
@@ -350,17 +363,24 @@ func (b *deviceBook) page(now int64, rich, compact bool, offset, limit int) ([]d
 			if compact {
 				v.Timeline = nil
 			} else {
-				v.Timeline = slices.Clone(v.Timeline)
+				v.Timeline = slices.DeleteFunc(slices.Clone(v.Timeline), func(t deviceTransition) bool { return t.At > now })
 			}
 		}
 		for _, key := range m {
 			x := b.records[key]
-			v.First = min(v.First, x.First)
-			v.Last = max(v.Last, x.Last)
+			if x.First > 0 && x.First <= now && (v.First == 0 || x.First < v.First) {
+				v.First = x.First
+			}
+			if x.Last <= now {
+				v.Last = max(v.Last, x.Last)
+			}
 			if rich {
 				if compact {
 					var latest [2]deviceAddress
 					for _, a := range x.Addresses {
+						if a.At > now {
+							continue
+						}
 						i := 0
 						if strings.Contains(a.IP, ":") {
 							i = 1
@@ -375,7 +395,11 @@ func (b *deviceBook) page(now int64, rich, compact bool, offset, limit int) ([]d
 						}
 					}
 				} else {
-					v.Addresses = append(v.Addresses, x.Addresses...)
+					for _, a := range x.Addresses {
+						if a.At <= now {
+							v.Addresses = append(v.Addresses, a)
+						}
+					}
 				}
 			}
 			if v.Name == "" {
@@ -385,14 +409,18 @@ func (b *deviceBook) page(now int64, rich, compact bool, offset, limit int) ([]d
 		if v.Name == "" {
 			v.Name = k[2:]
 		}
-		v.Fresh = now >= v.First && now-v.First < day
+		v.Fresh = v.First > 0 && now >= v.First && now-v.First < day
 		rows = append(rows, v)
 	}
 	return rows, total, catalog
 }
 func (b *deviceBook) publish(r *Runtime) {
 	out := []DeviceInfo{}
-	for _, v := range b.views(b.prev, false) {
+	now := b.prev
+	if now == 0 {
+		now = r.now().Unix()
+	}
+	for _, v := range b.views(now, false) {
 		out = append(out, v.DeviceInfo)
 	}
 	r.SetDevices(out)
