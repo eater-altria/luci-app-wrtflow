@@ -222,6 +222,31 @@ try {
           retry.value !== '130'
         )
           throw Error('draft lost after failed save')
+        const target = { id: 'local', path: 'direct', kind: 'http' }
+        report = {
+          ...report,
+          probeOldest: 100,
+          probeHistory: [10, 12, 15].map((rtt, i) => ({
+            ...target,
+            from: 100 + i * 10,
+            to: 110 + i * 10,
+            rtt,
+            samples: 1,
+            lossPct: 0
+          })),
+          probeEvents: Array.from({ length: 13 }, (_, i) => ({
+            ...target,
+            at: 100 + i,
+            event: 'observed',
+            state: 'down',
+            issues: ['target']
+          }))
+        }
+        await refresh()
+        root.querySelector('[data-history=events]').open = true
+        root.querySelector('[data-page="1"]').click()
+        await refresh()
+        if (!root.querySelector('.wq-pages').innerText.includes('2 / 2')) throw Error('history paging')
         const findings = await axe.run(root, {
           runOnly: { type: 'tag', values: ['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa'] }
         })
@@ -235,13 +260,145 @@ try {
             )
           )
         const fit = document.documentElement.scrollWidth <= innerWidth
-        report = { ...report, days: days.slice(0, 1), speeds: [] }
+        report = { ...report, days: days.slice(0, 1), speeds: [], probeHistory: [], probeEvents: [] }
         await refresh()
         return { trends, gap, retained, saved, fit, empty: !root.querySelector('.wq-trend') }
       })
       assert.deepEqual(history, { trends: 2, gap: 2, retained: true, saved: true, fit: true, empty: true })
       console.log(width, colorScheme, 'pass')
     }
+  await page.setViewportSize({ width: 320, height: 800 })
+  await page.clock.install()
+  await page.evaluate(async () => {
+    const root = document.querySelector('main')
+    let running = false
+    const item = { kind: 'dns', id: 'telemetry', path: 'direct' }
+    window.runs = 0
+    window.testHost = host.featureHost(
+      root,
+      async () => ({
+        writable: true,
+        config: async () => ({
+          interval: 60,
+          speed: { enabled: true, download: { url: '********' }, upload: { url: '********' } }
+        }),
+        save: async () => {
+          throw Error('config_changed')
+        },
+        write: async () => {
+          running = true
+          setTimeout(() => (running = false), 500)
+        },
+        read: async () => {
+          runs++
+          return {
+            days: [],
+            probes: [],
+            speeds: [],
+            changes: [],
+            running,
+            lastSpeed: 3000,
+            issues: ['dns:telemetry', 'wan:telemetry'],
+            probeOldest: 1000,
+            probeHistory: [10, null, 20].map((rtt, i) => ({
+              ...item,
+              from: 1000 + i * 10,
+              to: 1010 + i * 10,
+              samples: 1,
+              rtt,
+              lossPct: rtt == null ? 100 : 0
+            })),
+            probeEvents: [
+              { ...item, event: 'down', issues: ['dns'], at: 1010, state: 'down' },
+              { ...item, event: 'recovered', issues: [], at: 1020, state: 'up' }
+            ]
+          }
+        }
+      }),
+      console.error
+    )
+    window.context = { privacy: false, from: 1000, to: 1030, now: 3000, zone: 'UTC', toast() {} }
+    await testHost.update(quality.mount, context)
+    root.querySelector('.wq-admin>button').click()
+  })
+  await page.clock.runFor(4000)
+  assert.deepEqual(
+    await page.evaluate(() => {
+      const root = document.querySelector('main')
+      const form = root.querySelector('form')
+      const enabled = !root.querySelector('.wq-admin>button').disabled
+      form.elements.interval.value = '90'
+      form.requestSubmit()
+      return {
+        runs,
+        enabled,
+        lockedDuringSave: root.querySelector('.wq-admin>button').disabled,
+        ended: root.innerText.includes('区间之外') && !root.innerText.includes('进行中'),
+        evidence:
+          root.innerText.includes('DNS 解析异常 · telemetry') && root.innerText.includes('WAN 接口状态'),
+        bars: root.querySelectorAll('.wq-latency rect').length,
+        failed: root.querySelectorAll('.wq-latency .wq-gap').length,
+        log: root.textContent.includes('确认离线') && root.textContent.includes('恢复在线')
+      }
+    }),
+    {
+      runs: 3,
+      enabled: true,
+      lockedDuringSave: true,
+      ended: true,
+      evidence: true,
+      bars: 2,
+      failed: 1,
+      log: true
+    }
+  )
+  await page.clock.runFor(310000)
+  assert.deepEqual(
+    await page.evaluate(() => {
+      const root = document.querySelector('main')
+      const info = {
+        runs,
+        draft: root.querySelector('form').elements.interval.value,
+        conflict: root.innerText.includes('其他会话')
+      }
+      root.querySelector('.wq-admin').lastElementChild.click()
+      return info
+    }),
+    { runs: 3, draft: '90', conflict: true }
+  )
+  await page.clock.runFor(10)
+  assert.equal(await page.locator('input[name=interval]').inputValue(), '60')
+  await page.evaluate(async () => {
+    await testHost.update(quality.mount, { ...context, privacy: true })
+    if (document.querySelector('main').innerHTML.includes('telemetry')) throw Error('target leaked')
+    await testHost.update(quality.mount, context)
+    document.querySelector('.wq-admin>button').click()
+  })
+  await page.clock.runFor(100)
+  const reads = await page.evaluate(() => {
+    testHost.dispose()
+    return runs
+  })
+  await page.clock.runFor(40000)
+  assert.equal(await page.evaluate(() => runs), reads)
+  await page.evaluate(async () => {
+    window.runs = 0
+    window.stuck = host.featureHost(
+      document.querySelector('main'),
+      async () => ({
+        writable: false,
+        read: async () => {
+          runs++
+          return { running: true, issues: [], days: [], probes: [], changes: [], speeds: [] }
+        }
+      }),
+      console.error
+    )
+    await stuck.update(quality.mount, context)
+  })
+  await page.clock.runFor(80000)
+  assert.equal(await page.evaluate(() => runs), 19)
+  await page.evaluate(() => stuck.dispose())
 } finally {
   await browser.close()
 }

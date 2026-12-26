@@ -9,6 +9,7 @@ import (
 	"time"
 )
 
+const qualityMinDownload = 64 << 10
 const qualityLimit = 4 << 20
 
 type qualityUpload struct {
@@ -113,6 +114,9 @@ func qualityTransfer(ctx context.Context, c qualityConfig, s *qualitySpeed, up b
 	}
 	elapsed := end.Sub(start).Seconds()
 	if e != nil || resp.StatusCode/100 != 2 || elapsed <= 0 {
+		return
+	}
+	if !up && s.DownBytes < qualityMinDownload {
 		return
 	}
 	if v := result.value; v != nil && !result.end.After(end) && (s.Loaded == nil || *v > *s.Loaded) {

@@ -19,6 +19,8 @@ func TestQualityWAN(t *testing.T) {
 	for i, up := range []bool{true, false, false, true, true} {
 		s := Sample{Valid: true, Telemetry: Telemetry{WANs: []WANState{{Name: "wan", Known: true, Up: up, IPv4: "192.0.2.1", IPv6: "2001:db8::1/64"}}}}
 		s.End = 86380 + int64(i*10)
+		r.now = func() time.Time { return time.Unix(s.End, 0) }
+
 		m.Sample(r, s)
 	}
 	v, e := m.Read(context.Background(), r, "summary", []byte(`{"from":86380,"to":86420}`))
@@ -213,6 +215,7 @@ func TestQualityGapsAndBound(t *testing.T) {
 	m := r.modules["quality"]
 	s := Sample{Valid: true, Telemetry: Telemetry{WANs: []WANState{{Known: true, Up: true, Name: "wan"}, {Known: true, Up: false, Name: "wan6"}}}}
 	s.End = 100
+	r.now = func() time.Time { return time.Unix(s.End, 0) }
 	m.Sample(r, s)
 	if r.Signals()["quality.wanDown"] != 0 {
 		t.Fatal("dual wan")

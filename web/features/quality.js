@@ -70,7 +70,112 @@ function trend(rows, speed, date) {
 function history(key, title, body) {
   return `<details data-history="${key}"><summary>${title}</summary>${body}</details>`
 }
-function report(d, ctx) {
+function probeHistory(d, ctx, date, state) {
+  const groups = new Map()
+  const key = (x) => JSON.stringify([x.id, x.kind, x.path])
+  for (const row of d.probeHistory || []) {
+    const id = key(row)
+    if (!groups.has(id)) groups.set(id, [])
+    groups.get(id).push(row)
+  }
+  if (!groups.size) return '<p>所选时段没有保留的主动探测记录。</p>'
+  const ids = [...groups.keys()]
+  if (!groups.has(state.key)) {
+    state.key = ids[0]
+    state.page = 0
+  }
+  state.ids = ids
+  const rows = groups.get(state.key)
+  const events = (d.probeEvents || []).filter((x) => key(x) === state.key)
+  const choices = ids
+    .map((id, i) => {
+      const r = groups.get(id)[0]
+      return (
+        '<option value="' +
+        i +
+        '" ' +
+        (id === state.key ? 'selected' : '') +
+        '>' +
+        (ctx.privacy ? '目标 ' + (i + 1) : esc(r.id)) +
+        ' · ' +
+        esc(r.kind) +
+        ' · ' +
+        (r.path === 'proxy' ? '代理' : '直接') +
+        '</option>'
+      )
+    })
+    .join('')
+  const valid = rows.filter((x) => measured(x.rtt))
+  const peak = Math.max(0, ...valid.map((x) => x.rtt))
+  const limit = peak || 1
+  const from = rows[0].from,
+    to = rows.at(-1).to
+  const x = (t) => (300 * (t - from)) / (to - from)
+  const marks = rows
+    .map((r) => {
+      const mid = x((r.from + r.to) / 2)
+      if (!measured(r.rtt)) {
+        const span = Math.min(10, 0.8 * (x(r.to) - x(r.from)))
+        return '<path class="wq-gap" d="M' + (mid - span / 2) + ' 71h' + span + '"/>'
+      }
+      const w = Math.min(22, 0.8 * (x(r.to) - x(r.from)))
+      const h = (70 * r.rtt) / limit
+      return (
+        '<rect class="wq-a" x="' +
+        (mid - w / 2) +
+        '" width="' +
+        w +
+        '" height="' +
+        h +
+        '" y="' +
+        (72 - h) +
+        '" rx="1"/>'
+      )
+    })
+    .join('')
+  const chart =
+    valid.length < 2
+      ? ''
+      : `<figure class="wq-trend wq-latency"><figcaption>平均 RTT<small>峰值 ${ms(peak)}</small></figcaption>
+  <svg aria-hidden="true" viewBox="0 0 300 75" preserveAspectRatio="none"><path class="wq-axis" d="M0 2H300 M0 37H300 M0 72H300"/>${marks}</svg>
+  <div class="wq-range"><span>${date(from)}</span><span>${date(to)}</span></div>
+  <p>空白为缺测，底部短线表示该时段全部探测失败。</p></figure>`
+  const pages = Math.ceil(events.length / 12)
+  state.page = Math.max(0, Math.min(state.page, pages - 1))
+  const end = events.length - state.page * 12
+  const log = events.length
+    ? history(
+        'events',
+        '故障与恢复 · ' + events.length,
+        (pages > 1
+          ? `<div class="wq-pages"><button type="button" data-page="-1" ${state.page ? '' : 'disabled'}>上一页</button><span>${state.page + 1} / ${pages}</span><button type="button" data-page="1" ${state.page === pages - 1 ? 'disabled' : ''}>下一页</button></div>`
+          : '') +
+          list(
+            events.slice(Math.max(0, end - 12), end),
+            (e) =>
+              `<strong>${date(e.at)} · ${name({ down: '确认离线', recovered: '恢复在线', observed: '异常观测或依据变化' }, e.event)}</strong><p>${e.state ? name(states, e.state) : '确认中'} · ${e.issues.map((k) => name(issues, k)).join('、') || '无附加诊断'}</p>`
+          )
+      )
+    : '<p>所选时段没有记录到故障或诊断变化。</p>'
+  return (
+    `<label>探测目标<select data-series>${choices}</select></label>` +
+    chart +
+    log +
+    history(
+      'latency',
+      '分时明细 · ' + rows.length,
+      list(
+        rows,
+        (r) =>
+          `<strong>${date(r.from)} 至 ${date(r.to)}</strong><p>${num(r.samples, ' 次')} · RTT ${ms(r.rtt)} · 抖动 ${ms(r.jitter)} · 失败率 ${num(r.lossPct, '%')}</p>`
+      )
+    ) +
+    '<p>最多保留 2048 次目标观测。最早记录于 ' +
+    date(d.probeOldest) +
+    '。诊断依据来自当时的探测窗口。</p>'
+  )
+}
+function report(d, ctx, state) {
   const date = (t) =>
     Number.isSafeInteger(t) ? esc(new Date(t * 1000).toLocaleString('zh-CN', { timeZone: ctx.zone })) : '—'
   const title = (t, b) => '<section><h3>' + t + '</h3>' + b + '</section>'
@@ -123,13 +228,18 @@ function report(d, ctx) {
         return (
           name(issues, k) +
           ' · ' +
-          (ids === 'telemetry' ? 'WAN 接口状态' : ctx.privacy ? '目标已隐藏' : esc(ids))
+          (s === 'wan:telemetry' ? 'WAN 接口状态' : ctx.privacy ? '目标已隐藏' : esc(ids))
         )
       })
     : ''
   return (
     title('WAN · ' + name(states, d.wan), availability + '<p>在线率仅统计有覆盖的时段。</p>') +
-    title('测速历史' + (d.running ? ' · 进行中' : ''), speeds) +
+    title(
+      '测速历史' + (d.running ? ' · 进行中' : ''),
+      (d.lastSpeed > 0 && (d.lastSpeed < ctx.from || d.lastSpeed >= ctx.to)
+        ? '<p>最近测速启动于 ' + date(d.lastSpeed) + '，在所选区间之外。</p>'
+        : '') + speeds
+    ) +
     title(
       '实时探测',
       list(
@@ -157,6 +267,7 @@ function report(d, ctx) {
           '<p>接口在线不保证互联网可达。丢包按探测失败次数估算，权限和目标服务也可能影响结果。直接路径未显式设置代理，无法排除透明代理。代理失败也可能来自目标。</p>'
         )
     ) +
+    title('探测历史', probeHistory(d, ctx, date, state)) +
     title(
       '重拨与地址变化',
       list(
@@ -194,7 +305,7 @@ function editor(form, c) {
  <p>最多 8 个目标。星号表示保留原地址。删除目标后，需重新填写位置变化的地址。</p>
  <div class="wq-targets"></div><button type="button">添加目标</button>
  <h3>测速</h3>${toggle('speed', '允许手动或定时测速', s.enabled)}
- <p>使用可信的 HTTP(S) 服务，每次最多下载和上传各 4 MiB。定时启用后可能立即测速。手动间隔至少 5 分钟。</p>
+ <p>使用可信的 HTTP(S) 服务，每次最多下载和上传各 4 MiB。下载不足 64 KiB 时不计算下载速率。定时启用后可能立即测速。手动间隔至少 5 分钟。</p>
  <div class="wq-fields">${field('download', '下载地址（GET / HEAD）', s.download?.url)}${field('upload', '上传地址（POST）', s.upload?.url)}${field('minutes', '定时间隔（0 关闭，60–10080 分钟）', s.minutes ?? 0, 0, 10080)}</div>
  <button type="submit">保存设置</button>`
   const box = form.querySelector('.wq-targets'),
@@ -270,13 +381,10 @@ function payload(form) {
       proxy: { url: x.proxy.disabled ? '' : x.proxy.value.trim() }
     }
   })
-  if (
-    (f.enabled.checked && !targets.length) ||
-    new Set(targets.map((t) => t.id)).size !== targets.length ||
-    (f.minutes.valueAsNumber > 0 && f.minutes.valueAsNumber < 60) ||
-    (f.speed.checked && (!f.download.value.trim() || !f.upload.value.trim()))
-  )
-    throw Error()
+  if (f.enabled.checked && !targets.length) throw Error('need_target')
+  if (new Set(targets.map((t) => t.id)).size !== targets.length) throw Error('duplicate_id')
+  if (f.minutes.valueAsNumber > 0 && f.minutes.valueAsNumber < 60) throw Error('minutes')
+  if (f.speed.checked && (!f.download.value.trim() || !f.upload.value.trim())) throw Error('need_speed')
   return {
     enabled: f.enabled.checked,
     interval: +f.interval.value,
@@ -298,10 +406,54 @@ export async function mount(root, ctx) {
   const output = root.querySelector('.wq-report'),
     status = root.querySelector('[role=status]'),
     admin = root.querySelector('.wq-admin')
+  const state = { page: 0 }
+  let data,
+    timer,
+    budget = 0,
+    manual = false
+  const stop = () => {
+    clearTimeout(timer)
+    budget = 0
+    manual = false
+  }
+  ctx.signal.addEventListener?.('abort', stop, { once: true })
+  function poll() {
+    clearTimeout(timer)
+    if (ctx.signal.aborted || !budget) return
+    timer = setTimeout(() => {
+      budget--
+      void refresh()
+    }, 2000)
+  }
+  function draw() {
+    if (!data || ctx.signal.aborted || mode !== access()) return
+    const focus = output.contains(document.activeElement) ? document.activeElement : null
+    const selector = focus?.matches('[data-series]')
+      ? '[data-series]'
+      : focus?.matches('[data-page]')
+        ? '[data-page="' + focus.dataset.page + '"]'
+        : null
+    renderReport(output, report(data, ctx, state))
+    if (selector) output.querySelector(selector)?.focus({ preventScroll: true })
+  }
+  output.onchange = (e) => {
+    if (e.target.matches('[data-series]')) {
+      state.key = state.ids[e.target.selectedIndex]
+      state.page = 0
+      draw()
+    }
+  }
+  output.onclick = (e) => {
+    const button = e.target.closest('[data-page]')
+    if (button) {
+      state.page += Number(button.dataset.page)
+      draw()
+    }
+  }
   let mode,
     revision = 0,
     seq = 0,
-    running = true,
+    running = null,
     updateButton = () => {}
   const access = () => (ctx.privacy ? 'private' : ctx.writable ? 'write' : 'read')
   async function configure(ticket) {
@@ -317,46 +469,90 @@ export async function mount(root, ctx) {
       return
     }
     if (!valid()) return
-    admin.innerHTML = '<button type="button" disabled>立即测速</button><form></form>'
+    admin.innerHTML =
+      '<button type="button" disabled>立即测速</button><div role="status"></div><form></form><button type="button" hidden>放弃草稿并重新读取设置</button>'
     const run = admin.querySelector('button'),
       form = admin.querySelector('form')
+    const note = admin.querySelector('[role=status]'),
+      reload = admin.lastElementChild
+    reload.onclick = () => {
+      if (!valid() || form.inert) return
+      mode = undefined
+      void refresh()
+    }
     let busy = false
     const sync = () => {
-      run.disabled = !valid() || busy || running || c.speed?.enabled !== true
+      run.disabled =
+        !valid() || busy || form.inert || !reload.hidden || running !== false || c.speed?.enabled !== true
     }
     updateButton = sync
     editor(form, c)
     sync()
     form.onsubmit = async (e) => {
       e.preventDefault()
-      if (!valid() || form.inert) return
+      if (!valid() || form.inert || busy) return
       form.inert = true
+      sync()
       try {
         const next = await ctx.save('quality', payload(form))
         if (!valid()) return
         c = next
         editor(form, c)
         sync()
+        reload.hidden = true
+        note.textContent = c.enabled ? '设置已保存，探测已启用。' : '设置已保存，主动探测已关闭。'
         ctx.toast('设置已保存')
         await refresh()
-      } catch {
-        if (valid()) ctx.toast('保存失败，请检查目标、代理路径和间隔')
+      } catch (err) {
+        if (valid()) {
+          const code = err?.code || err?.message
+          const conflict = code === 'config_changed'
+          if (conflict) {
+            reload.hidden = false
+            run.disabled = true
+          }
+          const hints = new Map([
+            ['need_target', '请先添加探测目标。'],
+            ['duplicate_id', '每个目标的标识必须唯一。'],
+            ['minutes', '定时间隔请填 0 或 60 至 10080 分钟。'],
+            ['need_speed', '请同时填写下载和上传地址。']
+          ])
+          note.textContent =
+            hints.get(code) ||
+            (conflict
+              ? '配置已在其他会话更新或服务已重启。草稿仍保留，请先核对并重新读取设置。'
+              : code === 'missing_secret'
+                ? '地址或代理路径已变化，请重新填写相关地址。'
+                : '保存失败，草稿已保留。请检查目标、代理路径和间隔。')
+          ctx.toast(note.textContent)
+        }
       } finally {
         form.inert = false
+        sync()
       }
     }
     run.onclick = async () => {
-      if (!valid() || busy || running || c.speed?.enabled !== true) return
+      if (!valid() || busy || form.inert || !reload.hidden || running !== false || c.speed?.enabled !== true)
+        return
       busy = true
       sync()
       try {
         await ctx.write('quality.speed', {})
-        if (valid()) ctx.toast('测速已开始')
+        if (valid()) {
+          budget = 18
+          manual = true
+          note.textContent = '测速已开始，请稍候。'
+          ctx.toast('测速已开始')
+        }
       } catch {
-        if (valid()) ctx.toast('无法开始测速，请检查设置和冷却时间')
+        if (valid()) {
+          note.textContent = '无法开始测速，请确认已启用测速，且距上次启动满 5 分钟。'
+          ctx.toast(note.textContent)
+        }
       } finally {
-        busy = false
         if (valid()) await refresh()
+        busy = false
+        sync()
       }
     }
   }
@@ -365,25 +561,56 @@ export async function mount(root, ctx) {
     const ticket = ++seq
     let setup
     if (mode !== access()) {
+      stop()
+      data = null
+      state.key = null
+      state.ids = []
       mode = access()
       revision++
       admin.replaceChildren()
       output.replaceChildren()
       updateButton = () => {}
-      running = true
+      running = null
       if (mode === 'write') setup = configure(revision)
     }
     try {
       const d = await ctx.read('quality.summary', { from: ctx.from, to: ctx.to, zone: ctx.zone })
       if (ctx.signal.aborted || ticket !== seq) return
-      renderReport(output, report(d, ctx))
+      data = d
+      draw()
       status.textContent = ''
+      if (d.running && !running && !manual) budget = 18
       running = !!d.running
+      if (running) {
+        if (budget) poll()
+        else if (manual) status.textContent = '测速状态尚未确认，请刷新页面。'
+      } else {
+        if (manual) {
+          const note = admin.querySelector('[role=status]')
+          const started = d.lastSpeed || ctx.now
+          const result = d.speeds.find((s) => s.at === started)
+          if (note)
+            note.textContent =
+              started < ctx.from || started >= ctx.to
+                ? '测速已结束，启动时间在所选区间之外。请切换至最近时段查看。'
+                : result?.ok
+                  ? '测速已完成。'
+                  : result
+                    ? '测速未完成，请检查服务响应和下载载荷。'
+                    : '测速已结束，所选时段没有对应记录。'
+        }
+        stop()
+      }
       updateButton()
     } catch {
       if (ticket === seq && !ctx.signal.aborted) {
         status.textContent = '读取失败，请刷新重试'
         output.replaceChildren()
+        if (budget) poll()
+        else if (manual) {
+          const note = admin.querySelector('[role=status]')
+          if (note) note.textContent = '测速状态读取失败，请刷新页面。'
+        }
         running = true
         updateButton()
       }
