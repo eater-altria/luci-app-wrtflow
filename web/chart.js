@@ -110,14 +110,19 @@ export function chart() {
     mode
   let windowRange,
     hold,
-    pinned = false,
+    contact,
+    pinnedAt,
     peakIndex = 0
   const area = $('plot-area'),
     cursor = $('cursor'),
     tip = $('tooltip')
-  function hide() {
+  function cancelHold() {
     clearTimeout(hold)
-    pinned = false
+    contact = null
+  }
+  function hide() {
+    cancelHold()
+    pinnedAt = undefined
     current = -1
     cursor.hidden = tip.hidden = true
     tip.replaceChildren()
@@ -304,6 +309,11 @@ export function chart() {
       '，最高上传 ' +
       format(maxUp, mode.rate, options.bits) +
       '。'
+    // Keep the selected time, not its shifting index in the live series.
+    if (pinnedAt !== undefined) {
+      current = points.findIndex((p) => p.a <= pinnedAt && pinnedAt < p.z)
+      if (current < 0) hide()
+    }
     if (current >= 0) focus(current)
     else {
       area.setAttribute('aria-valuenow', length - 1)
@@ -345,15 +355,18 @@ export function chart() {
   area.addEventListener('pointerdown', (e) => {
     hide()
     follow(e)
-    if (e.pointerType === 'touch')
+    if (e.pointerType === 'touch') {
+      contact = { x: e.clientX, y: e.clientY }
       hold = setTimeout(() => {
-        pinned = true
-        follow(e)
+        contact = null
+        pinnedAt = points[current]?.a
       }, 500)
+    }
   })
-  area.addEventListener('pointerup', () => clearTimeout(hold))
+  area.addEventListener('pointerup', cancelHold)
   area.addEventListener('pointermove', (e) => {
-    if (!pinned) follow(e)
+    if (contact && Math.hypot(e.clientX - contact.x, e.clientY - contact.y) > 8) cancelHold()
+    if (pinnedAt === undefined) follow(e)
   })
   area.addEventListener('pointerleave', (e) => {
     if (e.pointerType !== 'touch') hide()
@@ -377,6 +390,7 @@ export function chart() {
     if (idx !== undefined) {
       e.preventDefault()
       focus(idx)
+      if (pinnedAt !== undefined) pinnedAt = points[current].a
     }
     if (e.key === 'Escape') hide()
   })

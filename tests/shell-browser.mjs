@@ -423,6 +423,7 @@ async function compactOverview(regressions) {
   page.setDefaultTimeout(3500)
   page.on('pageerror', (e) => errors.push(e.message))
   const clock = 1788481197
+  let tick = 0
   const events = [
     ['device.online', 'online', '设备上线'],
     ['wan.up', 'wan.up', '外网已连接'],
@@ -433,7 +434,7 @@ async function compactOverview(regressions) {
     ['nikki.up', 'Mihomo controller recovered', '控制器已恢复']
   ]
   await page.route('**/data?*', (r) =>
-    r.fulfill({ json: fixture(new URL(r.request().url()).searchParams, clock) })
+    r.fulfill({ json: fixture(new URL(r.request().url()).searchParams, clock + 5 * tick++) })
   )
   await page.route('**/api', (r) =>
     r.fulfill({
@@ -483,6 +484,39 @@ async function compactOverview(regressions) {
   await page.keyboard.press('End')
   if (!/设备上线/.test(await area.getAttribute('aria-valuetext'))) regressions.push('raw accessible event')
   await page.keyboard.press('Escape')
+  assert.ok(await page.isHidden('#tooltip'))
+  const drift = await area.evaluate(async (el) => {
+    const x = el.getBoundingClientRect().left
+    const dispatch = (type, offset) =>
+      el.dispatchEvent(new PointerEvent(type, { clientX: x + offset, pointerType: 'touch' }))
+    dispatch('pointerdown', 55)
+    dispatch('pointermove', 180)
+    const before = el.ariaValueNow
+    await new Promise((resolve) => setTimeout(resolve, 550))
+    const after = el.ariaValueNow
+    dispatch('pointerup', 180)
+    dispatch('pointercancel', 180)
+    return before !== after
+  })
+  if (drift) regressions.push('drag jumped back to touch start')
+  assert.ok(await page.isHidden('#tooltip'))
+  const session = await page.context().newCDPSession(page)
+  const box = await area.boundingBox()
+  const point = { x: box.x + box.width / 2, y: box.y + box.height / 2 }
+  const touch = (type, touchPoints) => session.send('Input.dispatchTouchEvent', { type, touchPoints })
+  await touch('touchStart', [point])
+  await page.waitForTimeout(550)
+  await touch('touchEnd', [])
+  assert.ok(await page.isVisible('#tooltip'))
+  const selected = await area.getAttribute('aria-valuetext')
+  await Promise.all([
+    page.waitForResponse((r) => r.url().includes('/data?')),
+    page.evaluate(() => document.querySelector('#pause').click())
+  ])
+  await page.waitForSelector('#dashboard[aria-busy=false]')
+  if (selected !== (await area.getAttribute('aria-valuetext')))
+    regressions.push('locked time moved on refresh')
+  await page.touchscreen.tap(3, 5)
   assert.ok(await page.isHidden('#tooltip'))
   await page.close()
 }
