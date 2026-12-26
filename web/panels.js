@@ -1,0 +1,519 @@
+import {
+  $,
+  rowName,
+  total,
+  sortRows,
+  format,
+  quantity,
+  stamp,
+  percent,
+  duration,
+  slicesFor,
+  esc,
+  icon,
+  deviceIcon
+} from './lib.js'
+
+export const devices = (data) => data.rows.filter((r) => r.role === 'device')
+export const interfaces = (data) => data.rows.filter((r) => r.role !== 'device')
+const role = { wan: '外网', lan: '局域网', other: '其他接口' }
+const colors = ['var(--slice-0)', 'var(--slice-1)', 'var(--slice-2)', 'var(--slice-3)', 'var(--slice-4)']
+export const allRows = (s, d) => (s.view === 'interfaces' ? interfaces(d) : devices(d))
+export const title = (s, d) => {
+  const e = d?.rows.find((r) => r.key === s.target)
+  return e ? rowName(e) : { overview: '网络总览', devices: '终端设备', interfaces: '网络接口' }[s.view]
+}
+function paint(el, html) {
+  if (el._source === html) return
+  const focused = el.contains(document.activeElement) ? document.activeElement : null
+  const idx = focused ? [...el.querySelectorAll('button')].indexOf(focused) : -1
+  el.innerHTML = html
+  el._source = html
+  if (idx >= 0) {
+    const btns = [...el.querySelectorAll('button')]
+    const key = focused.dataset.target
+    const next = key ? btns.find((b) => b.dataset.target === key) : btns[idx]
+    next?.focus({ preventScroll: true })
+  }
+}
+
+export function nav(s, d) {
+  const links = [
+    ['overview', 'gauge', '网络总览', '总览'],
+    ['devices', 'monitor-smartphone', '终端设备', '终端'],
+    ['interfaces', 'ethernet-port', '网络接口', '接口']
+  ]
+  for (const compact of [false, true]) {
+    const root = $(compact ? 'tabs' : 'navigation')
+    const html = links
+      .map(([view, glyph, name, short]) => {
+        const count = d
+          ? view === 'devices'
+            ? devices(d).length
+            : view === 'interfaces'
+              ? interfaces(d).length
+              : 0
+          : 0
+        return (
+          '<button data-view="' +
+          view +
+          '" ' +
+          (s.view === view ? 'aria-current="page"' : '') +
+          '>' +
+          icon(glyph) +
+          (compact ? short : name) +
+          (count && !compact ? '<span class="badge">' + count + '</span>' : '') +
+          '</button>'
+        )
+      })
+      .join('')
+    paint(root, html)
+  }
+  if (!d) return
+  $('router').textContent = d.router || 'WRTFlow'
+  const score = (r) => (r.name === d.wan ? 0 : r.name === d.lan ? 1 : r.present ? 2 : 3)
+  const rows = interfaces(d).sort((a, b) => score(a) - score(b) || a.name.localeCompare(b.name))
+  paint(
+    $('links'),
+    rows
+      .slice(0, 7)
+      .map(
+        (e) =>
+          '<button data-target="' +
+          esc(e.key) +
+          '" title="' +
+          esc(e.name) +
+          ' · ' +
+          (e.present ? '已连接' : '未连接') +
+          '" ' +
+          (s.target === e.key ? 'aria-current="page"' : '') +
+          '>' +
+          icon(deviceIcon(e)) +
+          '<span class="truncate">' +
+          esc(e.name) +
+          '</span>' +
+          '<span class="status-dot ' +
+          (e.present ? '' : 'idle') +
+          '" role="img" aria-label="' +
+          (e.present ? '已连接' : '未连接') +
+          '"></span></button>'
+      )
+      .join('')
+  )
+}
+
+export function summary(s, d) {
+  const detail = d.rows.find((e) => e.key === s.target)
+  const label = title(s, d)
+  $('heading').textContent = label
+  $('heading').title = label
+  document.title = label + ' · 流量监测'
+  const source = detail
+    ? detail.role === 'device'
+      ? '单台终端'
+      : role[detail.role]
+    : s.target === 'devices'
+      ? '全部终端'
+      : d.wan || '外网'
+  $('source-name').textContent = source
+  const useClients = s.view === 'devices'
+  const choices = useClients ? devices(d) : interfaces(d)
+  const selector = $('source-options')
+  const prefix = useClients
+    ? '<option value="devices">全部终端</option>'
+    : '<option value="wan">外网总览</option>'
+  const options = sortRows(choices, 'name', true)
+    .map(
+      (r) =>
+        '<option value="' +
+        esc(r.key) +
+        '">' +
+        esc(rowName(r)) +
+        (useClients && r.name && r.ip ? ' · ' + esc(r.ip) : '') +
+        '</option>'
+    )
+    .join('')
+  if (document.activeElement !== selector || selector.value !== s.target) {
+    paint(selector, prefix + options)
+    selector.value = s.target
+  }
+  $('source').title = source
+  $('detail').hidden = !detail
+  document.querySelector('.back').hidden = !detail
+  if (detail) {
+    let info =
+      detail.role === 'device'
+        ? [
+            detail.ip,
+            detail.ipv6,
+            detail.mac?.toUpperCase(),
+            detail.present ? '近 5 分钟活跃' : '上次活跃 ' + stamp(detail.seen)
+          ].filter(Boolean)
+        : [
+            detail.present ? '已连接' : '未连接',
+            detail.role === 'lan' ? '下载按发送统计，上传按接收统计' : '下载按接收统计，上传按发送统计'
+          ]
+    $('detail').innerHTML = icon(deviceIcon(detail)) + '<span>' + info.map(esc).join('　') + '</span>'
+  }
+  const speed = s.range !== 'custom' && d.currentSeconds && !s.paused
+  const recent = (dir) =>
+    speed
+      ? format(d.recent[dir] / d.currentSeconds, true, s.bits)
+      : d.covered
+        ? '均速 ' + format(d.total[dir] / d.covered, true, s.bits)
+        : '—'
+  const third =
+    s.range === 'live'
+      ? '最近 10 分钟'
+      : s.range === 'today'
+        ? '今天'
+        : s.range === 'custom'
+          ? '所选时段'
+          : { hour: '最近 1 小时', week: '最近 7 天', month: '最近 30 天' }[s.range]
+  const stats = [
+    ['down', 'arrow-down-circle', '下载流量', d.total.down, recent('down')],
+    ['up', 'arrow-up-circle', '上传流量', d.total.up, recent('up')],
+    ['all', 'arrow-up-down', '总流量', total(d.total), third]
+  ]
+  $('stats').innerHTML = stats
+    .map(([cls, glyph, name, n, sub]) => {
+      const [num, unit] = quantity(n)
+      const amount = d.covered ? num + '<small>' + unit + '</small>' : '—'
+      return (
+        '<div class="' +
+        cls +
+        '"><span>' +
+        icon(glyph) +
+        name +
+        '</span><strong title="' +
+        (d.covered ? n.toLocaleString('zh-CN') + ' B' : '暂无记录') +
+        '">' +
+        amount +
+        '</strong><span class="sub">' +
+        sub +
+        '</span></div>'
+      )
+    })
+    .join('')
+  const first = Math.max(d.from, d.first)
+  const last = Math.min(d.to, d.last)
+  const fmt = stamp(d.from, 'ymd') === stamp(d.to, 'ymd') && s.range !== 'custom' ? 'hm' : 'full'
+  $('period').textContent = stamp(d.from, fmt) + ' – ' + stamp(d.to, fmt)
+  const part = d.first && d.first > d.from && d.first < d.to
+  let note = d.covered
+    ? (part ? '从 ' + stamp(first, 'full') + ' 开始记录，' : '') +
+      '已记录 ' +
+      duration(d.covered) +
+      '，每点 ' +
+      duration(d.step)
+    : d.first
+      ? '首条记录在 ' + stamp(d.first)
+      : '等待首条记录'
+  if (d.covered && last - first - d.covered > 5) note += '，未采集 ' + duration(last - first - d.covered)
+  if (d.covered && d.resolution > 5) note += '。跨采样区间的流量按时间比例估算'
+  $('coverage').textContent = note
+  const warnings = []
+  if (d.deviceError && d.deviceError !== 'starting')
+    warnings.push(
+      {
+        unavailable: '终端计数暂时不可用，网卡仍在采集',
+        lan: '等待局域网接口就绪',
+        capacity: '终端计数已达容量上限'
+      }[d.deviceError] || '终端计数暂时不可用'
+    )
+  if (d.hardwareOffload) warnings.push('已开启硬件流量卸载，部分终端流量可能未计入')
+  if (d.storeError)
+    warnings.push(
+      {
+        write: '暂时无法保存历史，请检查磁盘空间',
+        damaged: '部分历史文件无法读取，已跳过损坏的记录',
+        pruned: '存储已达上限，较早的历史已清理'
+      }[d.storeError]
+    )
+  if (d.limited) warnings.push('达到采集容量上限，历史记录可能不完整')
+  if (d.last && d.now - d.last > 20) warnings.push('采样已中断，请检查采集服务')
+  $('notice').hidden = !warnings.length
+  $('notice').innerHTML = warnings.length
+    ? icon('triangle-alert') +
+      '<span>' +
+      esc(warnings.join('。')) +
+      '。</span><button data-action="about">查看说明</button>'
+    : ''
+}
+
+export function distribution(s, d) {
+  const grouped = s.view !== 'interfaces' && (s.target === 'wan' || s.target === 'devices')
+  const mode = s.share
+  const down = d.total.down
+  const up = d.total.up
+  const { sum, top } = grouped
+    ? slicesFor(devices(d), mode)
+    : {
+        sum: down + up,
+        top: [
+          { name: '下载', amount: down, color: 'var(--download)' },
+          { name: '上传', amount: up, color: 'var(--upload)' }
+        ]
+      }
+  $('share-title').textContent = grouped ? '终端占比' : '收发占比'
+  $('share-filter').hidden = !grouped
+  const hint = grouped ? { all: '终端合计', down: '终端下载', up: '终端上传' }[mode] : '总流量'
+  let circles = '',
+    offset = 0
+  const list = top
+    .map((v, i) => {
+      const part = sum ? v.amount / sum : 0
+      const gap = part < 1 ? Math.min(part * 25, 0.55) : 0
+      if (part > 0) {
+        circles +=
+          '<circle cx="100" cy="100" r="84" pathLength="100" stroke="' +
+          v.color +
+          '" stroke-dasharray="' +
+          (100 * part - gap) +
+          ' 100" stroke-dashoffset="' +
+          (-offset - gap / 2) +
+          '" data-index="' +
+          i +
+          '"/>'
+        offset += part * 100
+      }
+      const tag = v.key ? 'button' : 'div'
+      return (
+        '<' +
+        tag +
+        ' class="slice" data-index="' +
+        i +
+        '" ' +
+        (v.key ? 'data-target="' + esc(v.key) + '"' : '') +
+        ' title="' +
+        esc(v.name) +
+        ' ' +
+        format(v.amount) +
+        '">' +
+        '<span class="dot" style="--tone:' +
+        v.color +
+        '"></span><span class="truncate">' +
+        esc(v.name) +
+        '</span>' +
+        '<small>' +
+        format(v.amount) +
+        '</small><b>' +
+        esc(percent(part)) +
+        '</b></' +
+        tag +
+        '>'
+      )
+    })
+    .join('')
+  function label(name, n) {
+    const [num, unit] = quantity(n)
+    return (
+      '<small class="truncate">' +
+      esc(name) +
+      '</small><strong>' +
+      num +
+      '<span>' +
+      unit +
+      '</span></strong>'
+    )
+  }
+  const mainLabel = sum ? label(hint, sum) : '<small>暂无流量</small>'
+  const desc = top.map((v) => v.name + ' ' + format(v.amount)).join('，')
+  const ring = $('ring')
+  ring.innerHTML =
+    '<svg aria-label="' +
+    esc(desc || '暂无流量') +
+    '" role="img" viewBox="0 0 200 200"><g transform="rotate(-90 100 100)" fill="none" stroke-width="24">' +
+    (circles || '<circle cx="100" cy="100" r="84" stroke="var(--track)"/>') +
+    '</g></svg><div aria-hidden="true" class="ring-label">' +
+    mainLabel +
+    '</div>'
+  paint($('slices'), list || '<div class="empty">所选时段没有终端流量</div>')
+  function select(index) {
+    ring
+      .querySelectorAll('circle[data-index]')
+      .forEach((c) => (c.style.opacity = index == null || c.dataset.index === index ? '1' : '.32'))
+    const v = top[index]
+    ring.querySelector('.ring-label').innerHTML = v ? label(v.name, v.amount) : mainLabel
+  }
+  for (const el of [ring, $('slices')]) {
+    el.onpointerover = el.onfocusin = (e) => select(e.target.closest('[data-index]')?.dataset.index)
+    el.onpointerleave = el.onfocusout = () => select(null)
+  }
+}
+
+export function table(s, d) {
+  const isLink = s.view === 'interfaces'
+  const overview = s.view === 'overview'
+  const list = allRows(s, d)
+  const active = sortRows(list, 'all').filter((e) => total(e))
+  const sum = list.reduce((n, r) => n + total(r), 0)
+  const names = new Map(active.slice(0, active.length > 5 ? 4 : 5).map((e, i) => [e.key, colors[i]]))
+  const q = s.filter.trim().toLowerCase()
+  const rows = sortRows(
+    list.filter((r) =>
+      [r.name, r.ip, r.ipv6, r.mac, role[r.role]].some((v) => v?.toLowerCase().includes(q))
+    ),
+    s.sort,
+    s.asc
+  )
+  $('list-title').textContent = isLink ? '接口明细' : overview ? '终端排行' : '终端明细'
+  $('count').textContent = q ? rows.length + ' / ' + list.length : String(list.length)
+  $('caption').textContent = (isLink ? '网络接口' : '终端设备') + '的流量明细，选择名称查看详情'
+  $('all').hidden = !overview
+  $('search').placeholder = isLink ? '搜索接口' : '搜索设备或 IP'
+  $('search').setAttribute('aria-label', isLink ? '搜索接口名称' : '搜索设备名称、IP 或 MAC')
+  const showRate = s.range !== 'custom' && !s.paused && d.currentSeconds
+  const headers = [
+    ['name', isLink ? '接口名称' : '设备名称'],
+    ['down', '下载流量'],
+    ['up', '上传流量'],
+    ['all', '总流量'],
+    ['', isLink ? '连接状态' : '流量占比']
+  ]
+  paint(
+    $('table-head'),
+    '<tr>' +
+      headers
+        .map(([key, t]) => {
+          const selected = key === s.sort
+          return (
+            '<th scope="col" ' +
+            (selected ? 'aria-sort="' + (s.asc ? 'ascending' : 'descending') + '"' : '') +
+            '>' +
+            (key
+              ? '<button data-sort="' +
+                key +
+                '">' +
+                t +
+                (selected ? icon(s.asc ? 'arrow-up' : 'arrow-down') : '') +
+                '</button>'
+              : t) +
+            '</th>'
+          )
+        })
+        .join('') +
+      '</tr>'
+  )
+  const max = overview ? 5 : s.limit
+  const items = rows.slice(0, max).map((r) => {
+    const name = esc(rowName(r))
+    const other = esc(isLink ? role[r.role] : (r.name && r.ip) || r.ipv6 || r.mac?.toUpperCase())
+    const share = sum ? total(r) / sum : 0
+    const portion = esc(percent(share))
+    const color = names.get(r.key) || 'var(--rest)'
+    const bar =
+      '<span class="bar" aria-hidden="true"><span style="--tone:' +
+      color +
+      ';width:' +
+      100 * share +
+      '%"></span></span>'
+    const state = r.present ? '已连接' : '未连接'
+    const meter = isLink
+      ? '<span class="status-dot ' + (r.present ? '' : 'idle') + '"></span><small>' + state + '</small>'
+      : bar + '<small>' + portion + '</small>'
+    const direction = (key) =>
+      format(r[key]) +
+      (showRate ? '<small>' + format(r.recent[key] / d.currentSeconds, true, s.bits) + '</small>' : '')
+    const key = esc(r.key)
+    return (
+      '<tr data-target="' +
+      key +
+      '"><td><button data-target="' +
+      key +
+      '" class="entry" title="' +
+      name +
+      ' ' +
+      other +
+      '">' +
+      '<span class="avatar">' +
+      icon(deviceIcon(r)) +
+      '</span><span class="truncate">' +
+      name +
+      '<small>' +
+      other +
+      '</small></span>' +
+      '<span class="row-mobile summary">' +
+      format(total(r)) +
+      '<small>' +
+      (isLink ? state : portion) +
+      '</small></span>' +
+      '<span class="row-mobile row-arrow">' +
+      icon('chevron-right') +
+      '</span></button>' +
+      '<span class="row-mobile volumes"><span class="down-text">' +
+      icon('arrow-down') +
+      '<span class="sr">下载</span>' +
+      format(r.down) +
+      '</span>' +
+      '<span class="up-text">' +
+      icon('arrow-up') +
+      '<span class="sr">上传</span>' +
+      format(r.up) +
+      '</span>' +
+      (isLink ? '' : bar) +
+      '</span></td>' +
+      '<td>' +
+      direction('down') +
+      '</td><td>' +
+      direction('up') +
+      '</td><td><strong>' +
+      format(total(r)) +
+      '</strong></td>' +
+      '<td><div class="meter">' +
+      meter +
+      icon('chevron-right') +
+      '</div></td></tr>'
+    )
+  })
+  paint($('rows'), items.join(''))
+  $('list-empty').hidden = !!items.length
+  $('list-empty').textContent = q
+    ? '没有匹配的结果，请更换关键词。'
+    : isLink
+      ? '未找到接口记录。'
+      : '所选时段还没有终端记录。'
+  document.querySelector('.more').hidden = overview || rows.length <= max
+  $('sort').value = s.sort
+}
+
+export function help(d) {
+  const summary = d?.first
+    ? '首条记录 ' +
+      stamp(d.first, 'export') +
+      '。最近保存 ' +
+      stamp(d.saved, 'export') +
+      '。已用 ' +
+      format(d.diskBytes) +
+      '，上限 ' +
+      format(d.diskLimit) +
+      '。'
+    : '等待采集服务返回记录。'
+  $('help').innerHTML = [
+    [
+      '外网总量',
+      '总览只统计 ' +
+        esc(d?.wan || 'WAN') +
+        ' 的接收和发送字节，包含路由器自身流量。不同网卡可能经过同一批数据，请勿把它们相加。'
+    ],
+    [
+      '终端统计',
+      '按 MAC 地址统计经过 ' +
+        esc(d?.lan || '局域网接口') +
+        '、与本地网段以外通信的单播流量。局域网内部互传、访问路由器本机的流量不计入终端占比。代理、协议开销和硬件卸载都可能造成差异。'
+    ],
+    [
+      '曲线和时段',
+      '实时显示最近 10 分钟。每 5 秒采样，所选时段内的下载和上传相加得到总流量。曲线可切换为分时流量，点速率单位可切换字节和比特。时间采用浏览器时区，1 MB 为 1,000,000 字节。'
+    ],
+    [
+      '历史记录',
+      '内存保留最近一小时的 5 秒采样。每 15 分钟保存分钟记录，较早的数据按 15 分钟汇总，最多保留 ' +
+        (d?.days || 90) +
+        ' 天。断电可能丢失最近一次保存后的数据。暂停刷新不会停止采集。'
+    ],
+    ['本机存储', summary]
+  ]
+    .map(([heading, body]) => '<h3>' + heading + '</h3><p>' + body + '</p>')
+    .join('')
+}

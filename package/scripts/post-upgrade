@@ -1,0 +1,4 @@
+#!/bin/sh
+[ -z "$IPKG_INSTROOT" ] || exit 0
+rm -f /tmp/luci-indexcache
+if /etc/init.d/wrtflow enabled; then /etc/init.d/wrtflow start; fi

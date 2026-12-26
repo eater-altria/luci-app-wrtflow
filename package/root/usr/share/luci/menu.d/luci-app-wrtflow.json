@@ -1,0 +1,20 @@
+{
+  "admin/status/wrtflow": {
+    "title": "流量监测",
+    "order": 18,
+    "action": {
+      "type": "function",
+      "module": "luci.controller.admin.wrtflow",
+      "function": "dashboard"
+    },
+    "depends": { "acl": ["luci-app-wrtflow"] }
+  },
+  "admin/status/wrtflow/data": {
+    "action": {
+      "type": "function",
+      "module": "luci.controller.admin.wrtflow",
+      "function": "data"
+    },
+    "depends": { "acl": ["luci-app-wrtflow"] }
+  }
+}

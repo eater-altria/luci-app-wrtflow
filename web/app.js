@@ -1,0 +1,408 @@
+import { $, icon, esc, datesFor, stamp, quickDates, csv, rowName, total } from './lib.js'
+import { chart } from './chart.js'
+import { nav, summary, distribution, table, devices, interfaces, help, title } from './panels.js'
+
+for (const node of document.querySelectorAll('[data-icon]')) node.outerHTML = icon(node.dataset.icon)
+const container = $('dashboard')
+const renderChart = chart()
+const s = {
+  view: 'overview',
+  target: 'wan',
+  range: 'live',
+  custom: null,
+  metric: 'speed',
+  bits: false,
+  share: 'all',
+  sort: 'all',
+  asc: false,
+  filter: '',
+  limit: 30,
+  lines: { down: true, up: true },
+  paused: false
+}
+let data = null,
+  controller,
+  timer,
+  received = 0,
+  failure = false
+const currentTime = () =>
+  data ? data.now + Math.floor((Date.now() - received) / 1000) : Math.floor(Date.now() / 1000)
+const unavailable = {
+  unavailable: '采集服务没有响应，请检查路由器上的 wrtflow 服务。',
+  unknown_target: '找不到这台设备或接口的记录，请返回列表重新选择。',
+  invalid_time: '时段无效。请检查起止时间，单次查询不能超过 93 天。',
+  invalid_query: '无法读取查询条件，请重新选择时段。',
+  session: 'LuCI 登录已过期，请重新登录。',
+  network: '暂时无法连接路由器，稍后会自动重试。'
+}
+
+function syncState() {
+  const paused = s.paused
+  const btn = $('pause')
+  btn.innerHTML = icon(paused ? 'play' : 'pause')
+  btn.title = paused ? '恢复刷新' : '暂停刷新'
+  btn.setAttribute('aria-label', btn.title)
+  const status = $('sync')
+  status.classList.toggle('paused', paused)
+  status.classList.toggle('warn', !!failure)
+  const statusLabel = failure
+    ? '更新失败'
+    : paused
+      ? '已暂停'
+      : !data
+        ? '正在连接'
+        : s.range === 'custom'
+          ? '历史记录'
+          : '更新于 ' + stamp(data.last || data.now, 'hms')
+  $('last-update').textContent = statusLabel
+  status.title = statusLabel
+  btn.hidden = s.range === 'custom'
+  for (const b of document.querySelectorAll('[data-range]'))
+    b.setAttribute('aria-pressed', b.dataset.range === s.range)
+  $('calendar').setAttribute('aria-pressed', s.range === 'custom')
+  for (const b of document.querySelectorAll('[data-line]'))
+    b.setAttribute('aria-pressed', s.lines[b.dataset.line])
+  document.querySelector('.export').disabled = !data || !!failure
+}
+
+function render() {
+  nav(s, data)
+  syncState()
+  if (!data) return
+  summary(s, data)
+  distribution(s, data)
+  table(s, data)
+  renderChart(data, s)
+}
+function schedule() {
+  clearTimeout(timer)
+  if (
+    s.paused ||
+    document.hidden ||
+    failure === 'session' ||
+    failure === 'unknown_target' ||
+    failure === 'invalid_time'
+  )
+    return
+  if (s.range === 'custom' && !failure) return
+  const period = failure ? 8000 : s.range === 'live' ? 5000 : s.range === 'hour' ? 10000 : 30000
+  timer = setTimeout(() => load(false), period)
+}
+
+async function load(interactive = true) {
+  clearTimeout(timer)
+  controller?.abort()
+  const request = (controller = new AbortController())
+  const timeout = setTimeout(() => request.abort(), 9000)
+  const [from, to] = datesFor(s.range, currentTime(), s.custom)
+  const params = new URLSearchParams({ from, to, target: s.target })
+  const path = location.pathname.replace(/\/+$/, '') + '/data?' + params.toString()
+  if (interactive) {
+    container.setAttribute('aria-busy', 'true')
+    document.querySelector('.export').disabled = true
+    $('error').hidden = true
+  }
+  try {
+    const response = await fetch(path, {
+      cache: 'no-store',
+      credentials: 'same-origin',
+      signal: request.signal
+    })
+    if ([401, 403].includes(response.status) || response.redirected) throw new Error('session')
+    if (!response.headers.get('content-type')?.includes('application/json')) throw new Error('network')
+    const next = await response.json()
+    if (next.error) throw new Error(next.error)
+    if (
+      !response.ok ||
+      !Array.isArray(next.series) ||
+      !Array.isArray(next.rows) ||
+      next.target !== s.target
+    )
+      throw new Error('network')
+    if (request !== controller) return
+    data = next
+    received = Date.now()
+    failure = false
+    container.hidden = false
+    $('error').hidden = true
+    render()
+  } catch (err) {
+    if (request !== controller) return
+    if (
+      !Object.hasOwn(unavailable, err.message) &&
+      err.name !== 'AbortError' &&
+      !(err instanceof TypeError && err.message.includes('fetch'))
+    )
+      console.error(err)
+    failure = Object.hasOwn(unavailable, err.message) ? err.message : 'network'
+    const login = failure === 'session',
+      back = failure === 'unknown_target'
+    if (interactive || login) container.hidden = true
+    $('error').innerHTML =
+      icon('triangle-alert') +
+      '<span>' +
+      unavailable[failure] +
+      '</span><button data-action="' +
+      (login ? 'login' : back ? 'back' : 'retry') +
+      '">' +
+      (login ? '重新登录' : back ? '返回列表' : '重试') +
+      '</button>'
+    $('error').hidden = false
+    if (login) {
+      data = null
+      $('detail').hidden = true
+      $('notice').hidden = true
+      nav(s, null)
+    }
+    syncState()
+  } finally {
+    clearTimeout(timeout)
+    if (request === controller) {
+      container.setAttribute('aria-busy', 'false')
+      controller = null
+      schedule()
+    }
+  }
+}
+
+function route() {
+  const [view, detail] = location.hash.slice(1).split('/')
+  s.view = ['overview', 'devices', 'interfaces'].includes(view) ? view : 'overview'
+  const id = detail && /^(i|d):[a-zA-Z0-9_.:-]{1,50}$/.test(detail) ? detail : ''
+  s.target =
+    s.view === 'devices'
+      ? id.startsWith('d:')
+        ? id
+        : 'devices'
+      : s.view === 'interfaces' && id.startsWith('i:')
+        ? id
+        : 'wan'
+  s.filter = ''
+  s.limit = 30
+  $('search').value = ''
+  s.sort = 'all'
+  s.asc = false
+  s.lines = { down: true, up: true }
+  nav(s, data)
+  syncState()
+  window.scrollTo({ top: 0, behavior: 'instant' })
+  load()
+}
+function go(view, target) {
+  const hash = '#' + view + (target ? '/' + target : '')
+  if (hash === location.hash) route()
+  else location.hash = hash
+}
+window.addEventListener('hashchange', route)
+function range(preset, custom) {
+  s.range = preset
+  s.custom = custom || null
+  if (preset === 'custom') s.paused = false
+  syncState()
+  load()
+}
+function fillDates(a, b) {
+  $('from').value = stamp(a, 'input')
+  $('to').value = stamp(b, 'input')
+  $('invalid').hidden = true
+}
+function dateDialog() {
+  const now = currentTime()
+  const [a, b] = datesFor(s.range, now, s.custom)
+  fillDates(a < 0 ? now + a : a, b || Math.ceil(now / 60) * 60)
+  $('date-note').textContent =
+    '按浏览器本地时间查询。' + (data?.first ? '最早记录为 ' + stamp(data.first, 'export') + '。' : '')
+  $('dates').showModal()
+}
+$('date-form').addEventListener('submit', (e) => {
+  e.preventDefault()
+  const a = +new Date($('from').value) / 1000
+  const b = +new Date($('to').value) / 1000
+  const invalid = $('invalid')
+  invalid.textContent =
+    !a || !b || b <= a
+      ? '结束时间应晚于开始时间。'
+      : b - a > 93 * 86400
+        ? '请选择 93 天以内的时段。'
+        : a > currentTime() || b > currentTime() + 60
+          ? '请选择当前时间之前的时段。'
+          : ''
+  invalid.hidden = !invalid.textContent
+  if (!invalid.hidden) return
+  $('dates').close()
+  range('custom', [a, b])
+})
+
+let exportData = null
+function exportDialog() {
+  if (!data) return
+  exportData = data
+  $('export-info').textContent =
+    title(s, data) +
+    '，' +
+    stamp(data.from, 'export') +
+    ' 至 ' +
+    stamp(data.to, 'export') +
+    '。流量按字节导出。'
+  for (const b of document.querySelectorAll('[data-save]')) {
+    b.disabled =
+      b.dataset.save === 'series'
+        ? !data.covered
+        : b.dataset.save === 'devices'
+          ? !devices(data).length
+          : !interfaces(data).length
+  }
+  $('download').showModal()
+}
+function save(kind) {
+  const d = exportData
+  if (!d) return
+  const from = stamp(d.from, 'export'),
+    to = stamp(d.to, 'export')
+  const rows =
+    kind === 'series'
+      ? [
+          ['对象', '开始时间', '结束时间', '下载 (B)', '上传 (B)', '总计 (B)', '有效采样 (s)'],
+          ...d.series.map(([a, b, x, y, n]) => [
+            d.target,
+            stamp(a, 'export'),
+            stamp(b, 'export'),
+            n ? x : '',
+            n ? y : '',
+            n ? x + y : '',
+            n
+          ])
+        ]
+      : [
+          [
+            '名称',
+            'IPv4',
+            'IPv6',
+            'MAC',
+            '类型',
+            '开始时间',
+            '结束时间',
+            '下载 (B)',
+            '上传 (B)',
+            '总计 (B)'
+          ],
+          ...(kind === 'devices' ? devices : interfaces)(d).map((r) => [
+            rowName(r),
+            r.ip,
+            r.ipv6,
+            r.mac,
+            r.role,
+            from,
+            to,
+            r.down,
+            r.up,
+            total(r)
+          ])
+        ]
+  const blob = new Blob([csv(rows)], { type: 'text/csv;charset=utf-8' })
+  const link = document.createElement('a')
+  link.href = URL.createObjectURL(blob)
+  link.download =
+    'wrtflow-' + kind + '-' + from.replace(/[-: ]/g, '') + '-' + to.replace(/[-: ]/g, '') + '.csv'
+  document.body.append(link)
+  link.click()
+  link.remove()
+  setTimeout(() => URL.revokeObjectURL(link.href), 30000)
+  $('download').close()
+}
+
+const actions = {
+  back: () => go(s.view),
+  sidebar: () => {
+    const closed = document.body.classList.toggle('no-side')
+    const b = document.querySelector('.toggle-sidebar')
+    b.title = closed ? '展开侧边栏' : '收起侧边栏'
+    b.setAttribute('aria-label', b.title)
+  },
+  pause: () => {
+    s.paused = !s.paused
+    if (s.paused) {
+      clearTimeout(timer)
+      if (controller) {
+        controller.abort()
+        controller = null
+        container.setAttribute('aria-busy', 'false')
+      }
+      render()
+    } else {
+      syncState()
+      load()
+    }
+  },
+  unit: () => {
+    s.bits = !s.bits
+    render()
+  },
+  dates: dateDialog,
+  about: () => {
+    help(data)
+    $('about').showModal()
+  },
+  export: exportDialog,
+  close: (b) => b.closest('dialog')?.close(),
+  retry: () => load(),
+  login: () => location.reload(),
+  more: () => {
+    s.limit += 30
+    table(s, data)
+  }
+}
+document.addEventListener('click', (e) => {
+  const btn = e.target.closest('button,tr[data-target]')
+  if (!btn || btn.disabled) return
+  const v = btn.dataset
+  if (v.action && Object.hasOwn(actions, v.action)) actions[v.action](btn)
+  else if (v.range) range(v.range)
+  else if (v.view) go(v.view)
+  else if (v.target) go(v.target.startsWith('i:') ? 'interfaces' : 'devices', v.target)
+  else if (v.quick) fillDates(...quickDates(v.quick, currentTime(), data?.first))
+  else if (v.save) save(v.save)
+  else if (v.sort) {
+    s.asc = s.sort === v.sort ? !s.asc : v.sort === 'name'
+    s.sort = v.sort
+    table(s, data)
+  } else if (v.line) {
+    const other = v.line === 'down' ? 'up' : 'down'
+    s.lines[v.line] = !s.lines[v.line]
+    if (!s.lines[v.line]) s.lines[other] = true
+    syncState()
+    renderChart(data, s)
+  }
+})
+$('source-options').addEventListener('change', (e) => {
+  const key = e.target.value
+  if (key === 'wan') go(s.view === 'interfaces' ? 'interfaces' : 'overview')
+  else if (key === 'devices') go('devices')
+  else go(key.startsWith('i:') ? 'interfaces' : 'devices', key)
+})
+$('search').addEventListener('input', (e) => {
+  s.filter = e.target.value
+  s.limit = 30
+  if (data) table(s, data)
+})
+$('sort').addEventListener('change', (e) => {
+  s.sort = e.target.value
+  s.asc = s.sort === 'name'
+  table(s, data)
+})
+$('metric').addEventListener('change', (e) => {
+  s.metric = e.target.value
+  renderChart(data, s)
+})
+$('share-mode').addEventListener('change', (e) => {
+  s.share = e.target.value
+  distribution(s, data)
+})
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) clearTimeout(timer)
+  else if (!s.paused && s.range !== 'custom') load(false)
+})
+window.addEventListener('online', () => {
+  if (!s.paused) load(false)
+})
+route()

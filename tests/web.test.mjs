@@ -1,0 +1,78 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import {
+  csv,
+  esc,
+  datesFor,
+  quickDates,
+  slicesFor,
+  quantity,
+  format,
+  percent,
+  sortRows,
+  stamp
+} from '../web/lib.js'
+import { plotModel, smooth } from '../web/chart.js'
+import { fixture } from '../tools/preview.mjs'
+
+test('units distinguish bits, bytes, rates and zero', () => {
+  assert.equal(format(1234000), '1.23 MB')
+  assert.equal(format(125000, true, true), '1 Mbit/s')
+  assert.equal(format(0, true), '0 B/s')
+  assert.deepEqual(quantity(999999), ['1', 'MB'])
+  assert.equal(percent(0.0002), '<0.1%')
+  assert.equal(percent(0), '0%')
+})
+test('local time boundaries and date selection', () => {
+  const now = +new Date('2026-11-20T14:31:06') / 1000
+  assert.equal(stamp(datesFor('today', now)[0], 'input'), '2026-11-20T00:00')
+  assert.deepEqual(datesFor('live', now), [-600, 0])
+  assert.deepEqual(datesFor('custom', now, [1, 2]), [1, 2])
+  assert.deepEqual(
+    quickDates('yesterday', now).map((t) => stamp(t, 'input')),
+    ['2026-11-19T00:00', '2026-11-20T00:00']
+  )
+  assert.equal(stamp(quickDates('month', now)[0], 'input'), '2026-11-01T00:00')
+})
+test('donut includes tail, has a correct denominator for each direction, and handles zero', () => {
+  const rows = fixture(new URLSearchParams('from=-3600')).rows.filter((r) => r.role === 'device')
+  for (const mode of ['all', 'down', 'up']) {
+    const { sum, top } = slicesFor(rows, mode)
+    assert.equal(top.length, 5)
+    assert.equal(
+      sum,
+      rows.reduce((a, r) => a + (mode === 'all' ? r.down + r.up : r[mode]), 0)
+    )
+    assert.equal(
+      sum,
+      top.reduce((a, r) => a + r.amount, 0)
+    )
+    assert.equal(top[0].key, sortRows(rows, mode)[0].key)
+  }
+  assert.deepEqual(slicesFor([{ up: 0, down: 0 }], 'all'), { sum: 0, top: [] })
+})
+test('escape untrusted host names and quote CSV fields', () => {
+  assert.equal(esc('<b>&"'), '&lt;b&gt;&amp;&quot;')
+  assert.equal(csv([['=1+1', '  +job', 'a"b', 3]]), '\uFEFF"\'=1+1","\'  +job","a""b","3"\r\n')
+})
+test('chart uses observed seconds, with gaps and hideable series', () => {
+  const raw = [
+    [0, 5, 120, 80, 2],
+    [5, 10, 0, 0, 0],
+    [10, 15, 0, 10000, 5]
+  ]
+  const m = plotModel(raw, 'speed', false, { down: true, up: false })
+  assert.equal(m.values[0].d, 60)
+  assert.equal(m.max, 60)
+  assert.equal(m.values[1].n, 0)
+  assert.equal(plotModel(raw, 'speed', true, { down: true, up: true }).unit, 'Kbit/s')
+  assert.equal(plotModel(raw, 'bytes', true, { down: true, up: true }).max, 10000)
+  assert.equal(smooth([[1, 2]]), 'M1,2')
+  assert.ok(
+    !smooth([
+      [0, 1],
+      [1, 3],
+      [2, 0]
+    ]).includes('NaN')
+  )
+})

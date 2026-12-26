@@ -1,0 +1,203 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="light dark">
+  <title>流量监测</title>
+  <link rel="icon" href="data:,">
+  <style>/*__CSS__*/</style>
+</head>
+<body>
+  <!--__ICONS__-->
+  <a href="#main" class="skip">跳到流量图表</a>
+  <aside class="sidebar" aria-label="侧边栏">
+    <div class="brand">
+      <svg viewBox="0 0 44 44" aria-hidden="true" class="logomark">
+        <defs>
+          <linearGradient id="logo-sky" x1="0" y1="0" x2="0.85" y2="1">
+            <stop stop-color="#24b6ff"/><stop offset="1" stop-color="#1256ed"/>
+          </linearGradient>
+          <clipPath id="squircle"><path d="M22 0C5 0 0 3 0 22S5 44 22 44 44 41 44 22 39 0 22 0Z"/></clipPath>
+        </defs>
+        <g clip-path="url(#squircle)">
+          <path fill="url(#logo-sky)" d="M0 0H44V44H0Z"/>
+          <path d="M-1 31C9 33 13 22 22 27S35 40 46 27V48H-1Z" fill="#2bd6ff" opacity=".65"/>
+          <path d="M7 24H13L18 13L24 31L30 19H37" fill="none" stroke="white" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round"/>
+        </g>
+      </svg>
+      <div><strong>流量监测</strong><div id="router" class="muted">WRTFlow</div></div>
+    </div>
+    <nav class="nav" id="navigation" aria-label="流量视图"></nav>
+    <section class="shortcuts">
+      <h2>快速查看</h2>
+      <div id="links"></div>
+    </section>
+    <div class="sidebar-foot">
+      <button data-action="about"><i data-icon="info"></i>统计说明</button>
+      <a class="return" href="/cgi-bin/luci/admin/status/overview"><i data-icon="arrow-up-left"></i>返回 LuCI</a>
+    </div>
+  </aside>
+
+  <main id="main" tabindex="-1">
+    <div class="container">
+      <header class="top">
+        <button class="icon-button toggle-sidebar" data-action="sidebar" aria-label="收起侧边栏" title="收起侧边栏"><i data-icon="panel-left"></i></button>
+        <button class="icon-button back" data-action="back" aria-label="返回列表" hidden><i data-icon="chevron-left"></i></button>
+        <h1 id="heading">网络总览</h1>
+        <div class="tools">
+          <div class="sync" id="sync"><span class="status-dot"></span><span id="last-update">正在连接</span></div>
+          <button class="icon-button" id="pause" data-action="pause" aria-label="暂停刷新" title="暂停刷新"><i data-icon="pause"></i></button>
+          <button class="export" data-action="export" aria-label="导出 CSV" title="导出 CSV"><i data-icon="share"></i><span>导出</span></button>
+          <button class="icon-button mobile-info" data-action="about" aria-label="统计说明"><i data-icon="info"></i></button>
+        </div>
+      </header>
+
+      <div class="filters">
+        <div class="segments" role="group" aria-label="选择时段" id="presets">
+          <button data-range="live" aria-pressed="true">实时</button>
+          <button data-range="hour" aria-pressed="false">1 小时</button>
+          <button data-range="today" aria-pressed="false">今天</button>
+          <button data-range="week" aria-pressed="false">7 天</button>
+          <button data-range="month" aria-pressed="false">30 天</button>
+        </div>
+        <button class="calendar" id="calendar" data-action="dates" aria-haspopup="dialog">
+          <i data-icon="calendar-days"></i><span id="calendar-text">自定时段</span><i data-icon="chevron-down"></i>
+        </button>
+        <div class="period muted" id="period"></div>
+      </div>
+      <div id="notice" class="notice" role="status" hidden></div>
+      <div class="banner" id="error" role="alert" hidden></div>
+      <div id="detail" hidden></div>
+
+      <div id="dashboard" aria-busy="true">
+        <div class="visuals">
+          <section class="panel timeline" aria-labelledby="trend-title">
+            <div class="panel-heading">
+              <h2 id="trend-title">流量趋势</h2>
+              <label class="source" id="source">
+                <span class="truncate" id="source-name"></span><i data-icon="chevron-down"></i>
+                <select id="source-options" aria-label="切换统计对象"></select>
+              </label>
+              <div class="select" id="metric-select">
+                <select id="metric" aria-label="趋势图指标">
+                  <option value="speed">传输速率</option><option value="bytes">分时流量</option>
+                </select>
+                <i data-icon="chevron-down"></i>
+              </div>
+            </div>
+            <div class="stats" id="stats">
+              <div><span>下载</span><strong>—</strong></div>
+              <div><span>上传</span><strong>—</strong></div>
+              <div><span>总流量</span><strong>—</strong></div>
+            </div>
+            <div class="plot" id="plot">
+              <div id="plot-area" role="slider" tabindex="0" aria-label="按左右键查看各时间点的流量" aria-valuemin="0" aria-valuemax="0" aria-valuenow="0" aria-describedby="chart-summary"></div>
+              <div class="chart-cursor" id="cursor" hidden><div></div><div></div></div>
+              <div class="tooltip" id="tooltip" hidden></div>
+              <div id="chart-empty" class="empty">正在读取采样记录…</div>
+            </div>
+            <div class="chart-foot">
+              <div class="legend" role="group" aria-label="显示曲线">
+                <button data-line="down" aria-pressed="true"><span class="key down"></span>下载</button>
+                <button data-line="up" aria-pressed="true"><span class="key up"></span>上传</button>
+              </div>
+              <button id="unit" data-action="unit" title="切换显示单位">MB/s</button>
+              <span id="chart-summary" class="sr"></span>
+            </div>
+          </section>
+
+          <section class="panel distribution" aria-labelledby="share-title">
+            <div class="panel-heading">
+              <h2 id="share-title">终端占比</h2>
+              <div class="select" id="share-filter">
+                <select id="share-mode" aria-label="占比统计方向">
+                  <option value="all">总流量</option><option value="down">下载</option><option value="up">上传</option>
+                </select><i data-icon="chevron-down"></i>
+              </div>
+            </div>
+            <div id="breakdown">
+              <div id="ring"></div>
+              <div id="slices"></div>
+            </div>
+          </section>
+        </div>
+
+        <section class="panel ranking" aria-labelledby="list-title">
+          <div class="panel-heading list-heading">
+            <h2 id="list-title">终端排行</h2><span class="count" id="count"></span>
+            <div class="list-tools">
+              <label class="search" id="search-wrap">
+                <i data-icon="search"></i>
+                <input type="search" id="search" autocomplete="off" aria-label="搜索设备名称、IP 或 MAC" placeholder="搜索设备或 IP">
+              </label>
+              <button class="text-button" id="all" data-view="devices">查看全部<i data-icon="chevron-right"></i></button>
+              <div class="select sort-select">
+                <select id="sort" aria-label="排列顺序">
+                  <option value="all">总流量</option><option value="down">下载</option>
+                  <option value="up">上传</option><option value="name">名称</option>
+                </select><i data-icon="arrow-down-wide-narrow"></i>
+              </div>
+            </div>
+          </div>
+          <table>
+            <caption class="sr" id="caption">按流量排序的终端设备，选择名称查看详情</caption>
+            <thead id="table-head"></thead>
+            <tbody id="rows"></tbody>
+          </table>
+          <div id="list-empty" class="empty" hidden></div>
+          <button class="text-button more" data-action="more" hidden>显示更多</button>
+        </section>
+        <footer><span id="coverage"></span><button data-action="about">统计口径<i data-icon="info"></i></button></footer>
+      </div>
+    </div>
+  </main>
+  <nav class="tabs nav" id="tabs" aria-label="流量视图"></nav>
+  <dialog id="dates" aria-labelledby="dates-title">
+    <form id="date-form">
+      <div class="dialog-head">
+        <h2 id="dates-title">自定时段</h2>
+        <button class="icon-button" type="button" data-action="close" aria-label="关闭"><i data-icon="x"></i></button>
+      </div>
+      <div class="quick" role="group" aria-label="常用时段">
+        <button type="button" data-quick="yesterday">昨天</button>
+        <button type="button" data-quick="24h">过去 24 小时</button>
+        <button type="button" data-quick="month">本月</button>
+        <button type="button" data-quick="all">全部记录</button>
+      </div>
+      <label class="date-field">开始时间<input required id="from" type="datetime-local"></label>
+      <label class="date-field">结束时间<input required id="to" type="datetime-local"></label>
+      <p class="note" id="date-note"></p>
+      <p class="invalid" role="alert" hidden id="invalid"></p>
+      <div class="dialog-actions">
+        <button type="button" class="plain" data-action="close">取消</button>
+        <button class="primary" type="submit">应用时段</button>
+      </div>
+    </form>
+  </dialog>
+  <dialog id="about" aria-labelledby="about-title">
+    <div class="dialog-head">
+      <h2 id="about-title">统计说明</h2>
+      <button class="icon-button" data-action="close" aria-label="关闭"><i data-icon="x"></i></button>
+    </div>
+    <div id="help"></div>
+    <div class="dialog-actions">
+      <a class="return text-button" href="/cgi-bin/luci/admin/status/overview">返回 LuCI</a>
+      <button class="primary" data-action="close">完成</button>
+    </div>
+  </dialog>
+  <dialog id="download" aria-labelledby="download-title">
+    <div class="dialog-head">
+      <h2 id="download-title">导出 CSV</h2>
+      <button class="icon-button" data-action="close" aria-label="关闭"><i data-icon="x"></i></button>
+    </div>
+    <p class="note" id="export-info"></p>
+    <div class="choices">
+      <button data-save="series"><i data-icon="chart-line"></i>当前趋势<i data-icon="download"></i></button>
+      <button data-save="devices"><i data-icon="monitor-smartphone"></i>终端设备<i data-icon="download"></i></button>
+      <button data-save="interfaces"><i data-icon="ethernet-port"></i>网络接口<i data-icon="download"></i></button>
+    </div>
+  </dialog>
+  <script>/*__JS__*/</script>
+</body>
+</html>

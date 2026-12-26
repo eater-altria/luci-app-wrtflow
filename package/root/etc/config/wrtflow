@@ -1,0 +1,6 @@
+config monitor 'main'
+	option wan 'wan'
+	option lan 'lan'
+	option days '90'
+	option limit '16'
+	option history '/usr/lib/wrtflow'

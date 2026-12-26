@@ -1,0 +1,8 @@
+.work/
+node_modules/
+build/
+dist/
+.env
+.env.*
+*.log
+.DS_Store

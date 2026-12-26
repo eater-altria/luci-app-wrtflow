@@ -1,0 +1,398 @@
+package main
+
+import (
+	"errors"
+	"sort"
+	"strings"
+)
+
+const (
+	sampleSeconds = int64(5)
+	minute        = int64(60)
+	hour          = 60 * minute
+	day           = 24 * hour
+	quarter       = 15 * minute
+	maxReadings   = 550000
+	maxEntities   = 1024
+	maxFrames     = 16000
+)
+
+// Frames are half-open time intervals. A missing frame is a gap, never a
+// zero-rate sample. Interfaces include idle counters. Idle clients are sparse.
+type Bytes struct {
+	Down uint64 `json:"down"`
+	Up   uint64 `json:"up"`
+}
+
+func (b *Bytes) add(v Bytes) {
+	b.Down += v.Down
+	b.Up += v.Up
+}
+
+// Difference of integer prefixes conserves every byte when splitting a bin.
+// The divisor never exceeds the 15-minute retention tier.
+func (b Bytes) part(a, z, duration int64) Bytes {
+	if a == 0 && z == duration {
+		return b
+	}
+	slice := func(x uint64) uint64 {
+		q, r := x/uint64(duration), x%uint64(duration)
+		return q*uint64(z-a) + r*uint64(z)/uint64(duration) - r*uint64(a)/uint64(duration)
+	}
+	return Bytes{slice(b.Down), slice(b.Up)}
+}
+
+type Value struct {
+	Key string `json:"k"`
+	Bytes
+}
+
+type Frame struct {
+	Start   int64   `json:"a"`
+	End     int64   `json:"z"`
+	Clients bool    `json:"c"`
+	Values  []Value `json:"v"`
+}
+
+type Entity struct {
+	Key     string `json:"key"`
+	Name    string `json:"name"`
+	Role    string `json:"role"`
+	IP      string `json:"ip,omitempty"`
+	IPv6    string `json:"ipv6,omitempty"`
+	MAC     string `json:"mac,omitempty"`
+	Seen    int64  `json:"seen,omitempty"`
+	Present bool   `json:"present,omitempty"`
+}
+
+// Sorted readings begin with sparse device counters, followed by every
+// observed interface (including idle ones) and, when present, the WAN.
+// Compare the latter keys only. Device churn must not fragment each minute.
+func sameCoverage(a, b Frame) bool {
+	if a.Clients != b.Clients {
+		return false
+	}
+	links := func(values []Value) []Value {
+		for len(values) > 0 && strings.HasPrefix(values[0].Key, "d:") {
+			values = values[1:]
+		}
+		return values
+	}
+	x, y := links(a.Values), links(b.Values)
+	if len(x) != len(y) {
+		return false
+	}
+	for i, v := range x {
+		if v.Key != y[i].Key {
+			return false
+		}
+	}
+	return true
+}
+
+// Rollups never bridge outages or a change in coverage. A device that
+// disappears contributes nothing, while a reset interface needs a new baseline.
+func combine(dst []Frame, f Frame, step int64) []Frame {
+	for f.Start < f.End {
+		end := min(f.End, (f.Start/step+1)*step)
+		part := f
+		if end != f.End {
+			part.End = end
+			rest := make([]Value, len(f.Values))
+			part.Values = make([]Value, len(f.Values))
+			for i, v := range f.Values {
+				left := v.part(0, end-f.Start, f.End-f.Start)
+				part.Values[i] = Value{v.Key, left}
+				rest[i] = Value{v.Key, Bytes{v.Down - left.Down, v.Up - left.Up}}
+			}
+			f.Values = rest
+		}
+		f.Start = end
+		if len(dst) == 0 || dst[len(dst)-1].End != part.Start ||
+			dst[len(dst)-1].Start/step != part.Start/step || !sameCoverage(dst[len(dst)-1], part) {
+			dst = append(dst, part)
+			continue
+		}
+		last := &dst[len(dst)-1]
+		// Values are sorted. Keep new arrays independent of the input frames,
+		// which may also be used by snapshots and concurrent queries.
+		values := make([]Value, 0, max(len(last.Values), len(part.Values)))
+		x, y := last.Values, part.Values
+		for len(x) > 0 && len(y) > 0 {
+			switch {
+			case x[0].Key < y[0].Key:
+				values = append(values, x[0])
+				x = x[1:]
+			case x[0].Key > y[0].Key:
+				values = append(values, y[0])
+				y = y[1:]
+			default:
+				v := x[0]
+				v.add(y[0].Bytes)
+				values = append(values, v)
+				x = x[1:]
+				y = y[1:]
+			}
+		}
+		values = append(values, x...)
+		values = append(values, y...)
+		last.Values = values
+		last.End = end
+	}
+	return dst
+}
+
+type History struct {
+	// Oldest first. Each sample lives in exactly one tier.
+	tiers     [3][]Frame
+	entities  map[string]Entity
+	readings  int
+	retention int64
+	limited   bool
+}
+
+func newHistory(days int) *History {
+	return &History{retention: int64(days) * day, entities: make(map[string]Entity)}
+}
+
+func (h *History) first() int64 {
+	for _, tier := range h.tiers {
+		if len(tier) > 0 {
+			return tier[0].Start
+		}
+	}
+	return 0
+}
+func (h *History) last() int64 {
+	for i := 2; i >= 0; i-- {
+		if n := len(h.tiers[i]); n > 0 {
+			return h.tiers[i][n-1].End
+		}
+	}
+	return 0
+}
+
+func (h *History) pop(t int) Frame {
+	f := h.tiers[t][0]
+	h.readings -= len(f.Values)
+	h.tiers[t][0] = Frame{}
+	h.tiers[t] = h.tiers[t][1:]
+	return f
+}
+
+func (h *History) push(t int, f Frame) {
+	if t == 2 {
+		h.tiers[t] = append(h.tiers[t], f)
+		h.readings += len(f.Values)
+		return
+	}
+	step := []int64{quarter, minute}[t]
+	// At most two partial edge bins when migrating an unaligned interval.
+	rows := h.tiers[t]
+	prev := len(rows)
+	if prev > 0 {
+		h.readings -= len(rows[prev-1].Values)
+	}
+	rows = combine(rows, f, step)
+	for i := max(0, prev-1); i < len(rows); i++ {
+		h.readings += len(rows[i].Values)
+	}
+	h.tiers[t] = rows
+}
+
+func (h *History) age(now int64) {
+	for t := 2; t >= 1; t-- {
+		cut := []int64{0, (now - 2*day) / day * day, (now - hour) / minute * minute}[t]
+		for len(h.tiers[t]) > 0 && h.tiers[t][0].End <= cut {
+			h.push(t-1, h.pop(t))
+		}
+	}
+	h.trim(now)
+}
+
+func (h *History) trim(now int64) {
+	for t := range h.tiers {
+		for len(h.tiers[t]) > 0 {
+			if h.tiers[t][0].End > now-h.retention {
+				if h.readings <= maxReadings && len(h.tiers[0])+len(h.tiers[1])+len(h.tiers[2]) <= maxFrames {
+					return
+				}
+				h.limited = true
+			}
+			h.pop(t)
+		}
+	}
+}
+
+func (h *History) add(f Frame) bool {
+	if f.Start < h.last() || f.Start >= f.End || f.End-f.Start > sampleSeconds*3 {
+		return false
+	}
+	sort.Slice(f.Values, func(i, j int) bool { return f.Values[i].Key < f.Values[j].Key })
+	h.push(2, f)
+	h.age(f.End)
+	return true
+}
+
+func (h *History) visit(start, end int64, fn func(Frame)) {
+	for _, tier := range h.tiers {
+		i := sort.Search(len(tier), func(i int) bool { return tier[i].End > start })
+		for ; i < len(tier) && tier[i].Start < end; i++ {
+			fn(tier[i])
+		}
+	}
+}
+
+type Query struct {
+	From   int64  `json:"from"`
+	To     int64  `json:"to"`
+	Target string `json:"target"`
+}
+
+type Row struct {
+	Entity
+	Bytes
+	Recent Bytes `json:"recent"`
+}
+type Status struct {
+	Router      string `json:"router"`
+	WAN         string `json:"wan"`
+	LAN         string `json:"lan"`
+	DeviceError string `json:"deviceError,omitempty"`
+	StoreError  string `json:"storeError,omitempty"`
+	Offload     bool   `json:"hardwareOffload,omitempty"`
+	Saved       int64  `json:"saved"`
+	DiskBytes   int64  `json:"diskBytes"`
+	DiskLimit   int64  `json:"diskLimit"`
+	MemoryLimit bool   `json:"limited,omitempty"`
+	Days        int    `json:"days"`
+}
+type Result struct {
+	Status
+	Query
+	Now            int64      `json:"now"`
+	First          int64      `json:"first"`
+	Last           int64      `json:"last"`
+	Step           int64      `json:"step"`
+	Resolution     int64      `json:"resolution"`
+	Covered        int64      `json:"covered"`
+	ClientSeconds  int64      `json:"clientSeconds"`
+	CurrentSeconds int64      `json:"currentSeconds"`
+	Total          Bytes      `json:"total"`
+	Recent         Bytes      `json:"recent"`
+	Series         [][5]int64 `json:"series"` // start, end, down, up, observed seconds
+	Rows           []Row      `json:"rows"`
+}
+
+func chartStep(span, resolution int64) int64 {
+	for _, s := range []int64{5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200, 10800, 21600, 43200, 86400, 172800} {
+		if s >= resolution && span <= s*180 {
+			return s
+		}
+	}
+	return day * 2
+}
+
+func (h *History) query(q Query, status Status, now int64) (Result, error) {
+	last := h.last()
+	if q.To == 0 {
+		q.To = last
+		if last == 0 {
+			q.To = now
+		}
+	}
+	if q.From < 0 {
+		q.From += q.To
+	}
+	if q.From < 1 || q.To <= q.From || q.To-q.From > day*93 || q.To > now+day || len(q.Target) > 64 {
+		return Result{}, errors.New("invalid_time")
+	}
+	if q.Target != "wan" && q.Target != "devices" {
+		if _, ok := h.entities[q.Target]; !ok {
+			return Result{}, errors.New("unknown_target")
+		}
+	}
+	r := Result{Query: q, Status: status, Now: now, First: h.first(), Last: last, Resolution: sampleSeconds, Rows: []Row{}}
+	r.MemoryLimit = h.limited
+	rows := make(map[string]*Row, len(h.entities))
+	for k, e := range h.entities {
+		if k != "wan" {
+			rows[k] = &Row{Entity: e}
+		}
+	}
+	// Do not manufacture zeros before installation, or inflate speeds across
+	// reboots. Clip only the graph domain, never the requested totals.
+	lo, hi := max(q.From, r.First), min(q.To, last)
+	if hi <= lo {
+		lo = q.From
+		hi = q.To
+	}
+	h.visit(q.From, q.To, func(f Frame) { r.Resolution = max(r.Resolution, f.End-f.Start) })
+	r.Step = chartStep(hi-lo, r.Resolution)
+	base := lo / r.Step * r.Step
+	r.Series = make([][5]int64, (hi-base+r.Step-1)/r.Step)
+	for i := range r.Series {
+		a := base + int64(i)*r.Step
+		r.Series[i] = [5]int64{max(a, lo), min(a+r.Step, hi), 0, 0, 0}
+	}
+	clients := q.Target == "devices" || strings.HasPrefix(q.Target, "d:")
+	h.visit(q.From, q.To, func(f Frame) {
+		visible := clients && f.Clients
+		a, z := max(q.From, f.Start), min(q.To, f.End)
+		if f.Clients {
+			r.ClientSeconds += z - a
+		}
+		var selected, selectedRecent Bytes
+		recent := f.End == last && q.To >= last && now-last <= sampleSeconds*3 && f.End-f.Start <= sampleSeconds*3
+		if recent {
+			r.CurrentSeconds = f.End - f.Start
+		}
+		for _, v := range f.Values {
+			// Clip per entity first, including integer rounding, so that the
+			// device breakdown, graph and CSV always agree exactly.
+			clipped := v.part(a-f.Start, z-f.Start, f.End-f.Start)
+			if row := rows[v.Key]; row != nil {
+				row.add(clipped)
+				if recent {
+					row.Recent = v.Bytes
+				}
+			}
+			if v.Key == q.Target || (q.Target == "devices" && strings.HasPrefix(v.Key, "d:")) {
+				selected.add(clipped)
+				selectedRecent.add(v.Bytes)
+				visible = true
+			}
+		}
+		if !visible {
+			return
+		}
+		if recent {
+			r.Recent = selectedRecent
+		}
+		r.Covered += z - a
+		begin := a
+		for a < z {
+			p := &r.Series[(a-base)/r.Step]
+			end := min(z, p[1])
+			b := selected.part(a-begin, end-begin, z-begin)
+			r.Total.add(b)
+			p[2] += int64(b.Down)
+			p[3] += int64(b.Up)
+			p[4] += end - a
+			a = end
+		}
+	})
+	for _, row := range rows {
+		if row.Present || row.Up+row.Down > 0 || row.Key == q.Target || (row.Seen >= q.From && row.Seen <= q.To) {
+			r.Rows = append(r.Rows, *row)
+		}
+	}
+	sort.Slice(r.Rows, func(i, j int) bool {
+		a, b := r.Rows[i], r.Rows[j]
+		if a.Up+a.Down != b.Up+b.Down {
+			return a.Up+a.Down > b.Up+b.Down
+		}
+		return a.Key < b.Key
+	})
+	return r, nil
+}
