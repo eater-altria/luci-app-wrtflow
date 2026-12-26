@@ -399,6 +399,23 @@ func (h *History) age(now int64) {
 	h.trim(now)
 }
 
+// Always slice the original bucket, not its already rounded remainder.
+// Device counters may have a shorter byte domain than the shared frame.
+// Keep the column order intact for the peak index and frozen snapshots.
+func (h *History) retainedTail(cut int64) Frame {
+	f := h.retentionBase
+	values := make([]Value, len(f.Values))
+	for i, v := range f.Values {
+		start := f.Start
+		if strings.HasPrefix(v.Key, "d:") {
+			start = counterStart(f, h.entities[v.Key].First)
+		}
+		duration := f.End - start
+		values[i] = Value{v.Key, v.part(max(cut, start)-start, duration, duration)}
+	}
+	return Frame{cut, f.End, f.Clients, values}
+}
+
 func (h *History) trim(now int64) {
 	cut := now - h.retention
 	h.reduce(cut)
@@ -416,7 +433,7 @@ func (h *History) trim(now int64) {
 		if h.retentionBase.End != f.End {
 			h.retentionBase = f
 		}
-		row := clip(h.retentionBase, cut, f.End)
+		row := h.retainedTail(cut)
 		p := h.peaks[f.Start]
 		delete(h.peaks, f.Start)
 		if len(p) > 0 {
