@@ -31,9 +31,9 @@ function observe() {
   }
   function hasName(entry) {
     const label = entry?.querySelector(':scope > .truncate')
-    return visible(entry) && visible(label) && hasText(label)
+    return visible(entry) && visible(label) && hasText(label, true)
   }
-  function hasText(label) {
+  function hasText(label, allowBelowFold = false) {
     // The direct text is the name. The nested small can remain visible
     // independently, even when the label inherits visibility: hidden.
     const text = [...label.childNodes].find((n) => n.nodeType === Node.TEXT_NODE && n.data.trim())
@@ -41,7 +41,17 @@ function observe() {
     const range = document.createRange()
     range.selectNodeContents(text)
     const box = range.getBoundingClientRect()
-    return box.width > 0 && box.height > 0
+    if (box.width <= 0 || box.height <= 0) return false
+    const style = getComputedStyle(label)
+    if (/[,/]\s*0(?:\.0+)?\)$/.test(style.webkitTextFillColor || style.color)) return false
+    // A non-empty bounding box can be fully clipped. Hit-test within
+    // the first glyph, which also works when a long name is truncated.
+    const x = box.left + Math.min(4, box.width / 2)
+    const y = box.top + box.height / 2
+    // The ranking can sit below the fold. Its text must be laid out,
+    // but the benchmark never scrolls an otherwise fresh document.
+    if (allowBelowFold && y >= innerHeight) return style.clipPath === 'none'
+    return label.contains(document.elementFromPoint(x, y))
   }
   function frame() {
     const error = document.querySelector('#error:not([hidden])')
