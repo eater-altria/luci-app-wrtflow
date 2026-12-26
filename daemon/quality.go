@@ -99,7 +99,14 @@ type qualitySpeed struct {
 	Loaded    *float64 `json:"loaded"`
 	OK        bool     `json:"ok"`
 }
+
+// A bucket counts all interfaces that redialed in one sample second.
+type qualityRedial struct {
+	At    int64 `json:"at"`
+	Count int   `json:"count"`
+}
 type qualityHistory struct {
+	Redials   []qualityRedial `json:"redials"`
 	LastSpeed int64           `json:"lastSpeed,omitempty"`
 	Spans     []qualitySpan   `json:"spans"`
 	Changes   []qualityChange `json:"changes"`
@@ -164,12 +171,12 @@ func newQuality() Module {
 	}, Read: q.read, Write: q.write, Run: q.run, Sample: q.sample, Snapshot: func() any {
 		q.Lock()
 		defer q.Unlock()
-		return qualityHistory{LastSpeed: q.lastSpeed, Spans: slices.Clone(q.Spans), Changes: slices.Clone(q.Changes), Speeds: slices.Clone(q.Speeds)}
+		return qualityHistory{Redials: append([]qualityRedial{}, q.Redials...), LastSpeed: q.lastSpeed, Spans: slices.Clone(q.Spans), Changes: slices.Clone(q.Changes), Speeds: slices.Clone(q.Speeds)}
 	}, Restore: q.restore}
 }
 func (q *qualityState) restore(raw json.RawMessage) error {
 	var h qualityHistory
-	if len(raw) > 1<<20 || decodeArgs(raw, &h) != nil || len(h.Spans) > 4096 || len(h.Changes) > 512 || len(h.Speeds) > 64 {
+	if len(raw) > 1<<20 || decodeArgs(raw, &h) != nil || len(h.Redials) > 3600 || len(h.Spans) > 4096 || len(h.Changes) > 512 || len(h.Speeds) > 64 {
 		return errInvalid
 	}
 	var end int64
@@ -179,6 +186,7 @@ func (q *qualityState) restore(raw json.RawMessage) error {
 		}
 		end = s.End
 	}
+	legacy := h.Redials == nil
 	for _, e := range h.Changes {
 		if e.At <= 0 || !validNetwork.MatchString(e.Name) {
 			return errInvalid
@@ -189,12 +197,22 @@ func (q *qualityState) restore(raw json.RawMessage) error {
 				return errInvalid
 			}
 		case "wan.down", "wan.up", "wan.redial":
+			if legacy && e.Kind == "wan.redial" {
+				h.addRedial(e.At)
+			}
 			if e.Address != "" {
 				return errInvalid
 			}
 		default:
 			return errInvalid
 		}
+	}
+	var previous int64
+	for _, bucket := range h.Redials {
+		if bucket.At <= previous || bucket.At > 253402300799 || bucket.Count < 1 || bucket.Count > 64 {
+			return errInvalid
+		}
+		previous = bucket.At
 	}
 	if h.LastSpeed < 0 || h.LastSpeed > 253402300799 {
 		return errInvalid
@@ -226,12 +244,20 @@ func qualityTail[T any](a []T, v T, n int) []T {
 	}
 	return append(a, v)
 }
+func (h *qualityHistory) addRedial(at int64) {
+	if n := len(h.Redials); n > 0 && h.Redials[n-1].At == at {
+		h.Redials[n-1].Count++
+		return
+	}
+	h.Redials = qualityTail(h.Redials, qualityRedial{At: at, Count: 1}, 3600)
+}
 func (q *qualityState) sample(r *Runtime, s Sample) {
 	q.Lock()
 	defer q.Unlock()
+	live := r.now().Unix()
 	now := s.End
 	if now <= 0 {
-		now = r.now().Unix()
+		now = live
 	}
 	if now < q.at || q.at == 0 && len(q.Spans) > 0 && q.Spans[len(q.Spans)-1].End > now {
 		// Keep only coverage preceding the new baseline. Never bridge the clock jump.
@@ -245,9 +271,15 @@ func (q *qualityState) sample(r *Runtime, s Sample) {
 		q.prev = nil
 		q.at = 0
 		q.wan = ""
-		if q.lastProbe > now {
+		if q.lastProbe > live {
 			q.resetProbes()
 		}
+	}
+	for len(q.Redials) > 0 && q.Redials[0].At <= now-3600 {
+		q.Redials = q.Redials[1:]
+	}
+	for len(q.Redials) > 0 && q.Redials[len(q.Redials)-1].At > now {
+		q.Redials = q.Redials[:len(q.Redials)-1]
 	}
 	continuous := s.Valid && q.at > 0 && now > q.at && now-q.at <= 300
 	if now <= q.at {
@@ -293,6 +325,7 @@ func (q *qualityState) sample(r *Runtime, s Sample) {
 			}
 		}
 		if ok && w.Up && (!old.Up || w.Uptime > 0 && w.Uptime < old.Uptime) {
+			q.addRedial(now)
 			emit("wan.redial", "")
 		}
 		for j, p := range []*string{&w.IPv4, &w.IPv6} {
@@ -336,7 +369,8 @@ func (q *qualityState) sample(r *Runtime, s Sample) {
 	} else if !unknown {
 		q.wan = "down"
 	}
-	q.publish(r, now)
+	m, _ := q.analysisAt(now, live)
+	r.SetSignals("quality", m)
 }
 
 type qualityDay struct {

@@ -264,6 +264,12 @@ func qualityMeasure(ctx context.Context, t qualityTarget, p *qualityProbe) bool 
 	return false
 }
 func (q *qualityState) analysis(now int64) (map[string]float64, []string) {
+	return q.analysisAt(now, now)
+}
+
+// Sample endpoints describe WAN history. A probe may finish while the
+// collector is still working, so its freshness uses the runtime clock.
+func (q *qualityState) analysisAt(now, live int64) (map[string]float64, []string) {
 	m := map[string]float64{}
 	issues := []string{}
 	if now >= q.at && now-q.at <= 300 && q.wan != "" {
@@ -273,10 +279,10 @@ func (q *qualityState) analysis(now int64) (map[string]float64, []string) {
 			issues = append(issues, "wan:telemetry")
 		}
 		m["redials"] = 0
-	}
-	for _, e := range q.Changes {
-		if _, known := m["wanDown"]; known && e.Kind == "wan.redial" && e.At > now-3600 && e.At <= now {
-			m["redials"]++
+		for _, e := range q.Redials {
+			if e.At > now-3600 && e.At <= now {
+				m["redials"] += float64(e.Count)
+			}
 		}
 	}
 	counts := map[string]int{}
@@ -284,7 +290,7 @@ func (q *qualityState) analysis(now int64) (map[string]float64, []string) {
 	failed, good := []string{}, 0
 	classes := map[string][]string{}
 	for _, p := range q.probes {
-		if now < p.At || now-p.At > int64(q.cfg.Interval*2) {
+		if live < p.At || live-p.At > int64(q.cfg.Interval*2) {
 			continue
 		}
 		m["lossPct"] += p.LossPct

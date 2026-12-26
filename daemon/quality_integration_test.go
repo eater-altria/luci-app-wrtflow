@@ -3,7 +3,10 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 )
@@ -63,5 +66,31 @@ func TestQualityGatewayRoutes(t *testing.T) {
 		if e := save("http://127.0.0.1/private", pair[1]); e != nil {
 			t.Fatal(e)
 		}
+	}
+}
+
+func TestQualityProbeAlertOrder(t *testing.T) {
+	app, _ := isolatedService(t)
+	r := app.r
+	a := r.modules["alerts"]
+	config, err := a.Validate([]byte(`{"rules":[{"id":"drop","name":"loss","target":"wan","level":"warning","count":1,"enabled":true,"conditions":[{"metric":"quality.lossPct","threshold":90}]}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.Apply(r, config)
+	srv := httptest.NewServer(http.NotFoundHandler())
+	defer srv.Close()
+	q := &qualityState{cfg: qualityConfig{Enabled: true, Interval: 10, Timeout: 2, Fail: 1, Targets: []qualityTarget{{ID: "a", Kind: "http", URL: srv.URL}}}}
+	module := r.modules["quality"]
+	module.Sample = q.sample
+	r.modules["quality"] = module
+	q.tick(context.Background(), r)
+	app.server.publish(r, serviceFrame(r.now().Unix()-6), 5, true)
+	points := map[string]string{}
+	for _, point := range intPoints(r, intConfig{Metrics: []string{"quality", "alerts"}}) {
+		points[point.name] = point.value
+	}
+	if points["loss_percent"] != "100" || points["active_alerts"] != "1" {
+		t.Fatal(points)
 	}
 }
