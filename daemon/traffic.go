@@ -44,7 +44,8 @@ type trafficConfig struct {
 	Services []serviceSpec           `json:"services,omitempty"`
 }
 
-func validateTraffic(raw json.RawMessage) (any, error) {
+func validateTraffic(raw json.RawMessage) (any, error) { return validateTrafficLAN(raw, "lan") }
+func validateTrafficLAN(raw json.RawMessage, defaultLAN string) (any, error) {
 	var c trafficConfig
 	if decodeArgs(raw, &c) != nil || len(c.WANs) > 8 || len(c.LANs) > 8 || len(c.Exclude) > 16 || len(c.CIDRs) > 32 || len(c.Services) > 32 {
 		return nil, errInvalid
@@ -75,8 +76,12 @@ func validateTraffic(raw json.RawMessage) (any, error) {
 	if len(c.Local) > 8 {
 		return nil, errInvalid
 	}
+	activeLANs := c.LANs
+	if len(activeLANs) == 0 && defaultLAN != "" {
+		activeLANs = []string{defaultLAN}
+	}
 	for n, ps := range c.Local {
-		if !validNetwork.MatchString(n) || len(ps) == 0 || len(c.LANs) > 0 && !slices.Contains(c.LANs, n) {
+		if !validNetwork.MatchString(n) || len(ps) == 0 || len(activeLANs) > 0 && !slices.Contains(activeLANs, n) {
 			return nil, errInvalid
 		}
 		total += len(ps)
@@ -105,20 +110,26 @@ func validateTraffic(raw json.RawMessage) (any, error) {
 	return c, nil
 }
 
-type trafficSettings struct{ current atomic.Pointer[trafficConfig] }
+type trafficSettings struct {
+	current    atomic.Pointer[trafficConfig]
+	defaultLAN atomic.Pointer[string]
+}
 
 // The platform serialises validation, persistence and Apply. Loading the
 // initial on-disk revision is unconditional. Revalidation is idempotent.
 func (cfg *trafficSettings) validate(raw json.RawMessage) (any, error) {
-	v, err := validateTraffic(raw)
+	defaultName := cfg.lanName()
+	// The platform may restore disk settings before the startup LAN is bound.
+	// Only defer membership on this initial read. Runtime writes remain strict.
+	if cfg.current.Load() == nil && cfg.defaultLAN.Load() == nil {
+		defaultName = ""
+	}
+	v, err := validateTrafficLAN(raw, defaultName)
 	if err != nil {
 		return nil, err
 	}
 	next := v.(trafficConfig)
 	if prev := cfg.current.Load(); prev != nil && next.Revision != prev.Revision+1 {
-		if next.Revision == 0 && prev.Revision == 0 {
-			return next, nil
-		}
 		a, _ := json.Marshal(prev)
 		b, _ := json.Marshal(next)
 		if !bytes.Equal(a, b) {
@@ -126,6 +137,13 @@ func (cfg *trafficSettings) validate(raw json.RawMessage) (any, error) {
 		}
 	}
 	return next, nil
+}
+
+func (cfg *trafficSettings) lanName() string {
+	if n := cfg.defaultLAN.Load(); n != nil {
+		return *n
+	}
+	return "lan"
 }
 
 func init() {
@@ -136,10 +154,14 @@ func init() {
 			case trafficConfig:
 				cfg.current.Store(&x)
 			case *Sampler:
+				if validNetwork.MatchString(x.lanName) {
+					name := x.lanName
+					cfg.defaultLAN.Store(&name)
+				}
 				x.settings = cfg
 				x.runtime = r
 			}
-		}, Read: readTraffic}
+		}, Read: cfg.readTraffic}
 	})
 }
 func (s *Sampler) bindTraffic(r *Runtime) { r.modules["traffic"].Apply(r, s) }
@@ -170,7 +192,7 @@ func serviceFromKey(k, name string) (serviceSpec, bool) {
 	s.Name = name
 	return s, err == nil && n == 4 && s.valid() && s.key() == k
 }
-func readTraffic(ctx context.Context, r *Runtime, op string, raw json.RawMessage) (any, error) {
+func (cfg *trafficSettings) readTraffic(ctx context.Context, r *Runtime, op string, raw json.RawMessage) (any, error) {
 	if op != "services" && op != "diagnostics" {
 		return nil, errMethod
 	}
@@ -302,5 +324,5 @@ func readTraffic(ctx context.Context, r *Runtime, op string, raw json.RawMessage
 		diff.Up += b.Up
 		diff.Seconds += b.Seconds
 	}
-	return map[string]any{"difference": diff, "hardwareOffload": sample.Offload, "meters": meters, "telemetry": t, "issues": issues, "history": bins}, nil
+	return map[string]any{"defaultLAN": cfg.lanName(), "difference": diff, "hardwareOffload": sample.Offload, "meters": meters, "telemetry": t, "issues": issues, "history": bins}, nil
 }

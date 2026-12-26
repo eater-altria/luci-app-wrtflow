@@ -189,7 +189,8 @@ type Sampler struct {
 	nextNetwork, nextHints             time.Time
 	networks                           map[string]Network
 	auto                               []serviceSpec
-	ignored                            int
+	autoCounts                         serviceCounts
+	autoFailed                         bool
 	offload, software, unknownDefaults bool
 	lastWAN                            string
 	linksAt                            time.Time
@@ -230,14 +231,15 @@ func (s *Sampler) refresh(ctx context.Context, c trafficConfig, now time.Time) {
 		}
 	}
 	s.auto = nil
-	s.ignored = 0
+	s.autoCounts = serviceCounts{}
+	s.autoFailed = false
 	if c.Auto {
 		data, err = trafficCommand(ctx, "", "ubus", "call", "uci", "get", `{"config":"firewall","type":"redirect"}`)
 		if err == nil {
-			s.auto, s.ignored, err = discoverServices(data)
+			s.auto, err = s.autoCounts.discover(data)
 		}
 		if err != nil {
-			s.ignored = -1
+			s.autoFailed = true
 		}
 	}
 	if !now.Before(s.nextHints) {
@@ -256,6 +258,11 @@ func (s *Sampler) selectNetworks(o *Observation, c trafficConfig) (lans, wans []
 	}
 	if len(c.WANs) == 0 {
 		c.WANs = []string{s.wanName}
+	}
+	for name := range c.Local {
+		if !slices.Contains(c.LANs, name) {
+			o.issue("unselected_lan", "附加网段所属的内网未被选中", "请核对启动参数，或显式填写内网逻辑名称。")
+		}
 	}
 	first := func(addrs []Address) string {
 		for _, a := range addrs {
@@ -276,7 +283,11 @@ func (s *Sampler) selectNetworks(o *Observation, c trafficConfig) (lans, wans []
 			state.Device = n.L3
 		}
 		o.Telemetry.WANs = append(o.Telemetry.WANs, state)
-		if !known || !n.Up || state.Device == "" {
+		if !known || n.Up && state.Device == "" {
+			o.issue("wan_unknown", "外网状态未知，汇总和对账暂停", "检查 netifd 返回的逻辑网络和三层接口。")
+			continue
+		}
+		if !n.Up {
 			o.issue("wan_down", "部分外网接口不可用", "检查逻辑网络名称、拨号及 netifd 状态。")
 			continue
 		}
@@ -318,11 +329,19 @@ func (s *Sampler) selectNetworks(o *Observation, c trafficConfig) (lans, wans []
 }
 
 func (s *Sampler) interfaces(o *Observation, lans, wans []Network, links map[string]Link) (wan, lan []string, epoch string) {
+	complete := true
 	for i, state := range o.Telemetry.WANs {
+		if !state.Known || state.Up && state.Device == "" {
+			complete = false
+		}
 		l := links[state.Device]
 		state.Index = l.Index
 		if state.Up && (!l.Up || l.Index == "") {
 			state.Up = false
+			complete = false
+			if l.Index == "" {
+				state.Known = false
+			}
 			o.issue("link_down", "外网链路状态不完整", "核对实际设备和载波状态。")
 		}
 		o.Telemetry.WANs[i] = state
@@ -341,6 +360,7 @@ func (s *Sampler) interfaces(o *Observation, lans, wans []Network, links map[str
 		}
 		l := links[n.L3]
 		if l.Role != "wan" || !l.Up || l.Index == "" {
+			complete = false
 			o.issue("wan_conflict", "外网接口缺失或与内网冲突", "检查三层设备及网桥成员关系。")
 			continue
 		}
@@ -365,7 +385,7 @@ func (s *Sampler) interfaces(o *Observation, lans, wans []Network, links map[str
 		o.LAN = lan[0]
 	}
 	var total Bytes
-	valid := len(wan) > 0
+	valid := complete && len(wan) > 0
 	signature := ""
 	for _, n := range wan {
 		signature += n + "#" + links[n].Index + ";"
@@ -395,7 +415,11 @@ func (s *Sampler) interfaces(o *Observation, lans, wans []Network, links map[str
 	if valid && signature == s.lastWAN {
 		o.Values = append(o.Values, Value{"wan", total})
 	}
-	s.lastWAN = signature
+	if complete {
+		s.lastWAN = signature
+	} else {
+		s.lastWAN = ""
+	}
 	s.links = links
 	return
 }
@@ -484,6 +508,7 @@ func (s *Sampler) observeContext(ctx context.Context, now int64) (out Observatio
 	}
 	s.prev = now
 	excluded := func(n Network) bool { return slices.Contains(c.Exclude, n.L3) || slices.Contains(c.Exclude, n.Device) }
+	peers := s.edgePeers(c)
 	var selected []Network
 	var selectedLAN []string
 	for _, n := range lans {
@@ -517,6 +542,10 @@ func (s *Sampler) observeContext(ctx context.Context, now int64) (out Observatio
 		found := false
 		for _, l := range lans {
 			if gw := l.gatewayFor(r.addr.Addr()); gw.IsValid() {
+				if excludedEndpoint(c.CIDRs, gw, r.addr.Addr()) {
+					o.issue("relay_excluded", "旧代理网关或后端命中排除网段", "检查网段排除设置，已跳过对应代理。")
+					continue
+				}
 				relays = append(relays, relayMatch{r, gw})
 				found = true
 				break
@@ -526,7 +555,7 @@ func (s *Sampler) observeContext(ctx context.Context, now int64) (out Observatio
 			o.IgnoredRelays++
 		}
 	}
-	deltas, fresh, status := s.meter.sample(lans, epoch, c.CIDRs, relays)
+	deltas, fresh, status := s.meter.sample(lans, epoch, c.CIDRs, relays, peers...)
 	o.DeviceError = status
 	if !complete && status == "" {
 		o.DeviceError = "lan"
@@ -578,13 +607,16 @@ func (s *Sampler) observeContext(ctx context.Context, now int64) (out Observatio
 			o.dimension(k, strings.ToUpper(k), "family", "", b)
 		}
 	}
-	services, skipped := selectedServices(c, s.auto, lans)
-	if s.ignored < 0 {
+	counts := s.autoCounts
+	services := counts.selectActive(c, s.auto, lans)
+	counts.report(&o)
+	if s.autoFailed {
 		o.issue("uci", "自动转发发现失败", "检查 UCI firewall 读取权限，手动配置仍然有效。")
-	} else if skipped+s.ignored > 0 {
-		o.issue("service_skipped", "部分服务未纳入计量", "检查本地地址、端口范围、协议、排除项和 32 项上限。")
 	}
 	var local []Network
+	if !prefixBudget(lans) || len(peers) > maxEdgePeers {
+		o.issue("prefix_limit", "本地前缀或对端地址超限，相关汇总已暂停", "请合并本地前缀或减少选择的网络。")
+	}
 	if c.LAN && complete {
 		local = lans
 	}
@@ -694,4 +726,63 @@ func (h *History) recordTraffic(o Observation) (Observation, bool) {
 	}
 	o.Values = values
 	return o, h.add(o.Frame)
+}
+
+// A hairpin request is still addressed to the router at LAN ingress.
+// The reply has already been reverse-translated at LAN egress.
+func (s *Sampler) edgePeers(c trafficConfig) []netip.Prefix {
+	if len(c.LANs) == 0 {
+		c.LANs = []string{s.lanName}
+	}
+	if len(c.WANs) == 0 {
+		c.WANs = []string{s.wanName}
+	}
+	var peers []netip.Prefix
+	seen := map[netip.Prefix]bool{}
+	add := func(p netip.Prefix) {
+		if !seen[p] && len(peers) <= maxEdgePeers {
+			seen[p] = true
+			peers = append(peers, p)
+		}
+	}
+	for _, name := range c.LANs {
+		n := s.networks[name]
+		if slices.Contains(c.Exclude, n.L3) || slices.Contains(c.Exclude, n.Device) {
+			for _, p := range n.prefixes() {
+				add(p)
+			}
+			for _, raw := range c.Local[name] {
+				if p, err := netip.ParsePrefix(raw); err == nil {
+					add(p)
+				}
+			}
+		}
+	}
+	for _, name := range c.WANs {
+		n := s.networks[name]
+		for _, addrs := range [][]Address{n.IPv4, n.IPv6} {
+			for _, a := range addrs {
+				ip, err := netip.ParseAddr(a.Address)
+				if err == nil && ip.IsGlobalUnicast() && ip.Zone() == "" && !ip.Is4In6() {
+					add(netip.PrefixFrom(ip, ip.BitLen()))
+				}
+			}
+		}
+	}
+	sort.Slice(peers, func(i, j int) bool { return peers[i].String() < peers[j].String() })
+	return peers
+}
+func excludedEndpoint(cidrs []string, addresses ...netip.Addr) bool {
+	for _, raw := range cidrs {
+		p, err := netip.ParsePrefix(raw)
+		if err != nil {
+			continue
+		}
+		for _, ip := range addresses {
+			if p.Contains(ip) {
+				return true
+			}
+		}
+	}
+	return false
 }
