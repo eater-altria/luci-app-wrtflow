@@ -43,8 +43,8 @@ sh tools/build.sh
 FORMAT=ipk sh tools/package.sh
 ```
 
-For APK and IPK together, install QEMU, bsdtar, cpio and find on the build host. Cache the [pinned images](contracts/package.md) with `python3 tools/package-fetch.py` and run `APK_VM=1 FORMAT=both sh tools/package.sh` after the build. Output goes to `dist/`. Rebuild with `ARCH=x86_64` for x86-64.
+For APK and IPK together, install `qemu-system-x86_64`, curl, bsdtar, cpio and find on the build host. Cache the [pinned images](contracts/package.md) with `python3 tools/package-fetch.py` and run `APK_VM=1 FORMAT=both sh tools/package.sh` after the build. Output goes to `dist/`. Rebuild with `ARCH=x86_64` for x86-64.
 
-`npm run preview` starts a loopback-only demo with synthetic data. Run `sh tools/verify.sh host` with Chrome installed, then see the [test matrix](TEST_MATRIX.md) for firmware checks and reproducible builds. Never include private network identifiers, access tokens or cookies in bug reports.
+`npm run preview` starts a loopback-only demo with synthetic data. Run `sh tools/verify.sh host` with Chrome installed, CGO enabled and a C compiler on a host that supports the Go race detector. See the [test matrix](TEST_MATRIX.md) for firmware checks and reproducible builds. Never include private network identifiers, access tokens or cookies in bug reports.
 
 [MIT license](LICENSE) · [Third-party notices](THIRD_PARTY_NOTICES)

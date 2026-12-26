@@ -17,8 +17,8 @@
 | I02 | I、主协调者 | RA | A02,F01,I01 | web/features/settings*, web/api.js | settings、配置 API | 存储与系统设置、危险操作保护 | 设置页 8 项回归 | 5e3d1c6、7f686ce | INTEGRATED |
 | J01 | J | 主协调者 | A01 | tools 打包、安装与隔离脚本、tests/package* | APK、procd | 独立环境打包、安装与回退 | 双架构 APK/IPK、1.1.0-r3 隔离重建 | 999a114、fcff179、2727222、8ff028e、c1fd760 | INTEGRATED |
 | J02 | 主协调者 | J | A02 | daemon/bench*, tests/platform*, tools/preview.mjs | 负载与跨模块测试 | 真实调用、故障、性能、界面 | 304 个布局、304 次 axe、10 组操作 | a72b7c1、b480298、16a39a0、2836012、cee585d、69a738b | INTEGRATED |
-| J03 | 交叉复核组 | 主协调者 | 全部实现 | 审查记录、回归用例 | 全部接口 | 复验 Critical、High 及整体验收 | 七份分域交叉复验，共 432 行，见 REVIEWS.md。r2 单独再审查 | 2219103、5e3d1c6、3c6c7aa、56b3c90、e07f961、21ea125、e9de6ff、018cbd9 | IN_PROGRESS |
-| K01 | 主协调者 | J | 全部实现 | 根目录文档、docs | 安装、API 和运维 | 版本、证据和局限与源码一致 | README、旧包输入、升级文档和界面截图复验 | 868c7ab、9a977a7、e5fb92c、36ea5fc | IN_PROGRESS |
+| J03 | 交叉复核组 | 主协调者 | 全部实现 | 审查记录、回归用例 | 全部接口 | 复验 Critical、High 及整体验收 | 七份分域记录、r2 和 r3 复核，见 REVIEWS.md 和关联回归用例 | 2219103、5e3d1c6、3c6c7aa、56b3c90、e07f961、21ea125、e9de6ff、018cbd9、057b485、45edbb0 | INTEGRATED |
+| K01 | 主协调者 | J | 全部实现 | 根目录文档、docs | 安装、API 和运维 | 版本、证据和局限与源码一致 | 架构、迁移、版本、限制与发布包核验，见 K11 至 K16 | 868c7ab、9a977a7、e5fb92c、36ea5fc、cb30b97、193972a | INTEGRATED |
 | A03 | 主协调者 | RF | A02,F01 | daemon/runtime_storage*, daemon/main.go | storage、system、采样 | 异步落盘、备份、恢复和限额、热配置 | 恢复边界、延迟挂载和备份身份竞态三轮通过 | 6742ce0、e9de6ff、f754558、74f5e28 | INTEGRATED |
 | J04 | J | B、主协调者 | B01 | tests/router-network*, contracts/router-network.md | 网络虚拟机 | 真实内核双栈流量及转发验证 | 四台隔离客机双栈、VLAN、回流与接口重建通过 | fa32299 | INTEGRATED |
 | J05 | RA | 主协调者 | A02,F01 | daemon/scale_test.go, tools/scale-benchmark.sh, contracts/scale.md | 基准 | 四种设备数、分位和并发 | contracts/scale.md 初测 | 2cb0fc1 | INTEGRATED |
@@ -102,7 +102,7 @@
 | J21 | E | G | J19 | tests/router-quality* | 质量客机 | 端点请求计数、时序和事件完整 | 17 项反例，30 个历史桶、4 MiB 双向 | 130e202 | INTEGRATED |
 | J22 | 主协调者 | RA | J18 | tools/browser-benchmark.mjs、tests/browser-benchmark.mjs | onlineVisible | 隐藏文字和零字号不能通过基准 | 7 个首屏可见性及异常用例 | 0de36c9、81160e4 | INTEGRATED |
 | J23 | I | 主协调者 | J02 | tests/platform-contrast.mjs、platform-browser.mjs | axe | 核对待复核节点与颜色 | 304 布局，14704 项补查及键盘复验 | 0215740、82e2baf | INTEGRATED |
-| J24 | 主协调者 | J | J20,J21,J22 | tools/verify.sh、package.json、reports | 宿主与客机 | 运行全量回归和基准，保留可追溯结果 | r1 与 r2 的全量验证均通过，r3 重新测试 | 27ed7e0、4340395、348584e、e82fcc4、561be8f、eed72c0 | IN_PROGRESS |
+| J24 | 主协调者 | J | J20,J21,J22 | tools/verify.sh、package.json、reports | 宿主与客机 | 运行全量回归和基准，保留可追溯结果 | r3 守护程序 616 项、网页 199 项、304 组布局及双架构生命周期，详见 TEST_REPORT.md | 27ed7e0、4340395、348584e、e82fcc4、561be8f、eed72c0、b84629a、f0935fa、a717aeb、22171ce | INTEGRATED |
 | K06 | 主协调者 | J | K05 | MIGRATION.md | UCI 和历史目录 | 配置无法读取时保护旧档 | 13 个脚本块和 12 个异常用例 | eb4be0e | INTEGRATED |
 | K07 | F | 主协调者 | A13,F11 | ARCHITECTURE.md | 架构 | 记录运行链路、容量和权限 | 逐项核对各模块、归档与版本契约 | 03def9d | INTEGRATED |
 | K08 | E | 主协调者 | E06 | KNOWN_LIMITATIONS.md | 产品边界 | 区分功能、默认值和实机限制 | 核对默认值、探测及第三方依赖与上限 | 03def9d | INTEGRATED |
@@ -197,3 +197,20 @@
 | J42 | J | RF | J38 | tests/router-minor* | 私有投影 | 降级前验证压缩文件和配对摘要 | 解压和持久化反例 | bafe9ac | INTEGRATED |
 | J43 | 主协调者 | RF | J41 | tests/home-assistant.py、daemon/integration_mosquitto_test.go | MQTT 周期 | 第二次定时发布必须有独立回执 | 隔离定时推送与撤销 | 2eb24d3 | INTEGRATED |
 | J44 | J | RF | J42 | tests/router-minor* | 恢复 | 升级后重启服务并核对地址证据 | ARM64、x86_64 真实 r2 APK 通过 | b597c4d | INTEGRATED |
+| A23 | 主协调者 | B、RA | B12 | CONTRACTS.md、daemon/traffic* | pppoeCarriers | 按逻辑外网验证承载选择和冲突行为 | 双 WAN、空配置、重名与冲突复验 | 054769b、fa9ca05、236e946、1606d48 | INTEGRATED |
+| A24 | 主协调者 | RA、H | A23 | daemon/runtime_config.go、traffic_names_test.go | 计量映射和掩码 | 允许接口名和网络名与凭据字段同名 | 三类标识符及嵌套凭据复验 | 9ee56df | INTEGRATED |
+| B15 | B | F、H、RA | B14,A23 | daemon/traffic_carrier*、sampler.go | WANState、WAN 汇总 | 冲突时保留独立计数，不得回用失效的下层索引 | 连续冲突、重建、恢复基线及双 WAN | 0ebf843、8b54e05、8c3f6b4 | INTEGRATED |
+| B16 | F | B、H | B15 | daemon/traffic_compare*、traffic.go | traffic.diagnostics.pppoe | 双层对照取共同覆盖，方向不明时停用该行 | 空窗、阈值、LAN 方向和独立线路 | f4f927b、9c3af15 | INTEGRATED |
+| B17 | H | C | B14 | daemon/relay*、sampler.go | relayRoute | 旧中继按最长直连前缀确定双向接口 | 重叠网段、同前缀、排除与回程 | fe5d0e8、6689376 | INTEGRATED |
+| I25 | I | D | B16 | web/features/diagnostics* | pppoe、pppoeCarriers | 展示双层统计与选择，区分缺测和实测零 | 诊断页面与双主题编辑状态 | 46380d6、601fa91 | INTEGRATED |
+| I26 | D | I、C | I23,B17 | web/app.js、tests/preferences.mjs | 统计说明 | 一次读取匹配和忽略的中继数量 | 旧快照替换、权限和隐私回归 | 035fd79、6e22799 | INTEGRATED |
+| I27 | 主协调者 | G | G03 | web/features/alerts* | 渠道状态与 Telegram 会话 | 区分待保存状态与已生效配置 | 内置与扩展渠道、会话 ID 和网关掩码 | 4752b6d、79db599 | INTEGRATED |
+| J45 | J | RF | J44 | tests/router-minor* | 跨版状态 | 分别从 r1 和 r2 升级 r3，重启并回退 | 双架构四条路径、16 项辅助检查 | 900cdb1、fe6b234 | INTEGRATED |
+| J46 | E、主协调者 | J | B15,B16 | tests/router-pppoe*、tools/verify.sh | 双层计量与卸载 | 真实拨号验证五个窗口及撤销恢复 | 13 项辅助检查、三台客机、3840 次应答 | f0c72ee、1b8deb7、09772d4 | INTEGRATED |
+| J47 | 主协调者 | E | J01 | tests/package.sh、tests/package-order.py、package/VERSION | 双格式制包 | 每个架构独立复建并拒绝另一架构的错误输入 | 独立目录逐字节比较和双向错误返回 | bcb65ae、583cecb、b84629a | INTEGRATED |
+| K11 | 主协调者 | E、J、F、D、I | J45,J46,J47 | README*、TEST_MATRIX.md、TEST_REPORT.md、PERFORMANCE.md、reports | 测量与复现 | 核对验证条件、基准、版本及产物摘要 | 两档共 3200 次查询、480 次对照导航，另保留初测 | 4fe8c0e、24db154、f0935fa、a717aeb、22171ce、1090b49 | INTEGRATED |
+| K12 | RA | B | A23 | API.md | 计量接口 | 选源与实际覆盖分离，记录兼容边界 | 对照 30 个方法及计量返回值 | 32096f8、1606d48 | INTEGRATED |
+| K13 | RF | I | I25,I27 | USER_GUIDE.md | 用户操作 | 说明 PPPoE、Telegram、MQTT 配置及清理 | 界面消息与实际方法签名逐项比对 | 274b1ed、1606d48、c1bb158 | INTEGRATED |
+| K14 | G | RA | J45 | MIGRATION.md、KNOWN_LIMITATIONS.md | 降级与恢复 | 记录扩展兼容、迁移空间与旧版本掩码边界 | 双架构换包并核验状态投影 | d930a8d、5079884、a717aeb | INTEGRATED |
+| K15 | C | J | A22,B16 | ARCHITECTURE.md、DECISIONS.md | 状态与事件 | 确认数据摘要、事件恢复、汇总范围 | 静态核对计量、主档与版本封装 | 656f989、1606d48、5079884 | INTEGRATED |
+| K16 | 主协调者 | J、RA | K11,J47 | README*、CHANGELOG.md、INTEGRATION.md、ROADMAP.md | v2.0.0 | 公开下载名与已验证的 2.0.0-r3 软件包一致 | 从 45edbb0 独立复建四份包并进行字节比对 | ec79f65、193972a | INTEGRATED |
