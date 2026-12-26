@@ -41,9 +41,11 @@ class RouterInputs(unittest.TestCase):
                 self.assertTrue(inputs['package_identity'](current, arch, '2.0.0-r2'))
                 self.assertFalse(inputs['package_identity'](current, other, '2.0.0-r2'))
                 self.assertFalse(inputs['package_identity'](valid, arch, '2.0.0-r2'))
-                raw = zlib.decompressobj(-15).decompress(valid[4:], 64 << 10)
+                raw = zlib.decompress(valid[4:], -15)
+                self.assertTrue(inputs['package_identity'](repack(raw), arch, '1.1.0-r3'))
                 # Keep all identity strings intact but break the root reference.
                 bad_root = raw[:16] + b'\xff' * 4 + raw[20:]
+                metadata_end = 8 + ((int.from_bytes(raw[8:12], 'little') + 7) & ~7)
                 for case, data in [
                     ('wrong architecture', opposite),
                     ('wrong version', current),
@@ -54,6 +56,12 @@ class RouterInputs(unittest.TestCase):
                     ('invalid format', b'junk' + valid[4:]),
                     ('broken deflate', b'ADBd\xff'),
                     ('truncated header', valid[:12]),
+                    ('metadata intact', valid[:65536]),
+                    ('missing final byte', valid[:-1]),
+                    ('trailing bytes', valid + b'!'),
+                    ('concatenated streams', valid + valid[4:]),
+                    ('recompressed partial block', repack(raw[:65536])),
+                    ('missing payload', repack(raw[:metadata_end])),
                 ]:
                     with self.subTest(arch=arch, case=case):
                         stage(previous, arch, data)

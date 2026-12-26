@@ -23,13 +23,55 @@ def digest(path):
     return hashlib.sha256(read_input(path)).hexdigest()
 
 
+MAX_PACKAGE = 32 << 20
+CHUNK = 64 << 10
+
+
+def package_prefix(data):
+    # Bound both input and output chunks: unconsumed_tail is a copy. Retain
+    # only the metadata prefix and any split block header, never the payload.
+    if not data.startswith(b'ADBd') or len(data) > MAX_PACKAGE:
+        return b''
+    stream = zlib.decompressobj(-15)
+    prefix = bytearray()
+    total, next_header = 0, 8
+    pending = b''
+    payload = False
+    for start in range(4, len(data), CHUNK):
+        source = memoryview(data)[start:start + CHUNK]
+        while source:
+            chunk = stream.decompress(source, min(CHUNK, MAX_PACKAGE - total + 1))
+            source = stream.unconsumed_tail
+            if stream.unused_data or total + len(chunk) > MAX_PACKAGE:
+                return b''
+            prefix.extend(chunk[:CHUNK - len(prefix)])
+            # Our ADB packages use short, eight-byte aligned blocks.
+            base = total - len(pending)
+            total += len(chunk)
+            block = pending + chunk
+            while next_header + 4 <= total:
+                pos = next_header - base
+                word = int.from_bytes(block[pos:pos + 4], 'little')
+                kind, size = word >> 30, word & 0x3fffffff
+                if size < 4 or kind == 3 or (next_header == 8) != (kind == 0):
+                    return b''
+                if kind == 2:
+                    if size <= 12:
+                        return b''
+                    payload = True
+                next_header += (size + 7) & ~7
+                if next_header > MAX_PACKAGE:
+                    return b''
+            pending = block[next_header - base:] if next_header < total else b''
+    if not stream.eof or not payload or next_header != total:
+        return b''
+    return prefix
+
+
 def package_identity(data, arch, version):
-    # Only our ADBd packages: raw deflate, a small first ADB block, and
-    # short package-info strings. Guest apk still validates the full archive.
-    if not data.startswith(b'ADBd'):
-        return False
+    # Guest apk still verifies individual files and the full ADB schema.
     try:
-        prefix = zlib.decompressobj(-15).decompress(memoryview(data)[4:], 64 << 10)
+        prefix = package_prefix(data)
     except zlib.error:
         return False
     if not prefix.startswith(b'ADB.pckg'):

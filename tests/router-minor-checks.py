@@ -5,6 +5,7 @@ import tarfile
 import tempfile
 import runpy
 import unittest
+import zlib
 from unittest.mock import Mock, patch
 
 minor = runpy.run_path(str(Path(__file__).with_name('router-minor.py')))
@@ -122,6 +123,33 @@ class Minor(unittest.TestCase):
         self.assertEqual(saved, dict(first=12, last=22, covered=10, total=dict(down=0, up=6)))
         self.assertEqual(g.shell.call_count, 2)
         self.assertIn('ping -I eth1', g.shell.call_args.args[0])
+
+    def test_legacy_stream(self):
+        # A small ADB with real object references and an aligned payload block.
+        adb = bytearray(128)
+        for offset, value in [(4, 0xe0000008), (8, 2), (12, 0xe0000010), (16, 6)]:
+            adb[offset:offset+4] = value.to_bytes(4, 'little')
+        for field, offset, text in [(1, 40, b'luci-app-wrtflow'), (2, 64, b'1.1.0-r3'), (5, 80, b'x86_64')]:
+            adb[16+4*field:20+4*field] = (0x80000000 + offset).to_bytes(4, 'little')
+            adb[offset:offset+1+len(text)] = bytes([len(text)]) + text
+        header = b'ADB.pckg' + (132).to_bytes(4, 'little') + adb + bytes(4)
+
+        def package(size):
+            stream = zlib.compressobj(wbits=-15)
+            block = (0x80000000 + size).to_bytes(4, 'little')
+            data = bytearray(b'ADBd' + stream.compress(header + block))
+            for start in range(4, size, 65536):
+                data.extend(stream.compress(bytes(min(65536, size - start))))
+            return bytes(data) + stream.flush()
+
+        identity = minor['inputs']['package_identity']
+        valid = package(131072)
+        self.assertTrue(identity(valid, 'x86_64', minor['V1']))
+        capacity = (32 << 20) - len(header)
+        self.assertTrue(identity(package(capacity), 'x86_64', minor['V1']))
+        for bad in (valid[:-1], valid + b'!', valid + valid[4:], package(capacity + 8)):
+            with self.subTest(length=len(bad)):
+                self.assertFalse(identity(bad, 'x86_64', minor['V1']))
 
     def test_digests_and_media(self):
         with tempfile.TemporaryDirectory() as d:
