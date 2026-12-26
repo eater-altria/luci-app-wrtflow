@@ -2258,7 +2258,6 @@ button.overview-item:hover {
     grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr);
   }
   #device-extension .dv-toolbar [type="search"] {
-    order: 3;
     grid-column: 1 / -1;
   }
 }

@@ -8,7 +8,13 @@ const routes = [
   ...views.map(([k]) => k),
   'devices/d:02:20:26:00:00:00',
   'interfaces/i:ppp-demo',
-  'devices+manage'
+  'devices+manage',
+  'devices/d:02:20:26:00:00:00+edit',
+  'services+edit',
+  'quality+edit',
+  'alerts+edit',
+  'diagnostics+edit',
+  'settings+confirm'
 ]
 const sizes = [320, 375, 390, 430, 768, 1024, 1440, 1920]
 const quick = process.env.QUICK === '1'
@@ -21,9 +27,11 @@ const issues = []
 const evidence = []
 const pageErrors = []
 const responses = []
+const accessibility = []
 const axe = await readFile('node_modules/axe-core/axe.min.js', 'utf8')
 const nameOf = (route) => route.replace(/[:/]/g, '-')
 async function visit(p, route) {
+  await p.goto('about:blank')
   const [path, mode] = route.split('+')
   const target = path.split('/')[0]
   const data = p.waitForResponse(
@@ -74,6 +82,37 @@ async function visit(p, route) {
   if (target === 'analytics') await p.waitForSelector('.an-summary .an-cards')
   if (target === 'overview') await p.waitForSelector('#plot-area svg')
   if (target === 'diagnostics') await p.waitForSelector('.wf-diag-chart')
+  if (mode === 'edit') {
+    const ready = {
+      services: '[data-add]',
+      quality: '.wq-targets',
+      alerts: '[data-action=add]',
+      diagnostics: 'textarea[name=local]',
+      devices: '.dv-edit'
+    }[target]
+    await p.waitForSelector(ready, { state: 'attached' })
+    await p.evaluate(() => document.querySelectorAll('details').forEach((d) => (d.open = true)))
+    if (target === 'services') await p.click('[data-add]')
+    if (target === 'quality') await p.getByRole('button', { name: '添加目标' }).click()
+    if (target === 'alerts') {
+      await p.click('[data-action=add]')
+      await p.click('.al-rule [data-action=addCondition]')
+    }
+    await p.waitForSelector(
+      {
+        services: '[data-remove]',
+        quality: '.wq-targets input',
+        alerts: '.al-rule input',
+        diagnostics: 'textarea[name=local]',
+        devices: '.dv-edit [name=note]'
+      }[target]
+    )
+  }
+  if (mode === 'confirm') {
+    await p.click('[data-op=maintain]')
+    await p.waitForSelector('dialog[open] [data-confirm]')
+    assert.ok(await p.locator('dialog[open] [data-cancel]').evaluate((el) => el === document.activeElement))
+  }
   await p.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))))
 }
 try {
@@ -131,21 +170,59 @@ try {
         const height = width < 600 ? 800 : 980
         await p.setViewportSize({ width, height })
         await p.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))))
-        if (!quick && [320, 1440].includes(width)) {
+        if (route === 'devices' && width === 320) {
+          await p.focus('[data-manage]')
+          const order = []
+          for (let i = 0; i < 3; i++) {
+            if (i) await p.keyboard.press('Tab')
+            order.push(
+              await p.evaluate(() => {
+                const el = document.activeElement,
+                  rect = el.getBoundingClientRect()
+                return [el.name, Math.round(rect.y + scrollY), Math.round(rect.x)]
+              })
+            )
+          }
+          if (
+            order.some(
+              (v, i) =>
+                i > 0 &&
+                (v[1] < order[i - 1][1] - 5 ||
+                  (Math.abs(v[1] - order[i - 1][1]) <= 5 && v[2] < order[i - 1][2]))
+            )
+          )
+            issues.push({ theme, route, width, problem: 'tab sequence', order })
+          await p.evaluate(() => {
+            document.activeElement.blur()
+            scrollTo(0, 0)
+          })
+        }
+        if (route === 'settings+confirm') {
+          const box = await p.locator('dialog[open] [data-confirm]').boundingBox()
+          if (!box || box.y < 0 || box.y + box.height > height)
+            issues.push({ theme, route, width, problem: 'confirmation not visible', box })
+        }
+        if (!quick && ([320, 1440].includes(width) || process.env.FULL_AXE === '1')) {
           if (!(await p.evaluate(() => typeof window.axe === 'object')))
             await p.addScriptTag({ content: axe })
-          const violations = await p.evaluate(async () =>
-            (
-              await window.axe.run(document, {
-                runOnly: { type: 'tag', values: ['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa'] }
-              })
-            ).violations.map((x) => ({
-              id: x.id,
-              impact: x.impact,
-              count: x.nodes.length,
-              nodes: x.nodes.slice(0, 4).map((n) => [n.target, n.failureSummary])
-            }))
-          )
+          const { violations, incomplete, passes } = await p.evaluate(async () => {
+            const result = await window.axe.run(document, {
+              runOnly: { type: 'tag', values: ['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa'] }
+            })
+            const summarize = (list) =>
+              list.map((x) => ({
+                id: x.id,
+                impact: x.impact,
+                count: x.nodes.length,
+                nodes: x.nodes.slice(0, 4).map((n) => [n.target, n.failureSummary])
+              }))
+            return {
+              violations: summarize(result.violations),
+              incomplete: summarize(result.incomplete),
+              passes: result.passes.length
+            }
+          })
+          accessibility.push({ theme, route, width, violations, incomplete, passes })
           if (violations.length) issues.push({ theme, route, width, violations })
         }
         const info = await p.evaluate(() => {
@@ -183,7 +260,7 @@ try {
   await server.stop()
   await writeFile(
     dir + '/matrix.json',
-    JSON.stringify({ issues, evidence, pageErrors, responses }, null, 2)
+    JSON.stringify({ issues, evidence, pageErrors, responses, accessibility }, null, 2)
   )
 }
 console.log(
