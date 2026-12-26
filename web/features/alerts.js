@@ -152,15 +152,18 @@ export async function mount(root, ctx) {
     log = page.querySelector('.al-log'),
     config = page.querySelector('.al-config')
   let saved,
+    access,
+    revision = 0,
     busy = false,
     seq = 0
   const names = () => new Map((saved?.rules || []).map((q) => [q.id, q.name]))
   function render(c) {
-    saved = c
     if (!ctx.writable || ctx.privacy) {
+      saved = undefined
       config.textContent = ctx.privacy ? '隐私模式已隐藏配置。' : '当前为只读模式。'
       return
     }
+    saved = c
     // Keep array positions stable for the platform's masked credentials.
     const order = [
       ...new Set([
@@ -189,14 +192,28 @@ export async function mount(root, ctx) {
       render({})
       return
     }
+    const ticket = ++revision
     try {
-      render((await ctx.config('alerts')) || {})
+      const c = await ctx.config('alerts')
+      if (ticket === revision && !ctx.signal?.aborted) render(c || {})
     } catch {
+      if (ticket !== revision || ctx.signal?.aborted) return
       config.innerHTML = '配置读取失败。' + action('reload', '重试')
     }
   }
   async function refresh() {
     const ticket = ++seq
+    const mode = ctx.privacy ? 'private' : ctx.writable ? 'write' : 'read'
+    if (access !== mode) {
+      access = mode
+      ++revision
+      saved = undefined
+      status.textContent = '正在读取状态…'
+      log.replaceChildren()
+      config.replaceChildren()
+      await load()
+      if (ctx.signal?.aborted || ticket !== seq) return
+    }
     try {
       const [s, h] = await Promise.all([ctx.read('alerts.status', {}), ctx.read('alerts.history', {})])
       if (ctx.signal?.aborted || ticket !== seq) return
@@ -206,7 +223,7 @@ export async function mount(root, ctx) {
         `<h3>${esc(s.active)} 条活动告警</h3><p>已发送 ${esc(s.sent)} · 失败 ${esc(s.failed)} · 队列丢弃 ${esc(s.dropped)}</p>` +
         (entries
           .map(([id, v]) => {
-            const muted = v.mute > Date.now() / 1000
+            const muted = v.mute > ctx.now
             return `<div class="al-row"><span>${ctx.privacy ? '规则' : esc(n.get(id) || id)} · ${v.active ? (v.ack ? '已确认' : '告警中') : v.hits ? '持续观察' : '未触发'}${muted ? ' · 静默至 ' + stamp(v.mute) : ''}</span>${ctx.writable && !ctx.privacy ? '<div class="al-actions">' + (v.active && !v.ack ? action('ack', '确认', id) : '') + action(muted ? 'unmute' : 'mute', muted ? '解除静默' : '静默 1 小时', id) + '</div>' : ''}</div>`
           })
           .join('') || '暂无启用的规则')
@@ -215,7 +232,7 @@ export async function mount(root, ctx) {
         (h.alerts
           .map(
             (v) =>
-              `<div class="al-row"><strong>${esc(levels[v.level])} · ${ctx.privacy ? (v.kind === 'recover' ? '恢复' : '触发') : esc(v.message)}</strong><span>${stamp(v.at)} ${ctx.privacy ? '' : esc(v.key)} ${v.suppressed ? '· 已抑制通知' : ''}</span></div>`
+              `<div class="al-row"><strong>${esc(levels[v.level])} · ${ctx.privacy ? (v.kind === 'recover' ? '恢复' : '触发') : esc(v.message)}</strong><span>${stamp(v.at)} ${ctx.privacy ? '' : esc(v.key)} ${v.dropped ? '· 队列已满，通知已丢弃' : v.suppressed ? '· 已抑制通知' : ''}</span></div>`
           )
           .join('') || '暂无告警记录')
     } catch {
@@ -314,7 +331,10 @@ export async function mount(root, ctx) {
     busy = true
     form.firstElementChild.disabled = true
     try {
-      render(await ctx.save('alerts', data))
+      const ticket = ++revision
+      const next = await ctx.save('alerts', data)
+      if (ticket !== revision || ctx.signal?.aborted) return
+      render(next)
       ctx.toast('设置已保存')
       await refresh()
     } catch {
@@ -325,6 +345,5 @@ export async function mount(root, ctx) {
     }
   }
   ctx.refresh(refresh)
-  await load()
   await refresh()
 }
