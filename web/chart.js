@@ -930,7 +930,7 @@ function serialize(svg, title, labels) {
       el.style.setProperty(key, style.getPropertyValue(key))
     }
   })
-  copy.querySelectorAll('.mc-guide,.chart-band').forEach((node) => node.remove())
+  copy.querySelectorAll('.mc-guide,.chart-band,.event-marker').forEach((node) => node.remove())
   const width = svg.clientWidth,
     height = svg.clientHeight
   const fullWidth = Math.max(320, width, ...labels.map(([name]) => 48 + Array.from(name).length * 14))

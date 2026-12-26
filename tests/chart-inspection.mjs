@@ -27,6 +27,14 @@ test('production analytics inspection follows the visible chart', async (t) => {
     const req = route.request(),
       url = new URL(req.url())
     if (url.origin !== server.base) return route.abort()
+    if (url.pathname === '/data') {
+      const response = await route.fetch()
+      const json = await response.json()
+      json.events = [
+        { at: json.from + 1, kind: 'system.storage', message: '隔离档案 private-conflict.json' }
+      ]
+      return route.fulfill({ response, json })
+    }
     if (
       url.pathname != '/api' ||
       JSON.parse(new URLSearchParams(req.postData()).get('request'))?.method !== 'analytics.report'
@@ -63,9 +71,11 @@ test('production analytics inspection follows the visible chart', async (t) => {
   }
   const [file] = await Promise.all([p.waitForEvent('download'), svg.click()])
   const content = await readFile(await file.path(), 'utf8')
+  assert.deepEqual(await area.locator('.event-marker title').allTextContents(), labels)
   check(
-    labels.every((l) => content.includes(l)) && !/wan\.(up|down|redial)|>online</.test(content),
-    'SVG event titles'
+    !labels.some((l) => content.includes(l)) &&
+      !/event-marker|wan\.(up|down|redial)|>online</.test(content),
+    'analysis SVG contains event details'
   )
   await slider.press('Home')
   await slider.press('ArrowRight')
@@ -175,6 +185,32 @@ test('production analytics inspection follows the visible chart', async (t) => {
     await toggle(2, 2)
     await verify([1])
     await toggle(0, 1)
+  }
+  // Start in privacy mode, then verify each shared chart after leaving it.
+  await p.setViewportSize({ width: 1440, height: 900 })
+  await p.goto(server.base + '/#overview')
+  await p.waitForSelector('#dashboard[aria-busy=false]')
+  const markers = p.locator('#plot-area .event-marker title')
+  for (const view of ['overview', 'devices', 'interfaces']) {
+    if (view !== 'overview') {
+      await Promise.all([p.waitForResponse('**/data?*'), p.click('#navigation [data-view=' + view + ']')])
+      await p.waitForSelector('#dashboard[aria-busy=false]')
+    }
+    for (const privacy of [true, false]) {
+      await p.click('.sidebar [data-action=preferences]')
+      await p.setChecked('[data-option=privacy]', privacy)
+      await p.click('#preferences .primary')
+      await p.click('.export')
+      const [download] = await Promise.all([p.waitForEvent('download'), p.click('[data-save=svg]')])
+      const body = await readFile(await download.path(), 'utf8')
+      assert.match(body, /流量趋势/)
+      check(
+        !/event-marker|private-conflict|隔离档案|system\.storage/.test(body),
+        'main SVG ' + view + ' privacy=' + privacy
+      )
+      await p.keyboard.press('Escape')
+      assert.deepEqual(await markers.allTextContents(), privacy ? [] : ['隔离档案 private-conflict.json'])
+    }
   }
   assert.deepEqual(errors, [])
 })
