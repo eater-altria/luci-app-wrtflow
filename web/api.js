@@ -10,7 +10,13 @@ async function exchange(path, payload, signal, token) {
   signal?.addEventListener('abort', cancel, { once: true })
   const timer = setTimeout(cancel, path === 'manage' ? 16000 : 9000)
   try {
-    const options = { credentials: 'same-origin', cache: 'no-store', signal: controller.signal }
+    const options = {
+      credentials: 'same-origin',
+      mode: 'same-origin',
+      redirect: 'error',
+      cache: 'no-store',
+      signal: controller.signal
+    }
     if (payload) {
       const body = new URLSearchParams({ request: JSON.stringify(payload) })
       if (token) body.set('token', token)

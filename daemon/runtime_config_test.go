@@ -134,3 +134,47 @@ func TestDecodeRequiresSingleObject(t *testing.T) {
 		}
 	}
 }
+
+func TestSecretOwnersRequireExactFieldNames(t *testing.T) {
+	old := json.RawMessage(`{"channels":[{"id":"stable","kind":"a","url":"","token":"old"}]}`)
+	for _, item := range []string{
+		`{"id":"stable","kind":"a","URL":"https://other.invalid","token":"********"}`,
+		`{"id":"stable","kind":"a","url":"","Url":"https://other.invalid","token":"********"}`,
+		`{"Kind":"b","token":"********"}`,
+		`{"kind":"a","token":"********"}`,
+		`{"id":"stable","token":"********"}`,
+		`{"token":"********"}`,
+	} {
+		if _, err := secretJSON([]byte(`{"channels":[`+item+`]}`), old, false); err == nil {
+			t.Errorf("unsafe inheritance through %s", item)
+		}
+	}
+}
+
+func TestConfigDirectorySyncFailure(t *testing.T) {
+	r := isolatedRuntime()
+	var applied testOptions
+	r.modules["test"] = Module{
+		Validate: func(raw json.RawMessage) (any, error) {
+			var opts testOptions
+			err := decodeArgs(raw, &opts)
+			return opts, err
+		},
+		Apply: func(r *Runtime, value any) { applied = value.(testOptions) },
+	}
+	dir := t.TempDir()
+	c := openSettings(dir, r)
+	c.write = func(path string, b []byte) error {
+		if err := writePrivate(path, b); err != nil {
+			return err
+		}
+		return errSync
+	}
+	_, err := c.handle(true, []byte(`{"module":"test","config":{"channels":[{"kind":"a","token":"new"}]}}`))
+	if err != errSync || len(applied.Channels) != 1 || len(r.Events()) != 1 {
+		t.Fatal("disk and live options diverged", err)
+	}
+	if !bytes.Equal(c.values["test"], openSettings(dir, r).values["test"]) {
+		t.Fatal("live settings differ from reload")
+	}
+}

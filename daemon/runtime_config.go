@@ -21,7 +21,10 @@ const (
 	maxModuleState = MiB
 )
 
+var errSync = errors.New("config_sync_uncertain")
+
 type settings struct {
+	write   func(string, []byte) error
 	mu      sync.RWMutex
 	dir     string
 	runtime *Runtime
@@ -72,10 +75,13 @@ func writePrivate(path string, buf []byte) error {
 	}
 	parent, err := os.Open(dir)
 	if err != nil {
-		return err
+		return errSync
 	}
 	defer parent.Close()
-	return parent.Sync()
+	if parent.Sync() != nil {
+		return errSync
+	}
+	return nil
 }
 
 func readPrivate(path string, limit int64) ([]byte, error) {
@@ -112,27 +118,39 @@ func secretKey(k string) bool {
 
 // Match credentials to stable IDs. Never copy a secret from the previous
 // occupant of an array position after reordering or deleting a channel.
-func previousEntry(items []any, item any, pos int) any {
+func previousEntry(items []any, item any) any {
 	obj, ok := item.(map[string]any)
-	if ok {
-		for _, key := range []string{"id", "kind"} {
-			if id, ok := obj[key].(string); ok && id != "" {
-				for _, old := range items {
-					if m, ok := old.(map[string]any); ok && m[key] == id {
-						if key == "id" && obj["kind"] != nil && obj["kind"] != m["kind"] {
-							return nil
-						}
-						return m
-					}
-				}
-				return nil
-			}
+	if !ok {
+		return nil
+	}
+	id, _ := obj["id"].(string)
+	kind, _ := obj["kind"].(string)
+	if id == "" && kind == "" {
+		return nil
+	}
+	for _, entry := range items {
+		prev, ok := entry.(map[string]any)
+		if !ok {
+			continue
+		}
+		prevID, _ := prev["id"].(string)
+		prevKind, _ := prev["kind"].(string)
+		if id == prevID && kind == prevKind {
+			return prev
 		}
 	}
-	if pos < len(items) {
-		return items[pos]
-	}
 	return nil
+}
+
+// encoding/json normally accepts case aliases when decoding a struct. Reject
+// aliases before matching a masked credential to a receiver or channel.
+func canonicalPrivateKey(name string) bool {
+	for _, k := range []string{"url", "id", "kind", "token", "secret", "password", "apiKey", "authorization", "credential", "passphrase", "proxyUrl", "webhookUrl", "accessKey"} {
+		if strings.EqualFold(k, name) {
+			return k == name
+		}
+	}
+	return true
 }
 
 func filterSecrets(value, previous any, hide bool, depth int) error {
@@ -155,6 +173,9 @@ func filterSecrets(value, previous any, hide bool, depth int) error {
 			}
 		}
 		for k, x := range v {
+			if !canonicalPrivateKey(k) {
+				return errInvalid
+			}
 			if secretKey(k) {
 				if x == nil || x == "" {
 					continue
@@ -181,8 +202,8 @@ func filterSecrets(value, previous any, hide bool, depth int) error {
 		}
 	case []any:
 		old, _ := previous.([]any)
-		for i, x := range v {
-			if err := filterSecrets(x, previousEntry(old, x, i), hide, depth+1); err != nil {
+		for _, x := range v {
+			if err := filterSecrets(x, previousEntry(old, x), hide, depth+1); err != nil {
 				return err
 			}
 		}
@@ -220,7 +241,7 @@ func secretJSON(input, previous json.RawMessage, hide bool) (json.RawMessage, er
 // Corrupt settings fail closed per module. Never overwrite the unreadable
 // record on startup or let a bad optional module take down traffic collection.
 func openSettings(dir string, r *Runtime) *settings {
-	c := &settings{dir: dir, runtime: r, values: map[string]json.RawMessage{}}
+	c := &settings{write: writePrivate, dir: dir, runtime: r, values: map[string]json.RawMessage{}}
 	for _, key := range r.order {
 		m := r.modules[key]
 		if m.Validate == nil {
@@ -302,13 +323,21 @@ func (c *settings) handle(write bool, args json.RawMessage) (any, error) {
 		}
 		if !bytes.Equal(current, buf) {
 			disk, err := json.Marshal(privateRecord{1, buf})
-			if err != nil || writePrivate(filepath.Join(c.dir, req.Module+".json"), disk) != nil {
+			if err != nil {
+				return nil, errInvalid
+			}
+			persist := c.write(filepath.Join(c.dir, req.Module+".json"), disk)
+			if persist != nil && !errors.Is(persist, errSync) {
 				return nil, errors.New("config_write_failed")
 			}
 			current = buf
 			c.values[req.Module] = buf
 			if m.Apply != nil {
 				m.Apply(c.runtime, value)
+			}
+			if persist != nil {
+				c.runtime.Emit("system.storage", req.Module, "设置已生效，目录同步失败，重启后请核对", "warning")
+				return nil, errSync
 			}
 		}
 	}
