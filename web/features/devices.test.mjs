@@ -395,6 +395,135 @@ test('devices shell integration', async (t) => {
         }
       }
     })
+    await t.test('UTF-8 byte limits identify invalid fields before editor and batch writes', async () => {
+      await page.evaluate(async () => {
+        window.messages = []
+        window.writes = []
+        Object.assign(ctx, {
+          target: device.key,
+          writable: true,
+          privacy: false,
+          toast: (m) => messages.push(m),
+          write: async (m, a) => writes.push(a),
+          read: async () => ({ devices: [device], device, series: [], periods: { selected: {} } })
+        })
+        await mount()
+      })
+      await page.click('.dv-edit summary')
+      for (const [field, value, message] of [
+        ['name', '甲'.repeat(22), /名称.*64.*字节/],
+        ['group', '甲'.repeat(11), /分组.*32.*字节/],
+        ['note', '甲'.repeat(54), /备注.*160.*字节/],
+        ['tags', '甲'.repeat(9), /标签.*24.*字节/],
+        ['tags', 'a,b,c,d,e,f,g,h,i', /标签.*8/]
+      ]) {
+        const input = page.locator('.dv-edit [name=' + field + ']')
+        const old = await input.inputValue()
+        await input.fill(value)
+        await page.click('form button')
+        assert.equal(await page.evaluate(() => writes.length), 0)
+        assert.match(await page.evaluate(() => messages.at(-1)), message)
+        assert.ok(await input.evaluate((el) => el === document.activeElement))
+        await input.fill(old)
+      }
+      await page.fill('[name=name]', '甲'.repeat(21) + '&')
+      await page.click('form button')
+      assert.equal(await page.evaluate(() => writes[0].profile.name), '甲'.repeat(21) + '&')
+      await page.evaluate(async () => {
+        ctx.target = 'devices'
+        await mount()
+      })
+      await page.click('[data-manage]')
+      await page.check('[data-key]')
+      await page.click('.dv-management summary')
+      for (const [action, message] of [
+        ['group', /分组.*32.*字节/],
+        ['tags', /标签.*24.*字节/]
+      ]) {
+        await page.selectOption('[name=action]', action)
+        await page.fill('[name=value]', '甲'.repeat(11))
+        await page.click('[data-apply]')
+        assert.equal(await page.evaluate(() => writes.length), 1)
+        assert.match(await page.evaluate(() => messages.at(-1)), message)
+      }
+    })
+    await t.test('polling preserves keyboard focus and disclosure state without scrolling', async () => {
+      await page.setViewportSize({ width: 320, height: 660 })
+      await relatedFixture()
+      for (const title of ['档案资料', '在线时间线', 'IP 历史', '当前连接', '关联告警', '所选时段服务']) {
+        const summary = page.locator('summary').filter({ hasText: title })
+        await summary.focus()
+        await page.keyboard.press('Enter')
+        const top = await page.evaluate(() => window.scrollY)
+        await page.evaluate(() => refresh())
+        assert.equal(await page.evaluate(() => document.activeElement.textContent), title)
+        assert.equal(await summary.evaluate((el) => el.parentElement.open), true)
+        assert.equal(await page.evaluate(() => window.scrollY), top)
+        await page.keyboard.press('Space')
+      }
+    })
+    await t.test('merged chart supports keyboard, touch, missing bins and a short last bin', async () => {
+      const touch = await browser.newPage({
+        offline: true,
+        hasTouch: true,
+        isMobile: true,
+        timezoneId: 'UTC',
+        viewport: { width: 320, height: 760 }
+      })
+      try {
+        await touch.setContent(
+          '<meta name="viewport" content="width=device-width,initial-scale=1"><main class="container"></main>'
+        )
+        for (const path of ['web/style.css', 'web/features/devices.css']) await touch.addStyleTag({ path })
+        await touch.addScriptTag({ content: src })
+        await touch.evaluate(
+          (d) => {
+            const series = (window.curveValues = Array(49).fill(20))
+            series[0] = 0
+            series[1] = null
+            series[48] = 77
+            ui.mount(document.querySelector('main'), {
+              target: d.key,
+              from: 100,
+              to: 197,
+              refresh: (f) => {
+                window.poll = f
+              },
+              read: async () => ({ device: d, series, periods: { selected: {} } })
+            })
+          },
+          await page.evaluate(() => device)
+        )
+        const slider = touch.getByRole('slider')
+        assert.equal(await slider.count(), 1)
+        const output = touch.locator('figure output')
+        await slider.press('Home')
+        assert.match(await output.innerText(), /00:01:40.*00:01:42.*0 B\/s/s)
+        await slider.press('ArrowRight')
+        assert.match(await output.innerText(), /00:01:42.*00:01:44.*无采样/s)
+        assert.match(await slider.getAttribute('aria-valuetext'), /无采样/)
+        await touch.evaluate(() => poll())
+        assert.ok(await slider.evaluate((el) => document.activeElement === el && el.value === '1'))
+        await slider.press('End')
+        assert.match(await output.innerText(), /00:03:16.*00:03:17.*77 B\/s/s)
+        await touch.locator('.dv-bars').tap()
+        assert.equal(await slider.inputValue(), '24')
+        await slider.press('Home')
+        const box = await slider.boundingBox()
+        await touch.touchscreen.tap(box.x + box.width / 2, box.y + box.height / 2)
+        assert.equal(await slider.inputValue(), '24')
+        assert.match(await output.innerText(), /20 B\/s/)
+        assert.equal(await touch.evaluate(() => document.documentElement.scrollWidth), 320)
+        await touch.evaluate(async () => {
+          curveValues.fill(null)
+          await poll()
+        })
+        assert.equal(await slider.count(), 0)
+        assert.match(await touch.innerText('.dv-content'), /无合并速率数据/)
+      } finally {
+        await touch.close()
+      }
+    })
     const shell = process.env.WRTFLOW_WEB || 'web'
     if (existsSync(shell + '/host.js')) {
       await t.test('host lifecycle and application device mapping', async () => {

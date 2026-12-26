@@ -35,22 +35,39 @@ const glyph = (d) =>
   icon(
     Object.hasOwn(kinds, d.profile.icon) ? d.profile.icon : Object.hasOwn(kinds, type(d)) ? type(d) : 'box'
   )
-const line = (title, value) =>
-  `<div class="dv-line"><span>${esc(title)}</span><strong>${esc(value)}</strong></div>`
+const line = (title, value, detail) =>
+  `<div class="dv-line"><span>${esc(title)}</span><strong>${esc(value)}</strong>${detail ? `<small>${esc(detail)}</small>` : ''}</div>`
 const section = (title, rows, empty = '暂无记录') =>
-  `<details><summary>${esc(title)}</summary>${rows || `<p>${empty}</p>`}</details>`
+  `<details data-section="${esc(title)}"><summary>${esc(title)}</summary>${rows || `<p>${empty}</p>`}</details>`
+const textFields = {
+  name: ['名称', 64],
+  group: ['分组', 32],
+  tags: ['标签', 24],
+  note: ['备注', 160]
+}
+const encoder = new TextEncoder()
+function profileError(profile) {
+  for (const [key, [label, limit]] of Object.entries(textFields)) {
+    if (!Object.hasOwn(profile, key)) continue
+    const values = key === 'tags' ? profile.tags : [profile[key]]
+    if (key === 'tags') {
+      if (values.length > 8) return [key, '标签最多 8 个']
+      if (new Set(values).size !== values.length) return [key, '标签不能重复']
+    }
+    for (const v of values) {
+      if (encoder.encode(v).length > limit)
+        return [key, (key === 'tags' ? '每个' : '') + label + '最多 ' + limit + ' 个 UTF-8 字节']
+      if (v === '*' || /[\p{Cc}\p{Cf}]/u.test(v)) return [key, label + '含有无效字符']
+    }
+  }
+}
 function editor(d) {
   const p = d.profile
   return `<details><summary>编辑设备</summary><form>
-${[
-  ['name', '名称', 64],
-  ['group', '分组', 32],
-  ['tags', '标签（逗号分隔）', 199],
-  ['note', '备注', 160]
-]
+${Object.entries(textFields)
   .map(
-    ([k, n, max]) =>
-      `<label>${n}<input name="${k}" maxlength="${max}" value="${esc(k === 'tags' ? p.tags?.join(', ') : p[k])}"></label>`
+    ([k, [n]]) =>
+      `<label>${k === 'tags' ? '标签（逗号分隔）' : n}<input name="${k}" value="${esc(k === 'tags' ? p.tags?.join(', ') : p[k])}"></label>`
   )
   .join('')}
 <label>类型<select name="kind">${opts({ '': '自动', ...kinds }, p.kind)}</select></label>
@@ -60,9 +77,56 @@ ${[
 <button>保存档案</button></form></details>`
 }
 function curve(series, bits) {
+  if (
+    !Array.isArray(series) ||
+    series.length > 96 ||
+    series.some((n) => n !== null && (!Number.isFinite(n) || n < 0))
+  )
+    throw Error()
   if (!series.some(Number.isFinite)) return '<p>所选时段无合并速率数据</p>'
   const max = Math.max(1, ...series.filter(Number.isFinite))
-  return `<figure><figcaption>合并速率 · 左侧为区间起点</figcaption><div class="dv-bars">${series.map((n) => (Number.isFinite(n) && n >= 0 ? `<i title="${format(n, true, bits)}" style="height:${Math.max(1, (n / max) * 100)}%"></i>` : '<span></span>')).join('')}</div></figure>`
+  return `<figure><figcaption>合并速率 · 拖动或按方向键逐点查看</figcaption>
+  <div class="dv-bars" aria-hidden="true">${series.map((n) => (n !== null ? `<i title="${format(n, true, bits)}" style="height:${Math.max(1, (n / max) * 100)}%"></i>` : '<span></span>')).join('')}</div>
+  <input type="range" min="0" max="${series.length - 1}" value="0" aria-label="合并速率采样区间">
+  <output aria-live="off"></output></figure>`
+}
+
+function bindCurve(content, series, from, to, bits, previous, focused) {
+  const slider = content.querySelector('figure input')
+  if (!slider) return
+  const bars = content.querySelector('.dv-bars')
+  const output = content.querySelector('figure output')
+  const step = Math.ceil((to - from) / 96)
+  const timed =
+    Number.isSafeInteger(from) &&
+    Number.isSafeInteger(to) &&
+    to > from &&
+    Math.ceil((to - from) / step) === series.length
+  if (previous) slider.value = previous.value
+  slider.oninput = () => {
+    const i = slider.valueAsNumber
+    const start = from + i * step
+    const left = when(start),
+      right = when(Math.min(to, start + step))
+    const period = timed
+      ? left + ' 至 ' + (left.slice(0, 10) === right.slice(0, 10) ? right.slice(11) : right)
+      : '时段不可用'
+    const rate = series[i] === null ? '无采样' : format(series[i], true, bits)
+    const label = period + ' · ' + rate
+    output.textContent = label
+    slider.setAttribute('aria-valuetext', `第 ${i + 1} 段，共 ${series.length} 段，${label}`)
+    bars.querySelector('.dv-selected')?.classList.remove('dv-selected')
+    bars.children[i].classList.add('dv-selected')
+  }
+  bars.onclick = (event) => {
+    const rect = bars.getBoundingClientRect()
+    if (!rect.width) return
+    slider.value = String(Math.floor(((event.clientX - rect.left) * series.length) / rect.width))
+    slider.oninput()
+    slider.focus({ preventScroll: true })
+  }
+  slider.oninput()
+  if (focused) slider.focus({ preventScroll: true })
 }
 function stats({ device: d, periods: p, series, connections }, ctx) {
   const s = p.selected
@@ -72,10 +136,8 @@ function stats({ device: d, periods: p, series, connections }, ctx) {
     point?.at > 0 && Number.isFinite(point.rate)
       ? line(
           label,
-          rate(point.rate) +
-            ' · ' +
-            when(point.at) +
-            (point.seconds ? ' · ' + duration(point.seconds) + '一帧' : '')
+          rate(point.rate),
+          when(point.at) + (point.seconds ? ' · ' + duration(point.seconds) + '一帧' : '')
         )
       : ''
   const measured = d.members.length === 1
@@ -87,9 +149,9 @@ function stats({ device: d, periods: p, series, connections }, ctx) {
       measured && sample?.at ? peak(name + '实测峰值', sample) : peak(name + '最高帧均速', frame)
     )
     .join('')
-  return `<h3>${glyph(d)} ${esc(ctx.privacy ? '设备详情' : d.name)} · ${states[d.state]}</h3>
-<h3>${d.members.length > 1 ? '合并流量' : '流量'} · 下载 / 上传</h3>
-<div class="dv-kpis">${Object.entries({
+  return `<div class="dv-heading"><h3>${glyph(d)} ${esc(ctx.privacy ? '设备详情' : d.name)} · ${states[d.state]}</h3>
+<small>${d.members.length > 1 ? '合并流量' : '流量'} · 下载 / 上传</small></div>
+<div class="dv-kpis dv-traffic">${Object.entries({
     current: '当前',
     selected: '所选时段',
     today: '今天',
@@ -111,9 +173,9 @@ function stats({ device: d, periods: p, series, connections }, ctx) {
     .join('')}
 </div>
 ${d.members.length > 1 ? curve(series, ctx.bits) : ''}
-<div class="dv-kpis dv-wide">${peaks + line('双向最高帧均速', s.seconds ? rate(s.peak || 0) : '—') + line('对应帧起点', when(s.peakAt)) + line('终端占比 · 排名', pct(s.sharePct) + ' · ' + (s.rank || '—'))}</div>
-<h3>在线概况</h3>
-<div class="dv-kpis">${line('首次发现', when(d.first)) + line('最后发现', when(d.last)) + line('连续在线', duration(d.continuous)) + line('累计在线', duration(d.online)) + line('已判定时段在线率', d.known ? pct((100 * d.online) / d.known) : '—')}</div>
+<div class="dv-kpis dv-wide">${peaks + line('双向最高帧均速', s.seconds ? rate(s.peak || 0) : '—', s.peakAt ? '帧起点\n' + when(s.peakAt) : '') + line('终端占比 · 排名', pct(s.sharePct) + ' · ' + (s.rank || '—'))}</div>
+<div class="dv-heading"><h3>在线概况</h3><small>已判定时段在线率 ${d.known ? pct((100 * d.online) / d.known) : '—'}</small></div>
+<div class="dv-kpis">${line('首次发现', when(d.first)) + line('最后发现', when(d.last)) + line('连续在线', duration(d.continuous)) + line('累计在线', duration(d.online))}</div>
 ${ctx.privacy ? '' : section('档案资料', line('设备地址', d.members.map((k) => k.slice(2)).join(' / ')) + line('类型 · 厂商', (kinds[type(d)] || '其他') + ' · ' + (d.vendor || '未识别')) + line('分组 · 标签', [d.group, ...(d.profile.tags || [])].filter(Boolean).join(' · ') || '—') + line('备注', d.profile.note || '—'))}
 ${section(
   '在线时间线',
@@ -349,9 +411,18 @@ export function mount(root, ctx) {
   }
 
   function replace(el, html) {
-    const opens = [...el.querySelectorAll('details')].map((x) => x.open)
+    const selector = 'details[data-section]'
+    const open = new Set([...el.querySelectorAll(selector + '[open]')].map((x) => x.dataset.section))
+    const active = document.activeElement
+    const focused =
+      el.contains(active) && active.matches('summary') ? active.parentElement.dataset.section : null
     el.innerHTML = html
-    el.querySelectorAll('details').forEach((x, i) => (x.open = !!opens[i]))
+    let restore
+    for (const section of el.querySelectorAll(selector)) {
+      section.open = open.has(section.dataset.section)
+      if (section.dataset.section === focused) restore = section.querySelector('summary')
+    }
+    restore?.focus({ preventScroll: true })
   }
   async function refresh() {
     if (dead()) return
@@ -380,7 +451,10 @@ export function mount(root, ctx) {
       if (stale()) return
       const d = data.device
       if (!valid(d) || !d.members.includes(ctx.target)) throw Error()
+      const slider = content.querySelector('figure input')
+      const focused = slider === document.activeElement
       replace(content, stats(data, ctx))
+      bindCurve(content, data.series, from, to, ctx.bits, slider, focused)
       status.textContent = ''
       if (writable) syncEditor(d)
       if (ctx.privacy) return
@@ -413,6 +487,14 @@ export function mount(root, ctx) {
       .filter(Boolean)
   async function save(op, keys, profile, submitted) {
     if (busy || !canWrite() || !keys.length) return
+    const error = profile && profileError(profile)
+    if (error) {
+      const [key, message] = error
+      const field = detail ? edit.querySelector(`[name="${key}"]`) : find('[name=value]')
+      field?.focus()
+      ctx.toast(message)
+      return
+    }
     busy = true
     try {
       await ctx.write('devices.' + op, profile ? { keys, profile } : { keys })
