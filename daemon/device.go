@@ -40,6 +40,7 @@ type deviceAddress struct {
 	At      int64   `json:"at"`
 	Since   int64   `json:"since,omitempty"`
 	Samples []int64 `json:"samples,omitempty"`
+	Shared  bool    `json:"shared,omitempty"`
 }
 
 // asOf never invents a reading at the rollback boundary. The backing
@@ -248,6 +249,14 @@ func (b *deviceBook) restore(raw json.RawMessage) error {
 			if d.Last != 0 || d.First < 0 || d.First > 253402300799 {
 				return errInvalid
 			}
+			// Earlier rollback snapshots could clear a weak discovery
+			// while retaining an older, confirmed online observation.
+			if d.LastOnline != 0 {
+				if d.First == 0 || d.LastOnline > 253402300799 {
+					return errInvalid
+				}
+				d.Last = d.LastOnline
+			}
 			d.UnknownLast = false
 		} else if d.First <= 0 || d.Last < d.First || d.Last > 253402300799 {
 			return errInvalid
@@ -422,6 +431,7 @@ func (b *deviceBook) page(now int64, rich, compact bool, offset, limit int) ([]d
 			}
 			if x.LastOnline <= now {
 				v.LastOnline = max(v.LastOnline, x.LastOnline)
+				v.Last = max(v.Last, x.LastOnline)
 			}
 			if x.Last <= now {
 				v.Last = max(v.Last, x.Last)

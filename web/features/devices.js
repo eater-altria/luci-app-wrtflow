@@ -31,10 +31,16 @@ const valid = (d) =>
   typeof d.name === 'string'
 const when = (t) => (Number.isFinite(t) && t > 0 ? stamp(t, 'display') : '—')
 const type = (d) => d.profile.kind || deviceIcon({ name: d.name, role: 'device' })
-const glyph = (d) =>
-  icon(
-    Object.hasOwn(kinds, d.profile.icon) ? d.profile.icon : Object.hasOwn(kinds, type(d)) ? type(d) : 'box'
-  )
+const glyph = (d, privacy) =>
+  privacy
+    ? icon('box')
+    : icon(
+        Object.hasOwn(kinds, d.profile.icon)
+          ? d.profile.icon
+          : Object.hasOwn(kinds, type(d))
+            ? type(d)
+            : 'box'
+      )
 const line = (title, value, detail) =>
   `<div class="dv-line"><span>${esc(title)}</span><strong>${esc(value)}</strong>${detail ? `<small>${esc(detail)}</small>` : ''}</div>`
 const section = (title, rows, empty = '暂无记录') =>
@@ -178,7 +184,7 @@ function stats(data, ctx) {
       measured && sample?.at ? peak(name + '实测峰值', sample) : peak(name + '最高帧均速', frame)
     )
     .join('')
-  return `<div class="dv-heading"><h3>${glyph(d)} ${esc(ctx.privacy ? '设备详情' : d.name)} · ${states[d.state]}</h3>
+  return `<div class="dv-heading"><h3>${glyph(d, ctx.privacy)} ${esc(ctx.privacy ? '设备详情' : d.name)} · ${states[d.state]}</h3>
 <small>${d.members.length > 1 ? '合并流量' : '流量'} · 下载 / 上传</small></div>
 <div class="dv-kpis dv-traffic">${Object.entries({
     current: '当前',
@@ -473,7 +479,7 @@ export function mount(root, ctx) {
         .map(
           (d, i) => `<div class="dv-row">
  ${writable ? `<input type="checkbox" data-key="${d.key}" aria-label="选择 ${esc(d.name)}" ${selected.has(d.key) ? 'checked' : ''}>` : ''}
- <button data-open="${i}">${glyph(d)}<span>${esc(ctx.privacy ? '设备 ' + (start + i + 1) : d.name)}${d.profile.pinned ? ' ★' : ''}${d.fresh ? ' · 新' : ''}<small>${esc(ctx.privacy ? '' : [d.group, ...(d.profile.tags || []), d.vendor, d.members.length > 1 ? d.members.length + ' 个地址' : d.key.slice(2)].filter(Boolean).join(' · '))}</small></span><small>${states[d.state]}</small></button></div>`
+ <button data-open="${i}">${glyph(d, ctx.privacy)}<span>${esc(ctx.privacy ? '设备 ' + (start + i + 1) : d.name)}${d.profile.pinned ? ' ★' : ''}${d.fresh ? ' · 新' : ''}<small>${esc(ctx.privacy ? '' : [d.group, ...(d.profile.tags || []), d.vendor, d.members.length > 1 ? d.members.length + ' 个地址' : d.key.slice(2)].filter(Boolean).join(' · '))}</small></span><small>${states[d.state]}</small></button></div>`
         )
         .join('') ||
       (shown.length ? '' : `<p>${rows.length ? '没有匹配的设备' : '尚未发现设备，等待下一次采样。'}</p>`)

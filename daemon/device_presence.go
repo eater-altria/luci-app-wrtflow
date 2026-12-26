@@ -228,12 +228,18 @@ func (d *deviceRecord) dropOldestAddress() {
 }
 
 func (d *deviceRecord) address(k, ip string, now int64) {
-	d.observeAddresses(k, []string{ip}, now)
+	d.recordAddresses(k, []string{ip}, now, false)
 }
 
 // Compare against the previous set per family. Multiple simultaneous
 // IPv6 addresses must not masquerade as a change on each refresh.
 func (d *deviceRecord) observeAddresses(k string, ips []string, now int64) {
+	d.recordAddresses(k, ips, now, true)
+}
+
+// A traffic sample carries just one representative per family. Only
+// a new address set can retire its co-observed siblings.
+func (d *deviceRecord) recordAddresses(k string, ips []string, now int64, set bool) {
 	if now <= 0 || len(ips) == 0 {
 		return
 	}
@@ -247,6 +253,12 @@ func (d *deviceRecord) observeAddresses(k string, ips []string, now int64) {
 	for _, a := range d.Addresses {
 		f := family(a.IP)
 		latest[f] = max(latest[f], a.At)
+	}
+	var counts [2]int
+	if set {
+		for _, ip := range ips {
+			counts[family(ip)]++
+		}
 	}
 	for _, raw := range ips {
 		ip := deviceCanonical(raw)
@@ -264,9 +276,10 @@ func (d *deviceRecord) observeAddresses(k string, ips []string, now int64) {
 				duplicate = true
 				break
 			}
-			if x.At != prev {
+			if x.At != prev && !x.Shared {
 				continue
 			}
+			a.Shared = x.Shared
 			a.Since = x.Since
 			if a.Since == 0 {
 				a.Since = x.At
@@ -283,6 +296,15 @@ func (d *deviceRecord) observeAddresses(k string, ips []string, now int64) {
 		d.Addresses = append(d.Addresses, a)
 		if len(d.Addresses) > 8 {
 			d.dropOldestAddress()
+		}
+	}
+	if set {
+		for i := range d.Addresses {
+			a := &d.Addresses[i]
+			f := family(a.IP)
+			if counts[f] > 0 && now >= latest[f] {
+				a.Shared = counts[f] > 1 && a.At == now && slices.Contains(ips, a.IP)
+			}
 		}
 	}
 }
@@ -307,7 +329,7 @@ func (b *deviceBook) sample(r *Runtime, s Sample) {
 				d.LastOnline = 0
 			}
 			if d.Last > now {
-				d.Last = 0
+				d.Last = d.LastOnline
 			}
 			d.Clock.rollback(now)
 			if d.Union != nil {
