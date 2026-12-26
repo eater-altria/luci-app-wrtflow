@@ -3,7 +3,7 @@ import { chromium } from 'playwright-core'
 import { once } from 'node:events'
 import { readFile } from 'node:fs/promises'
 import assert from 'node:assert/strict'
-import { preview } from '../tools/preview.mjs'
+import { fixture, preview } from '../tools/preview.mjs'
 
 process.chdir('build/shell')
 const server = preview()
@@ -218,6 +218,8 @@ try {
     await page.close()
   }
   await rangeAndPrivacy(regressions)
+  await historyChanges(regressions)
+  await compactOverview(regressions)
   assert.deepEqual(regressions, [])
   assert.deepEqual(errors, [])
   console.log('feature lifecycle, device filters, chart interaction and exports passed')
@@ -331,5 +333,190 @@ async function rangeAndPrivacy(regressions) {
   if (!detached) regressions.push('cross-tab privacy retained device editor')
   await custom('2024-04-10T00:00')
   assert.ok(await page.isVisible('#invalid'))
+  await page.close()
+}
+
+async function historyChanges(regressions) {
+  const page = await browser.newPage({ timezoneId: 'UTC' })
+  page.setDefaultTimeout(3000)
+  page.on('pageerror', (e) => errors.push(e.message))
+  const clock = 1788481197
+  let merged = false
+  let reads = 0
+  await page.route('**/session', (r) =>
+    r.fulfill({ json: { version: 1, data: { writable: true, token: 'fixture' } } })
+  )
+  await page.route('**/data?*', (r) => {
+    const result = fixture(new URL(r.request().url()).searchParams, clock + reads++ * 5)
+    result.now += 3
+    result.rows = result.rows.slice(0, merged ? 1 : 2)
+    result.rows.forEach((row, i) => Object.assign(row, { down: merged ? 100 : i ? 90 : 10, up: 0 }))
+    return r.fulfill({ json: result })
+  })
+  await page.goto(origin + '/#devices')
+  await page.waitForFunction(() => !!window.deviceCtx)
+  await page.click('#pause')
+  const ctx = () =>
+    page.evaluate(() => {
+      const { from, to, now, data } = window.deviceCtx
+      return [from, to, now, data.from, data.to]
+    })
+  const bounds = await ctx()
+  if (bounds.join() !== [clock - 600, clock, clock + 3, clock - 600, clock].join())
+    regressions.push('M2 ' + bounds)
+  if (!(await page.evaluate(() => typeof window.deviceCtx.invalidateHistory === 'function'))) {
+    regressions.push('H1 no invalidation callback')
+    return page.close()
+  }
+  await page.evaluate(() => {
+    const c = window.deviceCtx
+    const keys = c.data.rows.map((row) => row.key)
+    c.updateDevices({ names: Object.fromEntries(keys.map((k) => [k, 'Alias'])), visible: keys })
+    const off = c.refresh(async () => {
+      off()
+      await c.invalidateHistory()
+      window.callbackReturned = true
+    })
+  })
+  await page.fill('#search', 'Alias')
+  assert.equal(await page.locator('#rows tr').count(), 2)
+  merged = true
+  assert.equal(await page.evaluate(() => window.deviceCtx.invalidateHistory()), undefined)
+  await page.waitForFunction(
+    () => window.callbackReturned && document.querySelector('#dashboard').ariaBusy === 'false'
+  )
+  assert.equal(reads, 3)
+  assert.equal(await page.getAttribute('#pause', 'aria-label'), '恢复刷新')
+  assert.deepEqual((await ctx()).slice(0, 2), [clock - 600, clock])
+  assert.equal(await page.inputValue('#search'), 'Alias')
+  assert.equal(await page.locator('#rows tr').count(), 1)
+  assert.match(await page.innerText('#rows'), /100 B/)
+  await page.click('[data-action=export]')
+  const [file] = await Promise.all([page.waitForEvent('download'), page.click('[data-save=json]')])
+  assert.deepEqual(
+    JSON.parse(await readFile(await file.path(), 'utf8')).rows.map((r) => r.down),
+    [100]
+  )
+  await page.click('#calendar')
+  await page.fill('#from', '2026-09-01T00:00')
+  await page.fill('#to', '2026-09-02T00:00')
+  await page.click('#date-form [type=submit]')
+  await page.waitForFunction(() => window.deviceCtx.to - window.deviceCtx.from === 86400)
+  const custom = (await ctx()).slice(0, 2)
+  merged = false
+  await page.evaluate(() => window.deviceCtx.invalidateHistory())
+  await page.waitForFunction(() => document.querySelectorAll('#rows tr').length === 2)
+  assert.equal(reads, 5)
+  assert.deepEqual((await ctx()).slice(0, 2), custom)
+  assert.equal(await page.inputValue('#search'), 'Alias')
+  assert.ok(await page.isHidden('#pause'))
+  await page.close()
+}
+
+async function compactOverview(regressions) {
+  const page = await browser.newPage({
+    viewport: { width: 320, height: 720 },
+    isMobile: true,
+    hasTouch: true,
+    locale: 'zh-CN'
+  })
+  page.setDefaultTimeout(3500)
+  page.on('pageerror', (e) => errors.push(e.message))
+  const clock = 1788481197
+  let tick = 0
+  const events = [
+    ['device.online', 'online', '设备上线'],
+    ['wan.up', 'wan.up', '外网已连接'],
+    ['speed.complete', 'complete', '测速完成'],
+    ['speed.complete', 'incomplete', '测速未完成'],
+    ['quality.change', 'down', '探测失败'],
+    ['device.offline', 'offline', '设备离线'],
+    ['nikki.up', 'Mihomo controller recovered', '控制器已恢复']
+  ]
+  await page.route('**/data?*', (r) =>
+    r.fulfill({ json: fixture(new URL(r.request().url()).searchParams, clock + 5 * tick++) })
+  )
+  await page.route('**/api', (r) =>
+    r.fulfill({
+      json: {
+        version: 1,
+        data: {
+          signals: { 'quality.rtt': 123.45678901234 },
+          issues: [],
+          events: events.map(([kind, message], i) => ({ kind, message, at: clock - 1 - 20 * i }))
+        }
+      }
+    })
+  )
+  await page.goto(origin)
+  await page.waitForSelector('#dashboard[aria-busy=false]')
+  await page.click('#pause')
+  await page.addScriptTag({ path: 'node_modules/axe-core/axe.min.js' })
+  for (const colorScheme of ['light', 'dark']) {
+    await page.emulateMedia({ colorScheme })
+    await page.screenshot({ path: 'compact-' + colorScheme + '.png' })
+    const violations = await page.evaluate(async () => {
+      const r = await window.axe.run({
+        runOnly: { type: 'tag', values: ['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa'] }
+      })
+      return r.violations.map((v) => [v.id, v.nodes[0].target, v.nodes[0].failureSummary])
+    })
+    if (violations.length) regressions.push([colorScheme, violations])
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 320)
+  }
+  if (await page.locator('[data-card=health] small').evaluate((e) => e.scrollWidth > e.clientWidth))
+    regressions.push('RTT clipped')
+  if (!/设备上线/.test(await page.innerText('[data-card=events]'))) regressions.push('raw card')
+  await page.click('[data-card=events]')
+  const list = await page.innerText('#event-list')
+  const titles = await page.locator('.event-marker title').allTextContents()
+  for (const [, , label] of events)
+    if (!list.includes(label) || !titles.some((t) => t.includes(label)))
+      regressions.push('raw event ' + label)
+  await page.keyboard.press('Escape')
+  const area = page.locator('#plot-area')
+  await area.scrollIntoViewIfNeeded()
+  await area.focus()
+  await page.keyboard.press('Home')
+  assert.equal(await area.getAttribute('aria-valuenow'), '0')
+  await page.keyboard.press('ArrowRight')
+  assert.equal(await area.getAttribute('aria-valuenow'), '1')
+  await page.keyboard.press('End')
+  if (!/设备上线/.test(await area.getAttribute('aria-valuetext'))) regressions.push('raw accessible event')
+  await page.keyboard.press('Escape')
+  assert.ok(await page.isHidden('#tooltip'))
+  const drift = await area.evaluate(async (el) => {
+    const x = el.getBoundingClientRect().left
+    const dispatch = (type, offset) =>
+      el.dispatchEvent(new PointerEvent(type, { clientX: x + offset, pointerType: 'touch' }))
+    dispatch('pointerdown', 55)
+    dispatch('pointermove', 180)
+    const before = el.ariaValueNow
+    await new Promise((resolve) => setTimeout(resolve, 550))
+    const after = el.ariaValueNow
+    dispatch('pointerup', 180)
+    dispatch('pointercancel', 180)
+    return before !== after
+  })
+  if (drift) regressions.push('drag jumped back to touch start')
+  assert.ok(await page.isHidden('#tooltip'))
+  const session = await page.context().newCDPSession(page)
+  const box = await area.boundingBox()
+  const point = { x: box.x + box.width / 2, y: box.y + box.height / 2 }
+  const touch = (type, touchPoints) => session.send('Input.dispatchTouchEvent', { type, touchPoints })
+  await touch('touchStart', [point])
+  await page.waitForTimeout(550)
+  await touch('touchEnd', [])
+  assert.ok(await page.isVisible('#tooltip'))
+  const selected = await area.getAttribute('aria-valuetext')
+  await Promise.all([
+    page.waitForResponse((r) => r.url().includes('/data?')),
+    page.evaluate(() => document.querySelector('#pause').click())
+  ])
+  await page.waitForSelector('#dashboard[aria-busy=false]')
+  if (selected !== (await area.getAttribute('aria-valuetext')))
+    regressions.push('locked time moved on refresh')
+  await page.touchscreen.tap(3, 5)
+  assert.ok(await page.isHidden('#tooltip'))
   await page.close()
 }
