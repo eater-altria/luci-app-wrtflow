@@ -200,7 +200,10 @@ func (cfg *trafficSettings) readTraffic(ctx context.Context, r *Runtime, op stri
 	if decodeArgs(raw, &q) != nil || q.From < 1 || q.To <= q.From || q.To-q.From > 93*day || q.To > r.now().Unix()+day {
 		return nil, errInvalid
 	}
-	h := r.History()
+	h, _, viewErr := r.View(ctx)
+	if viewErr != nil {
+		return nil, viewErr
+	}
 	rows := map[string]*trafficServiceRow{}
 	meters := map[string]trafficMeter{}
 	step := max(sampleSeconds, (q.To-q.From+95)/96)
@@ -303,7 +306,8 @@ func (cfg *trafficSettings) readTraffic(ctx context.Context, r *Runtime, op stri
 	sample := r.Latest()
 	t := sample.Telemetry
 	issues := append([]Issue{}, t.Issues...)
-	if !sample.Valid || r.now().Unix()-sample.End > sampleSeconds*3 || sample.End > r.now().Unix() {
+	age := r.now().Unix() - sample.End
+	if !sample.Valid || age < 0 || age > 2*r.SampleInterval()+2 {
 		issues = append(issues, Issue{"warning", "stale", "当前采样缺失、过期或时钟异常", "检查采集进程和系统校时，历史仍可查询。"})
 	}
 	if h.limited {

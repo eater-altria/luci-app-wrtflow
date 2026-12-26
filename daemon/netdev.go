@@ -65,18 +65,20 @@ type Network struct {
 	Protocol string `json:"proto"`
 	Uptime   int64  `json:"uptime"`
 
-	Up       bool      `json:"up"`
-	Device   string    `json:"device"`
-	L3       string    `json:"l3_device"`
-	IPv4     []Address `json:"ipv4-address"`
-	IPv6     []Address `json:"ipv6-address"`
-	Prefixes []Address `json:"ipv6-prefix-assignment"`
+	Up        bool      `json:"up"`
+	upUnknown bool      // Missing or null netifd status, distinct from explicit false.
+	Device    string    `json:"device"`
+	L3        string    `json:"l3_device"`
+	IPv4      []Address `json:"ipv4-address"`
+	IPv6      []Address `json:"ipv6-address"`
+	Prefixes  []Address `json:"ipv6-prefix-assignment"`
 }
 
 func (n *Network) UnmarshalJSON(data []byte) error {
 	type plain Network
 	var doc struct {
 		*plain
+		Up       *bool `json:"up"`
 		Assigned []struct {
 			Address string
 			Mask    int
@@ -87,6 +89,8 @@ func (n *Network) UnmarshalJSON(data []byte) error {
 	if err := json.Unmarshal(data, &doc); err != nil {
 		return err
 	}
+	n.upUnknown = doc.Up == nil
+	n.Up = doc.Up != nil && *doc.Up
 	n.Prefixes = nil
 	for _, p := range doc.Assigned {
 		n.Prefixes = append(n.Prefixes, Address{p.Address, p.Mask})
@@ -360,6 +364,7 @@ type nftOwner struct {
 	handle              uint64
 	shape               [32]byte
 	retry               time.Time
+	retrySpec           string
 }
 
 func (o *nftOwner) execute(input, bin string, args ...string) ([]byte, error) {
@@ -400,6 +405,7 @@ func (o *nftOwner) clear() {
 func (o *nftOwner) sync(family, spec, epoch string, valid func(tableSnapshot) bool) (tableSnapshot, string) {
 	o.family = family
 	if spec == "" {
+		o.retrySpec = ""
 		if o.cleanupAttempts < 4 && !time.Now().Before(o.cleanupAt) {
 			o.clear()
 		}
@@ -410,7 +416,7 @@ func (o *nftOwner) sync(family, spec, epoch string, valid func(tableSnapshot) bo
 	}
 	o.cleanupAttempts = 0
 	o.cleanupAt = time.Time{}
-	if time.Now().Before(o.retry) && epoch == o.epoch {
+	if time.Now().Before(o.retry) && epoch == o.epoch && spec == o.retrySpec {
 		return tableSnapshot{}, "unavailable"
 	}
 	s, err := o.read()
@@ -431,6 +437,7 @@ func (o *nftOwner) sync(family, spec, epoch string, valid func(tableSnapshot) bo
 		o.handle = s.Handle
 	}
 	if err != nil || !valid(s) {
+		o.retrySpec = spec
 		o.retry = time.Now().Add(30 * time.Second)
 		o.spec = ""
 		return tableSnapshot{}, "unavailable"
@@ -438,6 +445,7 @@ func (o *nftOwner) sync(family, spec, epoch string, valid func(tableSnapshot) bo
 	o.handle = s.Handle
 	o.shape = s.Shape
 	o.spec = spec
+	o.retrySpec = ""
 	o.retry = time.Time{}
 	return s, "starting"
 }
