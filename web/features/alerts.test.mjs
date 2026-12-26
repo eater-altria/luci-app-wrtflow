@@ -374,6 +374,7 @@ test('alerts binds every action to the displayed editor across sessions', async 
       'alerts.mute',
       'alerts.unmute',
       'incident',
+      'unsaved',
       'status',
       'fallback',
       'crossing',
@@ -394,7 +395,16 @@ test('alerts binds every action to the displayed editor across sessions', async 
           current = 'OLD',
           split = false,
           release
-        const context = { privacy: false, now: 100, toast() {} }
+        const state = { active: true, incidentRef: incident, mute: 0 }
+        window.statusReads = 0
+        window.messages = []
+        const context = {
+          privacy: false,
+          now: 100,
+          toast(message) {
+            messages.push(message)
+          }
+        }
         window.fetch = async (url, options) => {
           const ok = (data) => Response.json({ version: 1, data })
           if (!options.body) return ok({ writable: true, token: 'local' })
@@ -417,6 +427,10 @@ test('alerts binds every action to the displayed editor across sessions', async 
                 ]
               }
             })
+          if (op === 'unsaved' && method === 'alerts.status') {
+            window.statusReads++
+            return ok({ revision: current, active: 1, states: { a: state } })
+          }
           if (method === 'alerts.status' && split) {
             const revision = current
             await new Promise((resolve) => {
@@ -459,6 +473,11 @@ test('alerts binds every action to the displayed editor across sessions', async 
           }
           writes.push([method, args.revision])
           if (args.revision !== current) return Response.json({ error: 'config_changed' })
+          if (op === 'unsaved') {
+            if (method === 'alerts.ack') state.ack = true
+            if (method === 'alerts.mute') state.mute = args.seconds ? 3700 : 0
+            return Response.json({ error: 'state_not_saved' })
+          }
           return ok({ ok: true })
         }
         const host = app.featureHost(
@@ -484,6 +503,28 @@ test('alerts binds every action to the displayed editor across sessions', async 
       }, op)
       await page.waitForSelector('[data-action=ack]')
       await page.fill('[name=zone]', 'Asia/Shanghai')
+      if (op === 'unsaved') {
+        const expected = []
+        for (const action of ['ack', 'mute', 'unmute', 'test']) {
+          const button = page.locator('[data-action=' + action + ']').first()
+          if (action === 'test') await button.evaluate((el) => (el.closest('details').open = true))
+          await button.click()
+          expected.push(['alerts.' + (action === 'unmute' ? 'mute' : action), 'OLD'])
+          await page.waitForFunction((n) => messages.length >= n, expected.length, { timeout: 2000 })
+          const message = await page.evaluate(() => messages.at(-1))
+          assert.match(message, action === 'test' ? /已排队.*请勿重复/ : /已生效.*重启/)
+          await page.waitForFunction((n) => statusReads === n + 1, expected.length, { timeout: 2000 })
+          assert.deepEqual(await page.evaluate(() => writes), expected)
+          assert.equal(await page.inputValue('[name=zone]'), 'Asia/Shanghai')
+          if (action === 'ack') assert.match(await page.innerText('.al-status'), /已确认/)
+          if (action === 'mute') await page.waitForSelector('[data-action=unmute]')
+          if (action === 'unmute') await page.waitForSelector('[data-action=mute]')
+        }
+        assert.equal(await page.evaluate(() => lastRef), 'first')
+        assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= 320))
+        await page.close()
+        continue
+      }
       await page.evaluate(() => advance())
       if (op === 'incident') {
         await page.click('[data-action=ack]')

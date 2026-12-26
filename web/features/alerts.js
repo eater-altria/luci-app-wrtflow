@@ -459,6 +459,16 @@ export async function mount(root, ctx) {
     } catch (err) {
       if (editor !== saved || ctx.signal?.aborted) return
       if (err?.message === 'config_changed') return changed()
+      if ((err?.code || err?.message) === 'state_not_saved') {
+        // The gateway only snapshots after the action succeeds. Never replay it.
+        ctx.toast(
+          k === 'test'
+            ? '测试通知已排队，请勿重复发送。状态未写入存储，重启后统计可能丢失。'
+            : '操作已生效，但状态未写入存储，重启后可能丢失。请核对告警状态。'
+        )
+        await refresh()
+        return
+      }
       if (err?.message === 'incident_changed') {
         b.disabled = true
         ctx.toast('本次告警已结束或已重新触发，请核对最新状态。')
