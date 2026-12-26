@@ -58,8 +58,8 @@ func (s *Store) backup(dest string, now int64) (string, error) {
 	}
 	target := s
 	if dest != s.dir {
-		if s.external == nil || s.external.dir != dest {
-			s.external = &Store{dir: dest}
+		if s.external == nil || s.external.dir != dest || s.external.mountPoint != s.backupMountPoint {
+			s.external = &Store{dir: dest, mountPoint: s.backupMountPoint}
 		}
 		target = s.external
 	}
@@ -227,7 +227,7 @@ func (s *Store) unpack(path, dir string, now int64) error {
 	if tail, err := io.ReadAll(io.LimitReader(in, 33)); err != nil || len(tail) != 32 {
 		return invalidBackup
 	}
-	tmp := Store{dir: dir}
+	tmp := s.stageStore(dir)
 	files, err := tmp.files()
 	if err != nil {
 		return err
@@ -259,8 +259,10 @@ func (s *Store) restore(path string, now int64) (*History, error) {
 	if err != nil {
 		return nil, err
 	}
-	source := &Store{dir: dir, identity: st}
-	if s.external != nil && s.external.dir == dir {
+	source := &Store{dir: dir, identity: st, mountPoint: s.backupMountPoint}
+	if dir == s.dir {
+		source = s
+	} else if s.external != nil && s.external.dir == dir && s.external.mountPoint == s.backupMountPoint {
 		source = s.external
 	}
 	if err = source.check(); err != nil {
@@ -325,7 +327,7 @@ func (s *Store) install(stage string) error {
 	if err != nil {
 		return err
 	}
-	tmp := Store{dir: stage}
+	tmp := s.stageStore(stage)
 	next, err := tmp.files()
 	if err != nil {
 		return err

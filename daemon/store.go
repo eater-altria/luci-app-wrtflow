@@ -24,18 +24,19 @@ const reserve = 12 * MiB
 const shardWidth = 5 * minute
 
 type Store struct {
-	dir              string
-	identity         os.FileInfo
-	mountID          string
-	external         *Store
-	retention        int64
-	readings, frames int
-	limit            int64
-	saved, usage     int64
-	pruned, damaged  bool
-	writtenBytes     int64
-	syncDir          func(string) error
-	retry            *renameReceipt
+	dir                          string
+	identity                     os.FileInfo
+	mountID                      string
+	mountPoint, backupMountPoint string
+	external                     *Store
+	retention                    int64
+	readings, frames             int
+	limit                        int64
+	saved, usage                 int64
+	pruned, damaged              bool
+	writtenBytes                 int64
+	syncDir                      func(string) error
+	retry                        *renameReceipt
 }
 
 type storedArchive struct {
