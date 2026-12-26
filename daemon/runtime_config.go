@@ -159,7 +159,24 @@ func canonicalPrivateKey(name string) bool {
 	return true
 }
 
-func filterSecrets(value, previous any, hide bool, depth int) error {
+// Only the direct keys of these three typed dictionaries are interface or
+// network identifiers. Nested values remain subject to normal field checks.
+type configScope uint8
+
+const (
+	configFields configScope = iota
+	trafficRoot
+	trafficIdentifiers
+)
+
+func (s configScope) child(k string) configScope {
+	if s == trafficRoot && (k == "pppoeCarriers" || k == "counterLimits" || k == "localCIDRs") {
+		return trafficIdentifiers
+	}
+	return configFields
+}
+
+func filterSecrets(value, previous any, hide bool, depth int, scope configScope) error {
 	if depth > 16 {
 		return errInvalid
 	}
@@ -169,7 +186,7 @@ func filterSecrets(value, previous any, hide bool, depth int) error {
 		// An editor can replace a receiver but must supply a new credential
 		// for it. A retained, unreadable token belongs to the old receiver.
 		retargeted := false
-		if !hide {
+		if !hide && scope != trafficIdentifiers {
 			for _, name := range []string{"url", "proxyUrl", "webhookUrl"} {
 				dest, _ := v[name].(string)
 				prior, _ := old[name].(string)
@@ -179,18 +196,19 @@ func filterSecrets(value, previous any, hide bool, depth int) error {
 			}
 		}
 		for k, x := range v {
-			if !canonicalPrivateKey(k) {
+			if scope != trafficIdentifiers && !canonicalPrivateKey(k) {
 				return errInvalid
 			}
+			secret := scope != trafficIdentifiers && secretKey(k)
 			// Go silently ignores null when decoding into a scalar with
 			// defaults. Only round-trip a null already emitted by this
 			// module for an absent collection. Never clear secrets this way.
 			if x == nil && !hide {
-				if prior, ok := old[k]; !ok || prior != nil || secretKey(k) {
+				if prior, ok := old[k]; !ok || prior != nil || secret {
 					return errInvalid
 				}
 			}
-			if secretKey(k) {
+			if secret {
 				if x == nil || x == "" {
 					continue
 				}
@@ -210,7 +228,7 @@ func filterSecrets(value, previous any, hide bool, depth int) error {
 					}
 					v[k] = prior
 				}
-			} else if err := filterSecrets(x, old[k], hide, depth+1); err != nil {
+			} else if err := filterSecrets(x, old[k], hide, depth+1, scope.child(k)); err != nil {
 				return err
 			}
 		}
@@ -220,7 +238,7 @@ func filterSecrets(value, previous any, hide bool, depth int) error {
 			if x == nil && !hide {
 				return errInvalid
 			}
-			if err := filterSecrets(x, previousEntry(old, x), hide, depth+1); err != nil {
+			if err := filterSecrets(x, previousEntry(old, x), hide, depth+1, configFields); err != nil {
 				return err
 			}
 		}
@@ -229,6 +247,10 @@ func filterSecrets(value, previous any, hide bool, depth int) error {
 }
 
 func secretJSON(input, previous json.RawMessage, hide bool) (json.RawMessage, error) {
+	return configJSON("", input, previous, hide)
+}
+
+func configJSON(module string, input, previous json.RawMessage, hide bool) (json.RawMessage, error) {
 	decode := func(b []byte) (any, error) {
 		var v map[string]any
 		d := json.NewDecoder(bytes.NewReader(b))
@@ -249,7 +271,11 @@ func secretJSON(input, previous json.RawMessage, hide bool) (json.RawMessage, er
 			return nil, err
 		}
 	}
-	if err = filterSecrets(v, old, hide, 0); err != nil {
+	scope := configFields
+	if module == "traffic" {
+		scope = trafficRoot
+	}
+	if err = filterSecrets(v, old, hide, 0, scope); err != nil {
 		return nil, err
 	}
 	return json.Marshal(v)
@@ -382,7 +408,7 @@ func (c *settings) handleContext(ctx context.Context, write bool, args json.RawM
 		if len(req.Config) > maxConfig {
 			return nil, errInvalid
 		}
-		clear, err := secretJSON(req.Config, current, false)
+		clear, err := configJSON(req.Module, req.Config, current, false)
 		if err != nil {
 			return nil, err
 		}
@@ -405,7 +431,7 @@ func (c *settings) handleContext(ctx context.Context, write bool, args json.RawM
 		if err != nil || len(buf) > maxConfig {
 			return nil, errInvalid
 		}
-		if _, err = secretJSON(buf, nil, true); err != nil {
+		if _, err = configJSON(req.Module, buf, nil, true); err != nil {
 			return nil, err
 		}
 		if !bytes.Equal(current, buf) {
@@ -438,7 +464,7 @@ func (c *settings) handleContext(ctx context.Context, write bool, args json.RawM
 	if len(current) == 0 {
 		return nil, errors.New("module_unavailable")
 	}
-	public, err := secretJSON(current, nil, true)
+	public, err := configJSON(req.Module, current, nil, true)
 	if err != nil {
 		return nil, err
 	}
