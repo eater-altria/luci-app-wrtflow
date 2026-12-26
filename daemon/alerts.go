@@ -181,6 +181,7 @@ type alertEngine struct {
 	delivery              uint64
 	stopBatch             context.CancelFunc
 	next                  int64
+	scheduled             *alertObservation
 	work                  chan struct{}
 	queue                 chan alertJob
 	eventFloor, lastEvent uint64
@@ -280,6 +281,7 @@ func (a *alertEngine) apply(r *Runtime, v any) {
 	}
 	if a.cfg.Zone != c.Zone || !reflect.DeepEqual(a.cfg.Rules, c.Rules) {
 		a.next = 0
+		a.scheduled = nil
 	}
 	a.bind(c)
 	a.runtime = r
@@ -331,6 +333,24 @@ func validAlertVersion(v string) bool {
 	_, err := hex.DecodeString(v)
 	return err == nil
 }
+
+// Legacy snapshots could exceed the counter limit after extension churn.
+// Keep module totals and protect enabled channels and the current result.
+func (a *alertEngine) trimCounters(counts map[string]alertCounts, latest string) {
+	if len(counts) <= alertCounterLimit {
+		return
+	}
+	for _, kind := range slices.Sorted(maps.Keys(counts)) {
+		if kind == latest || slices.ContainsFunc(a.cfg.Channels, func(c alertChannel) bool { return c.Enabled && c.Kind == kind }) {
+			continue
+		}
+		delete(counts, kind)
+		if len(counts) <= alertCounterLimit {
+			return
+		}
+	}
+}
+
 func (a *alertEngine) restore(raw json.RawMessage) error {
 	var v alertSnapshot
 	if len(raw) > 1<<20 || decodeArgs(raw, &v) != nil || len(v.States) > 32 || len(v.Alerts) > 256 {
@@ -343,9 +363,6 @@ func (a *alertEngine) restore(raw json.RawMessage) error {
 		if !alertID.MatchString(id) || !validAlertVersion(version) {
 			return errInvalid
 		}
-	}
-	if len(v.Channels) > 32 {
-		return errInvalid
 	}
 	for k := range v.Channels {
 		if !alertID.MatchString(k) {
@@ -381,6 +398,7 @@ func (a *alertEngine) restore(raw json.RawMessage) error {
 	if a.generation != 0 {
 		v.bind(a.cfg)
 	}
+	a.trimCounters(v.Channels, "")
 	a.alertSnapshot = v
 	if a.runtime != nil {
 		a.publish(a.runtime)
@@ -453,6 +471,7 @@ func (a *alertEngine) write(_ context.Context, r *Runtime, op string, raw json.R
 			return nil, errInvalid
 		}
 		if !a.enqueue(p.Kind, "WRTFlow 通知测试") {
+			a.publish(r)
 			return nil, errors.New("queue_full")
 		}
 	default:

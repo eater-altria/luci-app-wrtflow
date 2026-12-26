@@ -8,13 +8,15 @@
 
 channels 最多 6 个，每个 kind 唯一，enabled 默认关闭。webhook 使用完整 HTTPS url，bark 使用服务根 url 与 token 设备码，telegram 使用 token 与 chat（固定官方端点），gotify 使用根 url 与 token，ha 使用完整服务 url 与 token，smtp 使用 smtps://主机:端口、from（兼登录名）、to 与 password。URL 和密钥通过平台掩码保留，私有快照只保留规则和投递配置的版本摘要，不保存渠道配置。规则版本缺失或不匹配时重置对应运行状态，投递版本缺失或变化时清除冷却和恢复通知资格。通知合并一秒内的消息，队列有界，单次最多 8 秒，暂时性 HTTP 失败最多重试一次。静默和冷却只抑制发送，不补发。触发通知成功入队后开始冷却。每个渠道只有在触发消息实际发送成功后才发送相应的恢复消息。保存相同配置或调整渠道顺序会保留队列。启用渠道集合、投递地址、凭据或设备标识脱敏策略变更时，取消旧批次和重试，清空旧队列。变更时已产生但尚未分派的匹配事件也会被丢弃并计入 dropped。
 
-- 读 alerts.history 接受 {} 或 {key}，返回 {alerts:[{at,key,level,message,id,kind,suppressed,dropped?,eventId?}]}，队列满时 dropped 和 suppressed 均为 true。最新在前，最多 256 条。key 按原键精确过滤，支持 wan、d:地址、g:组名。合并和拆分不重写历史，查询各成员键后可直接汇总。
-- 读 alerts.status 接受 {}，返回 {active,states,failed,dropped,sent,channels?}，states 按 id 索引，包含 active、ack、mute、since、hits、last 以及可选的 sampleEnd（最近有效样本结束时间）和 opened（本次触发通知已入队）。channels 按渠道 kind 汇总 sent、failed 和 dropped。发布 alerts.active、alerts.failed、alerts.dropped 和 alert.open、alert.recover。
-- 写 alerts.ack 接受 {id}，确认本次活动。alerts.mute 接受 {id,seconds}，最长七天，零取消。alerts.test 接受 {kind}，仅向指定已启用渠道排队测试，绕过静默。成功返回 {ok:true}。发送计数按渠道累计，重启恢复规则状态和历史，不恢复在途发送。
+- 读 alerts.history 接受 {} 或 {key}，返回 {alerts:[{at,key,level,message,id,kind,suppressed,dropped?,eventId?}],revision?}，队列满时 dropped 和 suppressed 均为 true。最新在前，最多 256 条。key 按原键精确过滤，支持 wan、d:地址、g:组名。合并和拆分不重写历史，查询各成员键后可直接汇总。
+- 读 alerts.status 接受 {}，返回 {active,states,failed,dropped,sent,channels?,revision?}，states 按 id 索引，包含 active、ack、mute、since、hits、last 以及可选的 sampleEnd（最近有效样本结束时间）和 opened（本次触发通知已入队）。channels 按渠道 kind 汇总 sent、failed 和 dropped，最多保留 32 种。新增统计或恢复旧快照时若超出容量，按名称顺序淘汰未启用渠道的统计，保留本次新增项和模块总计。发布 alerts.active、alerts.failed、alerts.dropped 和 alert.open、alert.recover。
+- 写 alerts.ack 接受 {id,revision}，确认本次活动。alerts.mute 接受 {id,seconds,revision}，最长七天，零取消。alerts.test 接受 {kind,revision}，仅向指定已启用渠道排队测试，绕过静默。入口队列满时返回 queue_full 并立即更新 alerts.dropped。成功返回 {ok:true}。发送计数按渠道累计，重启恢复规则状态和历史，不恢复在途发送。
+
+保存配置和所有告警操作均使用原表单对象对应的 revision。网关校验并移除告警操作的 revision 后再调用模块。状态和历史分别读取，任一查询跨越版本变更时，支持版本校验的网关返回 config_changed。页面将两份响应各自携带的版本与原表单版本比对，全部匹配才展示结果。旧网关未在状态中附带版本时，页面在读取状态后通过 config.get 核对版本。若版本不符或收到 config_changed，页面保留草稿、撤下操作列表并禁用保存与测试。用户选择放弃草稿并成功重新读取配置后才恢复操作。
 
 ## 评估周期、投递与隐私
 
-历史评估采用调度采样的计划时间，后台线程晚启动不会额外延后下一次评估。规则包含日、周或月累计条件时，任意一个自然周期切换都会重置尚未触发的整条规则的连续次数和持续时间，包括任一满足模式。仅含滚动窗口的规则不因跨日重置。已触发的告警保持活动，直到一次有效评估确认条件不再满足。切换周期不会自动解除静默或重置通知冷却。
+历史评估以调度采样时间为截止点。混合规则使用该次调度保存的速率样本、设备目录和信号，后台线程晚启动不会取用下一帧的实时观测。最多保留一份待处理观测，积压时以最近一次调度为准。规则包含日、周或月累计条件时，任意一个自然周期切换都会重置尚未触发的整条规则的连续次数和持续时间，包括任一满足模式。仅含滚动窗口的规则不因跨日重置。已触发的告警保持活动，直到一次有效评估确认条件不再满足。切换周期不会自动解除静默或重置通知冷却。
 
 通知入口和每个启用渠道分别最多排队 64 项，每个渠道独立串行处理，每批最多合并 64 项，按整条消息拆分成不超过 3600 字节的正文。发送成功和失败按最终请求计数，重试不另计。分派前丢弃按任务计数，分派后按未投递的渠道任务计数，包括队列满、取消、最终失败和缺少触发成功记录的恢复。全部渠道未能送达时，历史将该项标为 dropped 和 suppressed。私有快照记录活动告警已成功送达的渠道种类，重启后无法确认送达的渠道不会收到恢复通知。
 

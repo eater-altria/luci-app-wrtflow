@@ -350,3 +350,172 @@ test('rule editor exposes thresholds, enforces event constraints and preserves e
     await browser.close()
   }
 })
+
+test('alerts binds every action to the displayed editor across sessions', async () => {
+  const bundle = buildSync({
+    stdin: {
+      contents:
+        "export {mount} from './web/features/alerts.js'; export {connect} from './web/api.js'; export {featureHost} from './web/host.js'",
+      resolveDir: process.cwd()
+    },
+    bundle: true,
+    write: false,
+    globalName: 'app'
+  })
+  const browser = await chromium.launch({
+    channel: process.env.CHROME_CHANNEL || 'chrome',
+    args: ['--disable-background-networking']
+  })
+  try {
+    for (const op of [
+      'config.set',
+      'alerts.test',
+      'alerts.ack',
+      'alerts.mute',
+      'alerts.unmute',
+      'status',
+      'fallback',
+      'crossing',
+      'historyCrossing',
+      'split'
+    ]) {
+      const page = await browser.newPage({
+        offline: true,
+        viewport: { width: 320, height: 850 },
+        colorScheme: op === 'fallback' ? 'dark' : 'light'
+      })
+      await page.setContent('<main></main>')
+      for (const path of ['web/style.css', 'web/features/alerts.css']) await page.addStyleTag({ path })
+      await page.addScriptTag({ content: bundle.outputFiles[0].text })
+      await page.evaluate(async (op) => {
+        window.writes = []
+        let current = 'OLD',
+          split = false,
+          release
+        const context = { privacy: false, now: 100, toast() {} }
+        window.fetch = async (url, options) => {
+          const ok = (data) => Response.json({ version: 1, data })
+          if (!options.body) return ok({ writable: true, token: 'local' })
+          const { method, args } = JSON.parse(options.body.get('request'))
+          if (method === 'config.get')
+            return ok({
+              revision: current,
+              config: {
+                channels: [{ kind: 'webhook', url: '********', enabled: true }],
+                rules: [
+                  {
+                    id: 'a',
+                    name: current,
+                    enabled: true,
+                    level: 'critical',
+                    target: 'wan',
+                    count: 1,
+                    conditions: [{ metric: 'quality.wanDown', threshold: 1 }]
+                  }
+                ]
+              }
+            })
+          if (method === 'alerts.status' && split) {
+            const revision = current
+            await new Promise((resolve) => {
+              release = resolve
+            })
+            return ok({ revision, active: 1, states: { a: { active: true } } })
+          }
+          if (method === 'alerts.status' && op === 'crossing' && current === 'NEW') {
+            op = 'status'
+            return Response.json({ error: 'config_changed' })
+          }
+          if (method === 'alerts.status')
+            return ok({
+              revision: op === 'fallback' ? undefined : current,
+              active: 1,
+              states: { a: { active: true, mute: op === 'alerts.unmute' ? 400 : 0 } }
+            })
+          if (method === 'alerts.history') {
+            if (split) {
+              split = false
+              current = 'NEW'
+              setTimeout(release, 10)
+              return ok({
+                revision: current,
+                alerts: [{ message: 'NEW history', level: 'critical', at: 100, key: 'wan' }]
+              })
+            }
+            if (op === 'historyCrossing' && current === 'NEW') {
+              op = 'status'
+              return Response.json({ error: 'config_changed' })
+            }
+            return ok({ revision: op === 'fallback' ? undefined : current, alerts: [] })
+          }
+          writes.push([method, args.revision])
+          if (args.revision !== current) return Response.json({ error: 'config_changed' })
+          return ok({ ok: true })
+        }
+        const host = app.featureHost(
+          document.querySelector('main'),
+          async (signal) => (window.api = await app.connect(signal)),
+          console.error
+        )
+        await host.update(app.mount, context)
+        window.advance = async () => {
+          if (op === 'split') {
+            split = true
+            return host.update(app.mount, context)
+          }
+          current = 'NEW'
+          await api.config('alerts')
+          if (['status', 'fallback', 'crossing', 'historyCrossing', 'split'].includes(op))
+            await host.update(app.mount, context)
+        }
+      }, op)
+      await page.waitForSelector('[data-action=ack]')
+      await page.fill('[name=zone]', 'Asia/Shanghai')
+      await page.evaluate(() => advance())
+      if (!['status', 'fallback', 'crossing', 'historyCrossing', 'split'].includes(op)) {
+        await page.evaluate(
+          (op) =>
+            document
+              .querySelector(op === 'config.set' ? '.al-save' : '[data-action=' + op.split('.')[1] + ']')
+              .click(),
+          op
+        )
+        await page.waitForFunction(() => writes.length)
+        assert.deepEqual(await page.evaluate(() => writes), [
+          [op === 'alerts.unmute' ? 'alerts.mute' : op, 'OLD']
+        ])
+      }
+      await page.waitForSelector('[data-action=reload]', { timeout: 3000 })
+      assert.doesNotMatch(await page.innerText('.al-log'), /NEW history/)
+      assert.equal(await page.inputValue('[name=zone]'), 'Asia/Shanghai')
+      assert.equal(
+        await page.locator('.al-status [data-action=ack],.al-status [data-action=mute]').count(),
+        0
+      )
+      assert.ok(await page.isDisabled('.al-save'))
+      assert.ok(await page.isDisabled('[data-action=test]'))
+      assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= 320))
+      if (op === 'status' || op === 'fallback') {
+        await page.addScriptTag({ path: require.resolve('axe-core/axe.min.js') })
+        assert.deepEqual(
+          await page.evaluate(async () =>
+            (
+              await axe.run(document.querySelector('.al-page'), {
+                runOnly: { type: 'tag', values: ['wcag2a', 'wcag2aa', 'wcag21aa'] }
+              })
+            ).violations.map((v) => v.id)
+          ),
+          []
+        )
+      }
+      await page.click('[data-action=reload]')
+      await page.waitForSelector('[data-action=ack]')
+      assert.match(await page.innerText('.al-status'), /NEW/)
+      await page.click('[data-action=ack]')
+      assert.deepEqual(await page.evaluate(() => writes.at(-1)), ['alerts.ack', 'NEW'])
+      await page.close()
+    }
+  } finally {
+    await browser.close()
+  }
+})

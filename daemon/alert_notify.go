@@ -149,6 +149,8 @@ func (a *alertEngine) markLost(out *alertOutcome) {
 	}
 }
 
+const alertCounterLimit = 32
+
 // Caller holds the engine lock. Counts use requests for Sent/Failed and
 // individual destination jobs for Dropped.
 func (a *alertEngine) finishLocked(kind string, jobs []alertJob, sent, failed bool) {
@@ -168,6 +170,7 @@ func (a *alertEngine) finishLocked(kind string, jobs []alertJob, sent, failed bo
 		a.Dropped += uint64(len(jobs))
 	}
 	a.Channels[kind] = stats
+	a.trimCounters(a.Channels, kind)
 	for _, job := range jobs {
 		if sent && !job.recovery && job.receipt != nil {
 			job.receipt.Delivered = append(job.receipt.Delivered, kind)

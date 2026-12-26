@@ -238,6 +238,8 @@ export async function mount(root, ctx) {
     log = page.querySelector('.al-log'),
     config = page.querySelector('.al-config')
   let saved,
+    version,
+    conflict = false,
     access,
     revision = 0,
     busy = false,
@@ -246,7 +248,22 @@ export async function mount(root, ctx) {
     seq = 0
   const extensions = () => (saved?.channels || []).filter((c) => !Object.hasOwn(channels, c.kind))
   const names = () => new Map((saved?.rules || []).map((q) => [q.id, q.name]))
+  function changed() {
+    if (conflict || !saved || ctx.signal?.aborted) return
+    conflict = true
+    status.innerHTML =
+      '<p role="alert">其他会话已修改配置。当前草稿尚未保存，告警操作已暂停。</p>' +
+      action('reload', '放弃草稿并重新读取')
+    for (const button of all(config, '[data-action=test],.al-save')) button.disabled = true
+    ctx.toast('配置已更改，请重新读取后再操作')
+  }
   function render(c) {
+    const expected = ctx.writable && !ctx.privacy ? ctx.revision?.('alerts', c) : undefined
+    if (ctx.writable && !ctx.privacy && ctx.revision && !expected) throw new Error('unavailable')
+    conflict = false
+    version = expected
+    status.textContent = '正在读取状态…'
+
     if (!ctx.writable || ctx.privacy) {
       saved = undefined
       config.textContent = ctx.privacy ? '隐私模式已隐藏配置。' : '当前为只读模式。'
@@ -297,6 +314,7 @@ export async function mount(root, ctx) {
       if (ticket === revision && !ctx.signal?.aborted) render(c || {})
     } catch {
       if (ticket !== revision || ctx.signal?.aborted) return
+      if (conflict) return ctx.toast('配置读取失败，请重试')
       config.innerHTML = '配置读取失败。' + action('reload', '重试')
     }
   }
@@ -311,18 +329,36 @@ export async function mount(root, ctx) {
       access = mode
       ++revision
       saved = undefined
+      version = undefined
+      conflict = false
       status.textContent = '正在读取状态…'
       log.replaceChildren()
       config.replaceChildren()
       await load()
       if (ctx.signal?.aborted || ticket !== seq) return
     }
-    if (reading) return
+    if (reading || conflict) return
     reading = true
     pending = false
+    const editor = saved
     try {
-      const [s, h] = await Promise.all([ctx.read('alerts.status', {}), ctx.read('alerts.history', {})])
+      const expected = version
+      // Each read can be consistent on its own but straddle a configuration change.
+      const read = async (method) => {
+        const result = await ctx.read(method, {})
+        if (expected && result.revision != null && result.revision !== expected)
+          throw new Error('config_changed')
+        return result
+      }
+      const [s, h] = await Promise.all([read('alerts.status'), read('alerts.history')])
       if (ctx.signal?.aborted || ticket !== seq) return
+      if (conflict || editor !== saved) return
+      if (expected && s.revision == null) {
+        // Older gateways omit the status revision. Do not replace the editor.
+        const current = (await ctx.read('config.get', { module: 'alerts' })).revision
+        if (ctx.signal?.aborted || ticket !== seq || conflict || editor !== saved) return
+        if (current !== expected) return changed()
+      }
       const n = names(),
         entries = Object.entries(s.states)
       status.innerHTML =
@@ -338,7 +374,7 @@ export async function mount(root, ctx) {
         (entries
           .map(([id, v]) => {
             const muted = v.mute > ctx.now
-            return `<div class="al-row"><span>${ctx.privacy ? '规则' : esc(n.get(id) || id)} · ${v.active ? (v.ack ? '已确认' : '告警中') : v.hits ? '持续观察' : '未触发'}${muted ? ' · 静默至 ' + stamp(v.mute) : ''}</span>${ctx.writable && !ctx.privacy ? '<div class="al-actions">' + (v.active && !v.ack ? action('ack', '确认', id) : '') + action(muted ? 'unmute' : 'mute', muted ? '解除静默' : '静默 1 小时', id) + '</div>' : ''}</div>`
+            return `<div class="al-row"><span>${ctx.privacy ? '规则' : esc(n.get(id) || id)} · ${v.active ? (v.ack ? '已确认' : '告警中') : v.hits ? '持续观察' : '未触发'}${muted ? ' · 静默至 ' + stamp(v.mute) : ''}</span>${saved && ctx.writable && !ctx.privacy ? '<div class="al-actions">' + (v.active && !v.ack ? action('ack', '确认', id) : '') + action(muted ? 'unmute' : 'mute', muted ? '解除静默' : '静默 1 小时', id) + '</div>' : ''}</div>`
           })
           .join('') || '暂无启用的规则')
       log.innerHTML =
@@ -349,8 +385,9 @@ export async function mount(root, ctx) {
               `<div class="al-row"><strong>${esc(levels[v.level])} · ${ctx.privacy ? (v.kind === 'recover' ? '恢复' : '触发') : esc(v.message)}</strong><span>${stamp(v.at)} ${ctx.privacy ? '' : esc(v.key)} ${v.dropped ? '· 通知未投递' : v.suppressed ? '· 已抑制通知' : ''}</span></div>`
           )
           .join('') || '暂无告警记录')
-    } catch {
-      if (ticket === seq) {
+    } catch (err) {
+      if (ticket === seq && !conflict && editor === saved && !ctx.signal?.aborted) {
+        if (err?.message === 'config_changed' && saved) return changed()
         status.innerHTML = '状态读取失败。' + action('refresh', '重试')
         log.textContent = ''
       }
@@ -377,6 +414,7 @@ export async function mount(root, ctx) {
       await load()
       return refresh()
     }
+    if (conflict || !saved) return
     if (k === 'add') {
       if (rules.children.length >= 32) return ctx.toast('最多 32 条规则')
       rules.insertAdjacentHTML('beforeend', rule({ id: 'r' + Date.now().toString(36) }))
@@ -404,14 +442,17 @@ export async function mount(root, ctx) {
       return
     }
     busy = true
+    const editor = saved
     try {
-      await ctx.write(
-        'alerts.' + (k === 'unmute' ? 'mute' : k),
+      const args =
         k === 'test' ? { kind: id } : k === 'ack' ? { id } : { id, seconds: k === 'mute' ? 3600 : 0 }
-      )
+      if (version) args.revision = version
+      await ctx.write('alerts.' + (k === 'unmute' ? 'mute' : k), args)
       ctx.toast(k === 'test' ? '测试已排队，请查看发送统计' : '状态已更新')
       await refresh()
-    } catch {
+    } catch (err) {
+      if (editor !== saved || ctx.signal?.aborted) return
+      if (err?.message === 'config_changed') return changed()
       ctx.toast('操作失败，请检查规则或渠道状态')
     } finally {
       busy = false
@@ -419,7 +460,16 @@ export async function mount(root, ctx) {
   }
   page.onsubmit = async (e) => {
     e.preventDefault()
-    if (!ctx.writable || ctx.privacy || busy || ctx.signal?.aborted || !config.contains(e.target)) return
+    if (
+      !saved ||
+      conflict ||
+      !ctx.writable ||
+      ctx.privacy ||
+      busy ||
+      ctx.signal?.aborted ||
+      !config.contains(e.target)
+    )
+      return
     const form = e.target,
       invalid = form.querySelector('input:invalid')
     if (invalid) {
@@ -464,24 +514,14 @@ export async function mount(root, ctx) {
     form.firstElementChild.disabled = true
     try {
       const ticket = ++revision
-      const next = await ctx.save('alerts', data)
+      const next = await ctx.save('alerts', data, version)
       if (ticket !== revision || ctx.signal?.aborted) return
       render(next)
       ctx.toast('设置已保存')
       await refresh()
     } catch (err) {
       if (ctx.signal?.aborted || !config.contains(form)) return
-      if (err?.message === 'config_changed') {
-        if (!config.querySelector('[data-action=reload]')) {
-          form.insertAdjacentHTML(
-            'afterend',
-            '<p role="alert">其他会话已修改配置。当前草稿尚未保存。</p>' +
-              action('reload', '放弃草稿并重新读取')
-          )
-          for (const button of all(form, '[data-action=test],.al-save')) button.disabled = true
-        }
-        return
-      }
+      if (err?.message === 'config_changed') return changed()
       ctx.toast('保存失败，请检查目标、阈值、时区及渠道字段')
     } finally {
       busy = false

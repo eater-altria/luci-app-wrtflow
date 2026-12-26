@@ -380,13 +380,33 @@ func (s alertState) duplicate(slow bool, t int64, sample Sample) bool {
 	}
 	return sample.Valid && sample.End > 0 && sample.End <= t && s.SampleEnd >= sample.End
 }
+
+// Runtime publishes immutable samples and device lists. Signals returns
+// a private copy. Keep only the most recent pending observation.
+type alertObservation struct {
+	at      int64
+	sample  Sample
+	devices []DeviceInfo
+	signals map[string]float64
+}
+
 func (a *alertEngine) evaluate(ctx context.Context, r *Runtime, s Sample, slow bool) {
+	a.evaluateObservation(ctx, r, s, slow, false)
+}
+func (a *alertEngine) evaluateObservation(ctx context.Context, r *Runtime, s Sample, slow, queued bool) {
 	a.Lock()
 	cfg, gen := a.cfg, a.generation
 	t := r.now().Unix()
-	// Tie both the query and duplicate guard to the scheduled sample.
-	if slow && a.next > 0 && t >= a.next-60 && t < a.next {
-		t = a.next - 60
+	var obs *alertObservation
+	if slow {
+		obs = a.scheduled
+		if obs != nil {
+			t, s = obs.at, obs.sample
+		} else if queued {
+			// Rules changed while the worker was waking up.
+			a.Unlock()
+			return
+		}
 	}
 	var rules []alertRule
 	for _, q := range cfg.Rules {
@@ -400,6 +420,8 @@ func (a *alertEngine) evaluate(ctx context.Context, r *Runtime, s Sample, slow b
 			rules = append(rules, q)
 		} else if !slow && (t >= a.next || t+60 < a.next) {
 			a.next = t + 60
+			obs = &alertObservation{t, s, r.Devices(), r.Signals()}
+			a.scheduled = obs
 			select {
 			case a.work <- struct{}{}:
 			default:
@@ -410,7 +432,10 @@ func (a *alertEngine) evaluate(ctx context.Context, r *Runtime, s Sample, slow b
 	if len(rules) == 0 {
 		return
 	}
-	e := alertEval{ctx: ctx, t: time.Unix(t, 0).In(cfg.loc), signals: r.Signals(), devices: r.Devices(), sample: s, meters: map[string]alertMeter{}, cache: map[alertSpan]alertBin{}}
+	if obs == nil {
+		obs = &alertObservation{t, s, r.Devices(), r.Signals()}
+	}
+	e := alertEval{ctx: ctx, t: time.Unix(t, 0).In(cfg.loc), signals: obs.signals, devices: obs.devices, sample: s, meters: map[string]alertMeter{}, cache: map[alertSpan]alertBin{}}
 	if slow {
 		h, _, err := r.View(ctx)
 		if err != nil {
@@ -454,7 +479,7 @@ func (a *alertEngine) run(ctx context.Context, r *Runtime) {
 		case <-ctx.Done():
 			return
 		case <-a.work:
-			a.evaluate(ctx, r, r.Latest(), true)
+			a.evaluateObservation(ctx, r, Sample{}, true, true)
 		}
 	}
 }
