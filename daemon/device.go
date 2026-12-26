@@ -62,11 +62,22 @@ func (a *deviceAddress) setShared(at int64, shared bool) {
 		// Two opposite changes in one second cancel.
 		a.SharedChanges = changes[: n-1 : n-1]
 	} else {
-		// Drop whole pairs so the state before the retained history stays
-		// unchanged. Never mutate arrays held by an unlocked snapshot.
 		if n == deviceSharedLimit {
-			changes = changes[2:]
+			// A toggle at the first sighting has no observable predecessor.
+			// Fold it into the initial state: rolling back every later toggle
+			// then recovers membership at that sighting. Otherwise discard
+			// a pair to preserve the initial state on further compactions.
+			first := a.Since
+			if first == 0 {
+				first = a.At
+			}
+			if changes[0] == first {
+				changes = changes[1:]
+			} else {
+				changes = changes[2:]
+			}
 		}
+		// Never mutate arrays held by an unlocked snapshot.
 		a.SharedChanges = append(changes[:len(changes):len(changes)], at)
 	}
 	a.Shared = shared
