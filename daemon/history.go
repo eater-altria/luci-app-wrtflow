@@ -404,13 +404,17 @@ func (h *History) add(f Frame) bool {
 	return true
 }
 
-func (h *History) visit(start, end int64, fn func(Frame)) {
-	for _, f := range h.reserve {
-		if f.End > start && f.Start < end {
-			fn(f)
-		}
+// orderedTiers is the read view for consumers which need cancellable
+// iteration. The temporary, immutable reserve precedes normal retention.
+func (h *History) orderedTiers() [][]Frame {
+	if len(h.reserve) == 0 {
+		return h.tiers
 	}
-	for _, tier := range h.tiers {
+	return append([][]Frame{h.reserve}, h.tiers...)
+}
+
+func (h *History) visit(start, end int64, fn func(Frame)) {
+	for _, tier := range h.orderedTiers() {
 		i := sort.Search(len(tier), func(i int) bool { return tier[i].End > start })
 		for ; i < len(tier) && tier[i].Start < end; i++ {
 			fn(tier[i])
