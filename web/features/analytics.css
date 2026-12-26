@@ -89,19 +89,109 @@
 .an [data-line] {
   margin-inline-start: auto;
 }
+.an .an-chart,
+.an .an-calendar,
+.an .an-hours {
+  min-width: 0;
+}
+.an .an-scrub {
+  width: 100%;
+  accent-color: var(--accent-text);
+  padding: 0;
+}
+.an output,
+.an .an-scale,
 .an .an-grid {
+  font-size: var(--text-footnote);
+  font-variant-numeric: tabular-nums;
+}
+.an output {
+  display: block;
+  margin-block: 8px;
+}
+.an .an-scale {
+  display: flex;
+  gap: 3px;
+  align-items: center;
+}
+.an .an-scale i {
+  width: 14px;
+  height: 14px;
+  border-radius: 4px;
+}
+.an .an-grid {
+  --cell: 26px;
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(60px, 1fr));
-  gap: 4px;
-  max-height: 18rem;
-  overflow: auto;
+  grid-template-columns: 3em;
+  grid-auto-columns: var(--cell);
+  grid-auto-rows: var(--cell);
+  gap: 3px;
+  overflow-x: auto;
+  scroll-padding-inline: 3.5em 5px;
+  padding: 4px 4px 10px 0;
+  align-items: center;
+  text-align: center;
+  font-size: 12px;
+}
+.an .an-grid span:nth-child(-n + 7) {
+  position: sticky;
+  left: 0;
+  background: var(--bg-cell);
+  z-index: 1;
+  line-height: var(--cell);
 }
 .an .an-grid button {
-  padding: 2px;
-  font-size: var(--text-caption-1);
-  color: var(--label);
-  background: color-mix(in srgb, var(--accent) var(--level), var(--bg-elevated));
+  min-width: var(--cell);
+  min-height: var(--cell);
+  width: var(--cell);
+  height: var(--cell);
+  padding: 0;
+  font-size: 12px;
+  border-radius: 6px;
 }
-.an .an-chart {
-  min-width: 0;
+.an .an-grid [data-level="missing"] {
+  color: var(--label-2);
+  background: transparent;
+  border: 1px dashed var(--label-2);
+}
+.an .an-grid [data-level="0"],
+.an .an-scale [data-level="0"] {
+  background: var(--fill-2);
+  color: var(--label);
+}
+.an .an-grid [data-level="1"],
+.an .an-scale [data-level="1"] {
+  background: #c6e4ff;
+  color: #072440;
+}
+.an .an-grid [data-level="2"],
+.an .an-scale [data-level="2"] {
+  background: #76bbff;
+  color: #072440;
+}
+.an .an-grid [data-level="3"],
+.an .an-scale [data-level="3"] {
+  background: #1265ba;
+  color: white;
+}
+.an .an-grid [data-level="4"],
+.an .an-scale [data-level="4"] {
+  background: #073b75;
+  color: white;
+}
+.an .an-grid button[tabindex="0"] {
+  outline: 1px solid var(--label);
+  outline-offset: 1px;
+}
+.an :is(button, input, select):focus-visible,
+.an .an-grid button:focus-visible {
+  outline: 3px solid var(--accent-text);
+  outline-offset: 1px;
+  position: relative;
+  z-index: 1;
+}
+@media (max-width: 768px), (pointer: coarse) {
+  .an .an-grid {
+    --cell: 44px;
+  }
 }

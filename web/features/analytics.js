@@ -16,7 +16,7 @@ function comparison(from, to, mode) {
     end = shift(to - 1) + 1
   return { from: start, to: end > start ? end : start + to - from }
 }
-function validReport(data) {
+function validReport(data, compare = true) {
   const number = (n) => Number.isFinite(n) && n >= 0
   const triple = (v) => v == null || (number(v.down) && number(v.up) && number(v.total))
   const measured = (m, range) =>
@@ -36,7 +36,7 @@ function validReport(data) {
     data.step > 0 &&
     number(data.current.windows) &&
     number(data.current.resolution) &&
-    [data.current, data.previous, data.billing].every(
+    [data.current, ...(compare ? [data.previous] : []), data.billing].every(
       (s) =>
         Number.isSafeInteger(s.from) &&
         Number.isSafeInteger(s.to) &&
@@ -68,6 +68,7 @@ function validReport(data) {
       7,
       (l) =>
         named(l) &&
+        l.points.length === data.lines[0].points.length &&
         triple(l.peak) &&
         measured(l.measured, data.current) &&
         list(
@@ -138,28 +139,116 @@ const options = (o) =>
     .join('')
 const range = (s) => stamp(s.from, 'export') + ' 至 ' + stamp(s.to, 'export')
 const pct = (n) => (Number.isFinite(n) ? percent(n / 100) : '—')
-function heatmap(p, key) {
+function drawHeat(root, p, key) {
+  const week = [...'一二三四五六日'].map((x) => '周' + x)
   const value = (c) => (key === 'total' ? c.down + c.up : c[key])
-  function grid(entries) {
-    const high = Math.max(1, ...entries.map(([, c]) => value(c)))
-    return entries
-      .map(([label, c]) => {
-        const info =
-          label + ' · ' + (c.covered ? format(value(c)) + ' · 已采集 ' + duration(c.covered) : '无采样')
-        return `<button type="button" data-cell="${esc(info)}" title="${esc(info)}" style="--level:${c.covered ? Math.round(10 + (65 * value(c)) / high) : 0}%">${esc(label)}</button>`
-      })
-      .join('')
-  }
-  const dates = []
-  const d = new Date(p.current.from * 1000)
-  d.setHours(12, 0, 0, 0)
+  const first = stamp(p.current.from, 'ymd')
   const last = stamp(p.current.to - 1, 'ymd')
-  while (dates.length < 370 && stamp(+d / 1000, 'ymd') <= last) {
-    const k = stamp(+d / 1000, 'ymd')
-    dates.push([k.slice(5), p.calendar[k] || { down: 0, up: 0, covered: 0 }])
-    d.setDate(d.getDate() + 1)
+  const dates = []
+  // Traverse calendar labels independently of elapsed hours and DST.
+  const day = new Date(first + 'T00:00:00Z')
+  const offset = (day.getUTCDay() + 6) % 7
+  while (dates.length < 370) {
+    const date = day.toISOString().slice(0, 10)
+    if (date > last) break
+    dates.push(date)
+    day.setUTCDate(day.getUTCDate() + 1)
   }
-  return `<h3>流量日历</h3><div class="an-grid">${grid(dates)}</div><h3>每周各时段</h3><div class="an-grid">${grid(p.heat.map((c, i) => ['一二三四五六日'[Math.floor(i / 24)] + ' ' + String(i % 24).padStart(2, '0') + '时', c]))}</div>`
+  function matrix(daily) {
+    const cells = daily ? dates.map((date) => p.calendar[date]) : p.heat
+    const high = Math.max(0, ...cells.map((c) => (c?.covered ? value(c) : 0)))
+    const section = document.createElement('div')
+    section.className = daily ? 'an-calendar' : 'an-hours'
+    const previous = root.querySelector('.' + section.className)
+    const old = previous?.querySelector('[tabindex="0"]')
+    const restore = old && old === document.activeElement
+    const scroll = previous?.querySelector('.an-grid')?.scrollLeft || 0
+    const title = daily ? '流量日历' : '周小时累计'
+    const levels = [0, 1, 2, 3, 4].map((i) => '<i data-level="' + i + '"></i>').join('')
+    section.innerHTML = `<div class="an-flex"><h3>${title}</h3><span class="an-scale">${high ? '0 B ' + levels + ' ' + format(high) : ''}</span></div><output></output><div class="an-grid" role="group" aria-label="${title}" tabindex="-1"></div>`
+    const grid = section.querySelector('.an-grid')
+    const output = section.querySelector('output')
+    function place(node, x, y, text) {
+      node.style.gridArea = y + 2 + ' / ' + (x + 2)
+      node.textContent = text
+      grid.append(node)
+    }
+    week.forEach((name, y) => place(document.createElement('span'), -1, y, name))
+    let selected, lastMonth, lastColumn
+    const buttons = cells.map((c, i) => {
+      const x = daily ? Math.floor((i + offset) / 7) : i % 24
+      const y = daily ? (i + offset) % 7 : Math.floor(i / 24)
+      const date = dates[i]
+      const hour = String(x).padStart(2, '0')
+      const name = daily ? date + ' ' + week[y] : week[y] + ' ' + hour + ' 时'
+      const month = daily ? date.slice(0, 7) : null
+      if (daily ? month !== lastMonth && x !== lastColumn : y === 0) {
+        place(document.createElement('span'), x, -1, daily ? +date.slice(5, 7) + '月' : hour)
+        lastMonth = month
+        lastColumn = x
+      }
+      const b = document.createElement('button')
+      b.type = 'button'
+      b.tabIndex = -1
+      const field = daily ? 'date' : 'hour'
+      b.dataset[field] = daily ? date : String(i)
+      if (old?.dataset[field] === b.dataset[field]) selected = b
+      const n = c?.covered ? value(c) : 0
+      b.dataset.level = c?.covered ? String(n ? Math.ceil((4 * n) / high) : 0) : 'missing'
+      const info =
+        name +
+        ' · ' +
+        metrics[key] +
+        ' · ' +
+        (c?.covered ? format(n) + ' · 已采集 ' + duration(c.covered) : '无采样')
+      b.dataset.cell = b.title = info
+      b.setAttribute('aria-label', daily ? +date.slice(-2) + ' 日 · ' + info : info)
+      place(b, x, y, daily ? String(+date.slice(-2)) : c?.covered ? (n ? '' : '0') : '–')
+      b.onfocus = b.onclick = () => choose(b)
+      b.onkeydown = (e) => {
+        const next = {
+          ArrowLeft: i - (daily ? 7 : 1),
+          ArrowRight: i + (daily ? 7 : 1),
+          ArrowUp: i - (daily ? 1 : 24),
+          ArrowDown: i + (daily ? 1 : 24),
+          Home: 0,
+          End: cells.length - 1
+        }[e.key]
+        if (next === undefined) return
+        e.preventDefault()
+        if (!daily && ((x === 0 && e.key === 'ArrowLeft') || (x === 23 && e.key === 'ArrowRight'))) return
+        buttons[next]?.focus()
+      }
+      return b
+    })
+    function choose(b) {
+      if (selected) selected.tabIndex = -1
+      selected = b
+      b.tabIndex = 0
+      output.textContent = b.dataset.cell
+    }
+    if (daily && dates.length > 45) {
+      const jump = document.createElement('select')
+      jump.setAttribute('aria-label', '跳至月份')
+      jump.add(new Option('跳至月份', ''))
+      dates.forEach((date, i) => {
+        if (!i || date.endsWith('-01')) jump.add(new Option(date.slice(0, 7), String(i)))
+      })
+      jump.onchange = () => {
+        if (jump.value !== '') buttons[+jump.value].focus()
+        jump.value = ''
+      }
+      section.firstElementChild.append(jump)
+    }
+    choose(selected || buttons[0])
+    if (previous) previous.replaceWith(section)
+    else root.append(section)
+    grid.scrollLeft = scroll
+    if (restore) selected.focus({ preventScroll: true })
+  }
+  if (!root.querySelector('.an-calendar')) root.replaceChildren()
+  matrix(true)
+  matrix(false)
 }
 export function mount(root, ctx) {
   const zone = Intl.DateTimeFormat().resolvedOptions().timeZone || ctx.zone
@@ -191,11 +280,12 @@ export function mount(root, ctx) {
  <div class="an-flex" hidden><label>对比开始<input type="datetime-local" name="start"></label><label>对比结束<input type="datetime-local" name="end"></label></div></form>
  <p role="status"></p><div class="an-results" hidden>
  <article class="an-summary"></article>
- <article><div class="an-flex"><h2>流量趋势</h2><select aria-label="趋势指标" class="an-mode"><option value="speed">速率</option><option value="traffic">流量</option></select></div><p class="an-note"></p><div class="an-chart"></div><div class="an-peaks"></div></article>
+ <article><div class="an-flex"><h2>流量趋势</h2><select aria-label="趋势指标" class="an-mode"><option value="speed">速率</option><option value="traffic">流量</option></select></div><p class="an-note"></p><div class="an-chart"></div><div class="an-inspect" hidden><label>逐点查看双向合计<input type="range" class="an-scrub" min="0" value="0"></label><output class="an-point"></output></div><div class="an-peaks"></div></article>
  <article><div class="an-flex"><h2>流量排行</h2><select class="an-tab" aria-label="排行对象">${options(tabs)}</select><select class="an-sort" aria-label="排行依据">${options(metrics)}</select></div>
  <p class="an-help"></p><div class="an-list"></div></article>
  <article><div class="an-flex"><h2>WAN 热力图</h2><select class="an-dir" aria-label="热力指标">${options({ total: '合计', down: '下载', up: '上传' })}</select></div>
- <p>颜色越深流量越大，灰色表示无采样。点选查看流量与覆盖时间。</p><output></output><div class="an-heat"></div></article>
+ <div class="an-flex"><button data-span="current">本期</button><button data-span="30">近 30 天</button><button data-span="year">年度</button><select class="an-year" aria-label="热力图年份"></select></div>
+ <p>近 30 天以本期末日为准，年度按自然年统计。快捷区间只切换热力图，再次点击可刷新。蓝色越深流量越大，虚线框表示无采样。点选或用方向键查看，Home 和 End 跳至首尾。</p><p class="an-range" aria-live="polite"></p><div class="an-heat"></div></article>
  <div class="an-flex"><button hidden disabled data-export="csv">导出排行 CSV</button><button hidden disabled data-export="json">导出报告 JSON</button></div>
  </div></div>`
   const el = (s) => root.querySelector(s)
@@ -268,15 +358,24 @@ export function mount(root, ctx) {
  <p>平均带宽利用率　↓ ${pct(c.utilPct?.down)}　↑ ${pct(c.utilPct?.up)}。未设带宽时留空。</p>
  <p>本期 WAN · ${measuredText(c.measured)}</p>
  <p>对比期 WAN · ${measuredText(b.measured)}</p>
- <p>实测峰值按方向独立保存，旧档或截断区间可能缺失。最长源帧 ${duration(c.resolution)}。95 分位按整刻钟计算，排除缺测和边缘窗口，有效 ${c.windows} 个，至少需 20 个。</p>
+ <p>实测峰值按方向独立保存，旧档或截断区间可能缺失。最长源帧 ${duration(c.resolution)}。</p><p>95 分位按整刻钟计算，排除缺测、边缘窗口和超过 15 分钟的源帧。有效 ${c.windows} 个，至少需 20 个。${c.windows < 20 ? `<strong>样本不足，还需 ${20 - c.windows} 个完整的 15 分钟窗口。</strong>` : ''}</p>
  <p>账期 ${range(billing)} · 已采集 ${duration(billing.covered)}。覆盖满 24 小时且达到已过时间的 80% 才按均速估算，短月按月末结算。</p>`
   }
   function select(k) {
     if (report.devices.some((r) => r.key === k)) ctx.go('devices', k)
+    else if (report.interfaces.some((r) => r.key === k)) ctx.go('interfaces', k)
+    else if (k === 'wan') ctx.go('overview')
   }
   function chart() {
     cleanup?.()
     cleanup = null
+    const inspect = el('.an-inspect'),
+      slider = el('.an-scrub'),
+      point = el('.an-point')
+    const focused = slider === document.activeElement
+    inspect.hidden = true
+    point.textContent = ''
+    slider.oninput = null
     const area = el('.an-chart')
     area.replaceChildren()
     const peaks = el('.an-peaks')
@@ -308,6 +407,25 @@ export function mount(root, ctx) {
       name: label(l),
       color: ['#007aff', '#ff9500', '#34c759', '#af52de', '#ff375f', '#5ac8fa', '#a2845e'][i]
     }))
+    inspect.hidden = false
+    if (focused) slider.focus({ preventScroll: true })
+    slider.max = String(lines[0].points.length - 1)
+    slider.oninput = () => {
+      const index = +slider.value
+      const [from, to] = lines[0].points[index]
+      slider.setAttribute('aria-valuetext', range({ from, to }))
+      const values = lines.map((line) => {
+        const [, , down, up, covered] = line.points[index] || []
+        const value = covered
+          ? el('.an-mode').value === 'speed'
+            ? rate((down + up) / covered)
+            : bytes(down + up)
+          : '无采样'
+        return line.name + ' ' + value
+      })
+      point.textContent = range({ from, to }) + ' · ' + values.join(' · ')
+    }
+    slider.oninput()
     cleanup = multiChart(area, {
       lines,
       events: ctx.privacy ? [] : report.events,
@@ -337,11 +455,69 @@ export function mount(root, ctx) {
         })
         .join('') || '暂无记录'
   }
+  const year = el('.an-year'),
+    heatRoot = el('.an-heat')
+  let heatData,
+    heatID = 0,
+    span = 'current',
+    heatDay
   function heat() {
-    el('output').textContent = ''
-    el('.an-heat').innerHTML = report.current.covered
-      ? heatmap(report, el('.an-dir').value)
-      : '所选区间无 WAN 采样'
+    if (!heatData) return
+    const c = heatData.current
+    el('.an-range').textContent =
+      range(c) +
+      ' · ' +
+      zone +
+      (c.resolution > 3600 ? ' · 源帧最长 ' + duration(c.resolution) + '，跨格流量为估算。' : '') +
+      (c.covered ? '' : ' · 所选区间无 WAN 采样')
+    drawHeat(heatRoot, heatData, el('.an-dir').value)
+  }
+  async function switchHeat(mode) {
+    const id = ++heatID
+    span = mode
+    for (const b of root.querySelectorAll('[data-span]'))
+      b.setAttribute('aria-pressed', b.dataset.span === mode)
+    if (mode === 'current') {
+      heatData = report
+      heat()
+      return
+    }
+    const end = report.current.to
+    heatDay = stamp(end - 1, 'ymd')
+    const d = new Date((end - 1) * 1000)
+    const from =
+      +(mode === '30'
+        ? new Date(d.getFullYear(), d.getMonth(), d.getDate() - 29)
+        : new Date(+year.value, 0, 1)) / 1000
+    const to = mode === '30' ? end : +new Date(+year.value + 1, 0, 1) / 1000
+    heatData = null
+    heatRoot.replaceChildren()
+    el('.an-range').textContent = '正在读取热力图…'
+    try {
+      const data = await ctx.read('analytics.report', { from, to, zone, keys: [] })
+      if (disposed || ctx.signal.aborted || id !== heatID) return
+      if (!validReport(data, false) || data.current.from !== from || data.current.to !== to) throw Error()
+      const { current, calendar, heat: hours } = data
+      heatData = { current, calendar, heat: hours }
+      heat()
+    } catch {
+      if (disposed || ctx.signal.aborted || id !== heatID) return
+      el('.an-range').textContent = '热力图读取失败，请检查区间后重试。'
+      heatRoot.innerHTML = '<button data-heat-retry>重试</button>'
+    }
+  }
+  year.onchange = () => switchHeat('year')
+  function syncHeat() {
+    const anchor = new Date((report.current.to - 1) * 1000).getFullYear()
+    if (!year.length || anchor > +year.options[0].value) {
+      const previous = year.value
+      year.replaceChildren()
+      for (let y = Math.max(anchor, new Date().getFullYear()); y >= 1971; y--)
+        year.add(new Option(y + ' 年', y))
+      year.value = previous || String(anchor)
+    }
+    if (span === 'current' || (span === '30' && heatDay !== stamp(report.current.to - 1, 'ymd')))
+      void switchHeat(span)
   }
   const exportButtons = root.querySelectorAll('[data-export]')
   function enableExport(enabled) {
@@ -358,7 +534,8 @@ export function mount(root, ctx) {
   function clearIdentities() {
     cleanup?.()
     cleanup = null
-    for (const selector of ['.an-list', '.an-chart', '.an-peaks']) el(selector).replaceChildren()
+    for (const selector of ['.an-list', '.an-chart', '.an-peaks', '.an-point'])
+      el(selector).replaceChildren()
   }
   async function load() {
     const id = ++serial
@@ -379,6 +556,7 @@ export function mount(root, ctx) {
       if (disposed || ctx.signal.aborted || serial !== id) return
       if (!validReport(data) || data.current.from !== from || data.current.to !== to)
         throw new Error('invalid_report')
+      if (!report) span = 'current'
       report = data
       let removed = 0
       for (const key of chosen) {
@@ -390,13 +568,15 @@ export function mount(root, ctx) {
       el('.an-results').hidden = false
       summary()
       redrawIdentities()
-      heat()
+      syncHeat()
       enableExport(true)
       status.textContent =
         (removed ? `本期有 ${removed} 条叠加曲线无记录，已移除。` : '') +
         (data.current.covered ? '' : '本期无 WAN 采样，请检查采集状态或更换区间。')
     } catch {
       if (disposed || serial !== id || ctx.signal.aborted) return
+      heatID++
+      heatData = null
       report = null
       chosen.clear()
       clearIdentities()
@@ -429,7 +609,7 @@ export function mount(root, ctx) {
       ranking()
       load()
     }
-    if (d.cell) el('output').textContent = d.cell
+    if (d.span || d.heatRetry != null) void switchHeat(d.span || span)
     if (
       !pending &&
       !disposed &&

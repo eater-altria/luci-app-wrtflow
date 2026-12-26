@@ -273,3 +273,101 @@ func TestAnalyticsGroupLabels(t *testing.T) {
 		t.Fatal(p.Groups[0].Name, p.Groups[1].Name)
 	}
 }
+
+func TestAnalyticsProtectedHistory(t *testing.T) {
+	h, store := sampleHistory(), tmpStore(t)
+	h.setBudget(2, 1)
+	boundary := t0 + hour
+	for i, n := range []uint64{940, 60} {
+		start := boundary - 5 + int64(i)*5
+		if !h.add(Frame{start, start + 5, true, []Value{{hostA, Bytes{n, 5}}, {"wan", Bytes{n, 5}}}}) {
+			t.Fatal("invalid fixture")
+		}
+	}
+	if len(h.reserve) != 1 {
+		t.Fatal("expected one protected frame")
+	}
+	check := func(stage string, source *History) {
+		t.Helper()
+		r := newRuntime(source.snapshot, nil)
+		r.now = func() time.Time { return time.Unix(boundary+5, 0) }
+		q := analyticsArgs{analyticsRange: analyticsRange{boundary - 5, boundary + 5}, Compare: &analyticsRange{boundary - 5, boundary}, Zone: "UTC", BillDay: 1, Keys: []string{hostA}}
+		p := analyticsFixture(t, r, q)
+		if p.Current.Covered != 10 || p.Current.Amount.Down != 1000 || p.Previous.Covered != 5 || p.Previous.Amount.Down != 940 || p.Billing.Covered != 10 || p.Billing.Amount.Down != 1000 || len(p.Devices) != 1 || p.Devices[0].Amount.Down != 1000 || p.Groups[0].Covered != 10 {
+			t.Errorf("%s: WAN %v, covered %d", stage, p.Current.Amount, p.Current.Covered)
+		}
+		if len(p.Lines) != 2 {
+			t.Fatalf("%s missing overlay", stage)
+		}
+		for _, line := range p.Lines {
+			var n, sec uint64
+			for _, pt := range line.Points {
+				n += pt[2]
+				sec += pt[4]
+			}
+			if n != 1000 || sec != 10 {
+				t.Errorf("%s %s %d/%d", stage, line.Key, n, sec)
+			}
+		}
+		var heat, calendar uint64
+		for _, cell := range p.Heat {
+			heat += cell.Down
+		}
+		for _, cell := range p.Calendar {
+			calendar += cell.Down
+		}
+		if heat != 1000 || calendar != 1000 {
+			t.Errorf("%s heat/calendar %d/%d", stage, heat, calendar)
+		}
+	}
+	check("before", h)
+	store.syncDir = func(string) error { return errors.New("simulated sync failure") }
+	if err := store.save(h.checkpoint(), h.last(), false); err == nil {
+		t.Fatal("save should fail")
+	}
+	if h.durable.Load() >= boundary || len(h.reserve) != 1 {
+		t.Fatal("failed sync advanced protected checkpoint")
+	}
+	check("failed", h)
+	store.syncDir = nil
+	if err := store.save(h.checkpoint(), h.last(), false); err != nil {
+		t.Fatal(err)
+	}
+	if h.durable.Load() != h.last() {
+		t.Fatal("retry did not confirm checkpoint")
+	}
+	check("saved", h)
+	restored := newHistory(90)
+	if err := store.load(restored, h.last()); err != nil {
+		t.Fatal(err)
+	}
+	check("reloaded", restored)
+}
+func TestAnalyticsNoSyntheticWindows(t *testing.T) {
+	h := newHistory(365)
+	h.tiers[0] = []Frame{{t0, t0 + day, false, []Value{{"wan", Bytes{86400, 0}}}}}
+	p := analyticsFixture(t, newRuntime(h.snapshot, nil), analyticsArgs{analyticsRange: analyticsRange{t0, t0 + day}, Zone: "UTC", BillDay: 1})
+	if p.Current.P95 != nil || p.Current.Windows != 0 || p.Current.Covered != day || p.Step < day {
+		t.Fatalf("coarse frame generated %d windows", p.Current.Windows)
+	}
+}
+
+func TestAnalyticsFullRetentionWithReserve(t *testing.T) {
+	h := newHistory(90)
+	h.reserve = []Frame{{t0 - 5, t0, false, []Value{{"wan", Bytes{940, 0}}}}}
+	for i := int64(0); i < maxFrames; i++ {
+		a := t0 + i*5
+		h.tiers[2] = append(h.tiers[2], Frame{a, a + 5, false, []Value{{"wan", Bytes{60, 0}}}})
+	}
+	r := newRuntime(h.snapshot, nil)
+	q := analyticsArgs{analyticsRange: analyticsRange{t0 - 5, t0 + 5}, Zone: "UTC", BillDay: 1}
+	p := analyticsFixture(t, r, q)
+	if p.Current.Covered != 10 || p.Current.Amount.Down != 1000 {
+		t.Fatal(p.Current)
+	}
+	h.tiers[2] = append(h.tiers[2], Frame{})
+	raw, _ := json.Marshal(q)
+	if _, err := analyticsRead(context.Background(), r, "report", raw); err != analyticsLimit {
+		t.Fatal(err)
+	}
+}

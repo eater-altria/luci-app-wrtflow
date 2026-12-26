@@ -200,6 +200,10 @@ func (s *analyticsStats) observe(f Frame, b Bytes, a, z int64) {
 	d := f.End - f.Start
 	s.sum.add(b.part(a-f.Start, z-f.Start, d), z-a)
 	s.peak.include(b, d)
+	// A coarse mean cannot reconstruct the individual 15-minute rates.
+	if d > quarter {
+		return
+	}
 	for a < z {
 		start := a / quarter * quarter
 		if s.start != start {
@@ -319,18 +323,25 @@ func analyticsRead(ctx context.Context, r *Runtime, op string, raw json.RawMessa
 	}
 	var coverage []analyticsRange
 	var clientSpan int64
+	tiers := h.orderedTiers()
 	var frames, values int
-	for _, tier := range h.tiers {
-		frames += len(tier)
-		if frames > maxFrames {
+	// History.trim budgets the protected shard separately from normal retention.
+	for i, tier := range tiers {
+		protected := i == 0 && len(h.reserve) != 0
+		if !protected {
+			frames += len(tier)
+		}
+		if frames > maxFrames || protected && len(tier) > int(hour/shardWidth) {
 			return nil, analyticsLimit
 		}
 		for _, f := range tier {
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
-			values += len(f.Values)
-			if values > maxReadings || len(f.Values) > 4096 {
+			if !protected {
+				values += len(f.Values)
+			}
+			if values > maxReadings || len(f.Values) > 4096 || protected && len(f.Values) > maxEntities+1 {
 				return nil, analyticsLimit
 			}
 			if f.End > q.From && f.Start < q.To {
@@ -480,7 +491,7 @@ func analyticsRead(ctx context.Context, r *Runtime, op string, raw json.RawMessa
 	var current, previous analyticsStats
 	var bill analyticsCell
 	var clients int64
-	for _, tier := range h.tiers {
+	for _, tier := range tiers {
 		for _, f := range tier {
 			if err := ctx.Err(); err != nil {
 				return nil, err
