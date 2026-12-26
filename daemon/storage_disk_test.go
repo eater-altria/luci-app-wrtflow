@@ -91,3 +91,57 @@ func TestStorageDirectory(t *testing.T) {
 		t.Fatal("symlink accepted")
 	}
 }
+
+func TestStorageQuotaRollup(t *testing.T) {
+	h, s := sampleHistory(), tmpStore(t)
+	s.limit = 4096
+	for i := t0; i < t0+hour; i += 5 {
+		f := testFrame(i)
+		f.Values[2].Down = uint64(i - t0)
+		h.add(f)
+	}
+	if err := s.save(h, h.last(), false); err != nil {
+		t.Fatal(err)
+	}
+	if s.usage != 4096 {
+		t.Fatal(s.usage)
+	}
+	stale := filepath.Join(s.dir, ".pending-123456")
+	if err := os.WriteFile(stale, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	loaded := newHistory(90)
+	if err := s.load(loaded, h.last()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(stale); !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	q := Query{t0, t0 + hour, "wan"}
+	a, b := mustQuery(t, h, q, h.last()), mustQuery(t, loaded, q, h.last())
+	if a.Total != b.Total || b.Covered != hour || b.Resolution <= 5 {
+		t.Fatal(a.Total, b.Total, b.Resolution)
+	}
+	if d, _, at, _ := loaded.peak(t0, t0+hour, "wan"); d != 719 || at != t0+hour-5 {
+		t.Fatal(d, at)
+	}
+}
+
+func TestStorageConcurrentSnapshot(t *testing.T) {
+	h, s := sampleHistory(), tmpStore(t)
+	for i := t0; i < t0+hour; i += 5 {
+		h.add(testFrame(i))
+	}
+	frozen := h.snapshot()
+	done := make(chan error, 1)
+	go func() { done <- s.save(frozen, frozen.last(), false) }()
+	for i := t0 + hour; i < t0+2*hour; i += 5 {
+		h.add(testFrame(i))
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if s.saved != t0+hour || frozen.first() != t0 {
+		t.Fatal(s.saved)
+	}
+}

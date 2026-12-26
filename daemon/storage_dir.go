@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 )
@@ -121,3 +122,47 @@ func (s *Store) repack(f segment, now int64) error {
 	}
 	return s.write(h, f.start, day)
 }
+
+// Only reclaim private scratch names during startup, before the first writer.
+func (s *Store) cleanPending() error {
+	entries, err := os.ReadDir(s.dir)
+	if err != nil {
+		return err
+	}
+	for _, e := range entries {
+		name := e.Name()
+		if !scratchName.MatchString(name) {
+			continue
+		}
+		path := filepath.Join(s.dir, name)
+		if e.Type().IsRegular() && strings.HasPrefix(name, ".pending-") {
+			if err = os.Remove(path); err != nil {
+				return err
+			}
+		}
+		if e.IsDir() && strings.HasPrefix(name, ".stage-") {
+			files, err := os.ReadDir(path)
+			if err != nil {
+				return err
+			}
+			empty := true
+			for _, f := range files {
+				if !segmentName.MatchString(f.Name()) || !f.Type().IsRegular() {
+					empty = false
+					continue
+				}
+				if err = os.Remove(filepath.Join(path, f.Name())); err != nil {
+					return err
+				}
+			}
+			if empty {
+				if err = os.Remove(path); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
+}
+
+var scratchName = regexp.MustCompile(`^\.(stage|pending)-[0-9]+$`)

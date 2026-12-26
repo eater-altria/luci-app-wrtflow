@@ -29,11 +29,14 @@ type Store struct {
 	pruned, damaged  bool
 }
 
+type storedArchive struct {
+	archive
+	Peaks map[int64][]peakRate `json:"peaks,omitempty"`
+}
 type archive struct {
-	Peaks    map[int64][]peakRate `json:"peaks,omitempty"`
-	Version  int                  `json:"version"`
-	Frames   []Frame              `json:"frames"`
-	Entities map[string]Entity    `json:"entities"`
+	Version  int               `json:"version"`
+	Frames   []Frame           `json:"frames"`
+	Entities map[string]Entity `json:"entities"`
 }
 
 type segment struct {
@@ -97,8 +100,8 @@ func (s *Store) files() ([]segment, error) {
 	return files, nil
 }
 
-func readArchive(f segment) (archive, error) {
-	var a archive
+func readArchive(f segment) (storedArchive, error) {
+	var a storedArchive
 	file, err := os.OpenFile(f.path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
 	if err != nil {
 		return a, err
@@ -165,6 +168,9 @@ func readArchive(f segment) (archive, error) {
 func (s *Store) load(h *History, now int64) error {
 	s.configure(h)
 	if err := s.check(); err != nil {
+		return err
+	}
+	if err := s.cleanPending(); err != nil {
 		return err
 	}
 	if err := s.recoverRestore(now); err != nil {
@@ -243,7 +249,7 @@ func (s *Store) load(h *History, now int64) error {
 }
 
 func (s *Store) write(h *History, start, width int64) error {
-	a := archive{Version: 2, Entities: map[string]Entity{}, Peaks: map[int64][]peakRate{}}
+	a := storedArchive{archive: archive{Version: 2, Entities: map[string]Entity{}}, Peaks: map[int64][]peakRate{}}
 	path := filepath.Join(s.dir, fileName(start, width))
 	from := start
 	// Keep the durable prefix even if memory pressure evicted it.
@@ -295,49 +301,12 @@ func (s *Store) write(h *History, start, width int64) error {
 			return errors.New("missing archive entity")
 		}
 	}
-	for k, v := range a.Peaks {
-		if len(v) == 0 {
-			delete(a.Peaks, k)
-		}
-	}
-	raw, err := json.Marshal(a)
+	buf, err := encodeSegment(a, width, s.limit)
 	if err != nil {
 		return err
 	}
-	if len(raw) > 16*MiB && width == hour {
-		old := a
-		a.Frames = nil
-		a.Peaks = map[int64][]peakRate{}
-		for _, f := range old.Frames {
-			a.Frames = roll(a.Frames, a.Peaks, f, old.Peaks[f.Start], minute)
-		}
-		for k, v := range a.Peaks {
-			if len(v) == 0 {
-				delete(a.Peaks, k)
-			}
-		}
-		raw, err = json.Marshal(a)
-		if err != nil {
-			return err
-		}
-	}
-	if len(raw) > 16*MiB {
-		return errors.New("archive too large")
-	}
-	var buf bytes.Buffer
-	gz, _ := gzip.NewWriterLevel(&buf, gzip.BestSpeed)
-	if _, err := gz.Write(raw); err != nil {
+	if err = freeSpace(s.dir, int64(buf.Len())); err != nil {
 		return err
-	}
-	if err := gz.Close(); err != nil {
-		return err
-	}
-	var fs syscall.Statfs_t
-	if err := syscall.Statfs(s.dir, &fs); err != nil {
-		return err
-	}
-	if uint64(fs.Bavail)*uint64(fs.Bsize) < uint64(buf.Len()+reserve) || int64(buf.Len()) > s.limit {
-		return errors.New("storage reserve reached")
 	}
 	if err := s.check(); err != nil {
 		return err
@@ -473,4 +442,65 @@ func validStorage(path string) bool {
 		}
 	}
 	return false
+}
+
+// Bound the encoder's scratch memory before marshaling dense device histories.
+// A small quota can require a coarser checkpoint even within the first hour.
+func encodeSegment(a storedArchive, width, limit int64) (bytes.Buffer, error) {
+	var buf bytes.Buffer
+	for _, step := range []int64{0, minute, quarter, hour, day} {
+		if step > width {
+			break
+		}
+		if step > 0 {
+			old := a
+			a.Frames = nil
+			a.Peaks = map[int64][]peakRate{}
+			for _, f := range old.Frames {
+				if f.End-f.Start > step {
+					a = old
+					break
+				}
+				a.Frames = roll(a.Frames, a.Peaks, f, old.Peaks[f.Start], step)
+			}
+			if len(a.Frames) >= len(old.Frames) {
+				a = old
+				continue
+			}
+		}
+		n := 0
+		for _, f := range a.Frames {
+			n += len(f.Values)
+		}
+		if n > 120000 && step < width {
+			continue
+		}
+		if n > 180000 {
+			break
+		}
+		for k, v := range a.Peaks {
+			if len(v) == 0 {
+				delete(a.Peaks, k)
+			}
+		}
+		raw, err := json.Marshal(a)
+		if err != nil {
+			return buf, err
+		}
+		if len(raw) > 16*MiB {
+			continue
+		}
+		buf.Reset()
+		gz, _ := gzip.NewWriterLevel(&buf, gzip.BestSpeed)
+		if _, err = gz.Write(raw); err != nil {
+			return buf, err
+		}
+		if err = gz.Close(); err != nil {
+			return buf, err
+		}
+		if int64(buf.Len()+4095)/4096*4096 <= limit {
+			return buf, nil
+		}
+	}
+	return buf, errors.New("segment exceeds quota or archive limit")
 }
