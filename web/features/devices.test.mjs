@@ -227,6 +227,62 @@ test('devices shell integration', async (t) => {
       })
       assert.deepEqual(result, { sensitive: false, readOnly: true })
     })
+    await t.test('paused custom range invalidates exactly once per successful write', async () => {
+      const calls = await page.evaluate(async () => {
+        window.confirm = () => true
+        const keys = device.members
+        const devices = keys.map((key) => ({ ...device, key, members: [key] }))
+        const calls = []
+        Object.assign(ctx, {
+          target: 'devices',
+          writable: true,
+          privacy: false,
+          paused: true,
+          from: 100,
+          to: 105,
+          read: async () => ({ devices }),
+          write: async (m) => calls.push(m),
+          invalidateHistory: () => calls.push([ctx.from, ctx.to, ctx.paused])
+        })
+        await mount()
+        document.querySelector('[data-manage]')?.click()
+        for (const action of ['merge', 'split', 'pinned', 'restore']) {
+          if (action === 'restore')
+            ctx.write = async () => {
+              throw Error()
+            }
+          document.querySelector('[name=action]').value = action
+          document.querySelectorAll('[data-key]').forEach((x) => x.click())
+          document.querySelector('[data-apply]').click()
+          await new Promise((resolve) => setTimeout(resolve, 0))
+        }
+        delete ctx.invalidateHistory
+        return calls
+      })
+      assert.deepEqual(calls, [
+        'devices.merge',
+        [100, 105, true],
+        'devices.split',
+        [100, 105, true],
+        'devices.update',
+        [100, 105, true]
+      ])
+    })
+    await t.test('trusted current duration and missing telemetry', async () => {
+      await page.evaluate(async () => {
+        window.current = { down: 390, up: 0, seconds: 5, rateSeconds: 4.875 }
+        ctx.target = device.key
+        ctx.read = async () => ({ device, series: [null, 1], periods: { selected: {}, current } })
+        await mount()
+      })
+      const speed = () => page.locator('.dv-line').filter({ hasText: '当前' }).first().innerText()
+      assert.match(await speed(), /80 B\/s/)
+      await page.evaluate(async () => {
+        delete current.rateSeconds
+        await refresh()
+      })
+      assert.match(await speed(), /—/)
+    })
     const shell = process.env.WRTFLOW_WEB || 'web'
     if (existsSync(shell + '/host.js')) {
       await t.test('host lifecycle and application device mapping', async () => {

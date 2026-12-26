@@ -102,8 +102,10 @@ ${Object.entries({
     const v = p[k]
     return line(
       n,
-      v?.seconds > 0
-        ? [v.down, v.up].map((x) => (k === 'current' ? rate(x / v.seconds) : format(x))).join(' / ')
+      v?.seconds > 0 &&
+        [v.down, v.up].every((x) => Number.isFinite(x) && x >= 0) &&
+        (k !== 'current' || (Number.isFinite(v.rateSeconds) && v.rateSeconds > 0))
+        ? [v.down, v.up].map((x) => (k === 'current' ? rate(x / v.rateSeconds) : format(x))).join(' / ')
         : '—'
     )
   })
@@ -333,7 +335,13 @@ export function mount(root, ctx) {
     if (privacy !== !!ctx.privacy || writable !== canWrite()) resetAccess()
     const stale = () => dead() || seq !== generation || privacy !== !!ctx.privacy || writable !== canWrite()
     try {
-      const { from, to, zone } = ctx
+      const { zone } = ctx
+      const { from, to } =
+        Number.isSafeInteger(ctx.data?.from) &&
+        Number.isSafeInteger(ctx.data.to) &&
+        ctx.data.from < ctx.data.to
+          ? ctx.data
+          : ctx
       if (!detail) {
         const data = await ctx.read('devices.list', {})
         if (stale()) return
@@ -384,6 +392,11 @@ export function mount(root, ctx) {
     busy = true
     try {
       await ctx.write('devices.' + op, profile ? { keys, profile } : { keys })
+      try {
+        ctx.invalidateHistory?.()
+      } catch {
+        if (canWrite()) ctx.toast('档案已保存，请刷新流量排行。')
+      }
       if (!canWrite()) return
       if (submitted && keys[0] === primary) {
         for (const [k, value] of submitted) baseline.set(k, value)
