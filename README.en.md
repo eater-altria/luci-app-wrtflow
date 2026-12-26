@@ -8,7 +8,7 @@ WRTFlow collects traffic on an OpenWrt or ImmortalWrt router even when no browse
 
 ## Installation and upgrades
 
-The local build is `2.0.0-r2`. Choose APK for apk-tools or IPK for opkg and match the full architecture name. The build supports `aarch64_generic` and `x86_64`. This is a local build without a new public release. Verify the package and its SHA-256 against trusted build records before installing. The packages are unsigned.
+The local build is `2.0.0-r3`. Choose APK for apk-tools or IPK for opkg and match the full architecture name. The build supports `aarch64_generic` and `x86_64`. This is a local build without a new public release. Verify the package and its SHA-256 against trusted build records before installing. The packages are unsigned.
 
 1. Check the firmware, free space, clock and architecture. Dependencies are `luci-base`, `luci-mod-status`, `ucode-mod-fs`, `nftables-json`, `kmod-nft-core`, `rpcd` and `ucode-mod-ubus`. Kernel modules must match the firmware.
 2. Before upgrading, keep a working copy of the old package. Record a completed interval's WAN totals and coverage. Stop WRTFlow and save its UCI configuration, private state and entire history directory including hidden files off the router. Confirm the actual mount before copying any external directory.
@@ -16,6 +16,8 @@ The local build is `2.0.0-r2`. Choose APK for apk-tools or IPK for opkg and matc
 4. Sign in again to refresh LuCI permissions. Read access, in-app management and UCI edits use separate grants. Confirm the WAN and LAN selection in **网络诊断**. Wait for two valid samples before judging rates. Enter the contracted line rates in **系统设置** to calculate utilization.
 
 ## Reading the dashboard
+
+For PPPoE, Diagnostics compares the session and its underlying device over the same observed intervals. WAN totals use the session by default. Select the lower device only if it is dedicated to this line. This starts a new baseline and leaves previous totals intact. Accelerated traffic can bypass some counters. A proxy can also create a second connection that the router records separately. Keep these views separate when reconciling totals.
 
 The **网络总览** dashboard links to devices, interfaces and history. Use **流量分析** for aligned period comparisons, rankings, billing cycles, heatmaps, bandwidth percentiles and exports. Missing samples break the curve. Estimates depend on coverage. The WAN, device, proxy, speed test and service views overlap. Never add them together. Reconciliation uses common coverage and can show a negative difference. Offloading may bypass some counters.
 

@@ -12,7 +12,7 @@ python3 tests/router-transport-http-checks.py
 go test -race tests/router-http-client.go tests/router-http-client_test.go
 ```
 
-三个入口默认各启动一台 256 MiB 客机，使用仓库根目录的 `dist/luci-app-wrtflow-2.0.0-r2.aarch64_generic.apk`。均支持 `--current FILE` 指定其他位置的同版本 ARM64 包和 `--ram 256`。每次运行使用临时系统盘和只读输入盘，两个用户态网络均设置 `restrict=on`，仅通过动态分配的宿主回环端口访问客机 HTTP。退出时关闭客机并删除临时盘。以下客机命令应分别运行。
+三个入口默认各启动一台 256 MiB 客机，使用仓库根目录的 `dist/luci-app-wrtflow-2.0.0-r3.aarch64_generic.apk`。均支持 `--current FILE` 指定其他位置的同版本 ARM64 包和 `--ram 256`。每次运行使用临时系统盘和只读输入盘，两个用户态网络均设置 `restrict=on`，仅通过动态分配的宿主回环端口访问客机 HTTP。退出时关闭客机并删除临时盘。以下客机命令应分别运行。
 
 ```sh
 python3 tests/router-transport.py

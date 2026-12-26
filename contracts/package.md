@@ -1,10 +1,12 @@
 # J01 离线制包契约
 
-先运行 `ARCH=aarch64_generic sh tools/build.sh`，再用相同 ARCH 运行 `sh tools/package.sh`。默认架构为 aarch64_generic，另支持 x86_64 和既有 ARM64 别名。构建需要 Go、Node 和锁定的前端依赖。制包读取 build/arch 和 build/root，架构不符时拒绝制包。默认生成 dist/luci-app-wrtflow-2.0.0-r2.<arch>.apk，FORMAT=ipk 生成 dist/luci-app-wrtflow_2.0.0-r2_<arch>.ipk，FORMAT=both 生成两者。保留 VERSION 和 APK_TOOL 覆盖。只替换同名成功产物。
+先运行 `ARCH=aarch64_generic sh tools/build.sh`，再用相同 ARCH 运行 `sh tools/package.sh`。默认架构为 aarch64_generic，另支持 x86_64 和既有 ARM64 别名。构建需要 Go、Node 和锁定的前端依赖。制包读取 build/arch 和 build/root，架构不符时拒绝制包。默认生成 dist/luci-app-wrtflow-2.0.0-r3.<arch>.apk，FORMAT=ipk 生成 dist/luci-app-wrtflow_2.0.0-r3_<arch>.ipk，FORMAT=both 生成两者。保留 VERSION 和 APK_TOOL 覆盖。只替换同名成功产物。
 
 两个格式使用相同的 Linux ELF、LuCI 文件、服务脚本和依赖清单。运行时配置和历史数据不随包分发。安装时启用并启动服务，升级和回退时保留启用状态，卸载时停止并禁用。设置 IPKG_INSTROOT 时跳过在线动作。包未签名，离线验证检查结构与内容，不提供发布者身份认证。
 
 ## 复现环境
+
+`sh tests/package.sh aarch64_generic` 与 `sh tests/package.sh x86_64` 分别只验证指定的架构。省略参数按前述顺序验证两者。每个架构分两个临时目录独立制包，逐包核对 SHA-256 和完整内容，反向架构必须返回预期的错误码和说明。当前架构未通过时不把暂存结果移入交付目录。`sh tools/verify.sh package` 另补建 ARM64 并生成供客机使用的联合摘要。分开执行时应在第二个架构通过后按该脚本的 packages 函数补做这两步。
 
 两种包都依赖 `luci-base luci-mod-status ucode-mod-fs nftables-json kmod-nft-core rpcd ucode-mod-ubus`。ucode-mod-socket 可选。包中只包含默认 UCI 配置，IPK 通过 conffiles 声明 /etc/config/wrtflow，APK 使用系统对 /etc 的保护规则。
 
