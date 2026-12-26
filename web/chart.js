@@ -107,7 +107,10 @@ const emptyMessage = (data) =>
           : '此时段没有采样记录，请换一个时段。'
 
 // Both charts select complete sampling bins. A vertical touch still scrolls the page.
-function gestures(area, { points, index, focus, hide, pin, pinned, select, zoom, reset, activate }) {
+function gestures(
+  area,
+  { points, index, focus, hide, pin, pinned, select, zoom, reset, activate, restingIndex }
+) {
   const controller = new AbortController()
   const listen = (node, type, fn) => node.addEventListener(type, fn, { signal: controller.signal })
   let drag, timer, anchor, click
@@ -198,8 +201,9 @@ function gestures(area, { points, index, focus, hide, pin, pinned, select, zoom,
       cancel()
       hide()
     })
+  const resting = () => restingIndex?.() ?? points().length - 1
   listen(area, 'focus', () => {
-    if (index() < 0) focus(points().length - 1)
+    if (index() < 0) focus(resting())
   })
   listen(document, 'pointerdown', (e) => {
     if (!area.contains(e.target)) {
@@ -210,7 +214,7 @@ function gestures(area, { points, index, focus, hide, pin, pinned, select, zoom,
   })
   listen(area, 'keydown', (e) => {
     if (!points().length || e.ctrlKey || e.metaKey || e.altKey) return
-    const k = index() < 0 ? points().length - 1 : index()
+    const k = index() < 0 ? resting() : index()
     const idx = {
       ArrowLeft: k - 1,
       ArrowDown: k - 1,
@@ -563,7 +567,7 @@ function gaps(values, x, from, to, top, base, tone = 'var(--muted)') {
 const chartState = new WeakMap()
 export function multiChart(
   root,
-  { lines, events = [], bits = false, metric = 'speed', onSelect, privacy = false, canExport }
+  { lines, events = [], bits = false, metric = 'speed', onSelect, privacy = false, canExport, inspector }
 ) {
   const rate = metric === 'speed'
   const title = '双向合计' + (rate ? '速率' : '流量') + '趋势'
@@ -599,6 +603,7 @@ export function multiChart(
   if (resume) for (const line of series) line.visible = !state.hidden.has(line.key)
   if (series.length && !series.some((l) => l.visible)) series[0].visible = true
   let windowRange = resume ? state.windowRange : null,
+    inspectedAt = resume ? state.inspectedAt : null,
     pinnedAt = resume ? state.pinnedAt : null
   let current = -1,
     bins = [],
@@ -666,25 +671,40 @@ export function multiChart(
   function hide() {
     current = -1
     pinnedAt = null
-    area.removeAttribute('aria-valuetext')
-    area.setAttribute('aria-valuenow', Math.max(0, bins.length - 1))
+    if (!inspector) {
+      area.removeAttribute('aria-valuetext')
+      area.setAttribute('aria-valuenow', Math.max(0, bins.length - 1))
+    }
     svg.querySelector('.mc-guide')?.remove()
     readout.textContent = peak ? '拖动框选，双击重置，长按锁定。虚线区域为无采样区间。' : '暂无记录'
   }
-  function focus(i) {
-    if (!bins.length) return
-    current = Math.max(0, Math.min(bins.length - 1, i))
-    const { a, z, x } = bins[current]
-    const labels = [time(a) + ' – ' + time(z)]
+  // The persistent inspector and transient guide share the visible bins and series.
+  function inspect(i) {
+    const { a, z } = bins[i]
+    const labels = []
     for (const line of active) {
       const p = line.visibleValues.find((p) => p.a <= a && p.z > a)
       labels.push(line.name + ' ' + (p?.value == null ? '无采样' : amount(p.value)))
     }
     for (const event of currentEvents)
       if (event.at >= a && event.at < z) labels.push(event.message || event.kind)
-    readout.textContent = labels.join(' · ')
-    area.setAttribute('aria-valuenow', current)
-    area.setAttribute('aria-valuetext', readout.textContent)
+    const text = [time(a) + ' – ' + time(z), ...labels].join(' · ')
+    area.setAttribute('aria-valuenow', i)
+    area.setAttribute('aria-valuetext', text)
+    if (inspector) {
+      inspectedAt = a
+      const { slider, point, range } = inspector
+      slider.value = String(i)
+      point.textContent = [range({ from: a, to: z }), ...labels].join(' · ')
+      slider.setAttribute('aria-valuetext', point.textContent)
+    }
+    return text
+  }
+  function focus(i) {
+    if (!bins.length) return
+    current = Math.max(0, Math.min(bins.length - 1, i))
+    const { x } = bins[current]
+    readout.textContent = inspect(current)
     let guide = svg.querySelector('.mc-guide')
     if (!guide) {
       guide = document.createElementNS(svg.namespaceURI, 'path')
@@ -726,13 +746,13 @@ export function multiChart(
     area.tabIndex = bins.length ? 0 : -1
     svg.setAttribute('viewBox', `0 0 ${width} 220`)
     currentEvents = privacy ? [] : (events || []).filter((e) => e.at >= from && e.at < to)
-    if (!peak) {
+    if (!bins.length || (!peak && !inspector && !windowRange && !currentEvents.length)) {
       svg.replaceChildren()
       hide()
       return
     }
-    const y = (v) => round(190 - (154 * v) / (peak.value || 1))
-    let body = `<text x="8" y="16">${amount(peak.value)}</text><path stroke="var(--line)" d="M8 190H${width - 8}"/><text x="8" y="212">${time(from)}</text><text x="${width - 8}" y="212" text-anchor="end">${time(to)}</text>`
+    const y = (v) => round(190 - (154 * v) / (peak?.value || 1))
+    let body = `<text x="8" y="16">${peak ? amount(peak.value) : '无采样'}</text><path stroke="var(--line)" d="M8 190H${width - 8}"/><text x="8" y="212">${time(from)}</text><text x="${width - 8}" y="212" text-anchor="end">${time(to)}</text>`
     for (const event of currentEvents) body += marker(x(event.at), 28, 190, event)
     for (const l of active) {
       let path = '',
@@ -755,6 +775,12 @@ export function multiChart(
     }
     svg.innerHTML = body
     if (pinnedAt != null) current = bins.findIndex((b) => b.a <= pinnedAt && b.z > pinnedAt)
+    if (inspector) {
+      inspector.slider.max = String(bins.length - 1)
+      const i = bins.findIndex((b) => b.a <= inspectedAt && inspectedAt < b.z)
+      if (current >= 0) current = Math.max(0, i)
+      else inspect(Math.max(0, i))
+    }
     if (current >= 0) focus(current)
     else hide()
   }
@@ -784,8 +810,15 @@ export function multiChart(
     select,
     zoom,
     reset,
+    restingIndex: inspector && (() => Number(inspector.slider.value)),
     activate: (i) => onSelect?.(series[i].key)
   })
+  if (inspector) {
+    inspector.slider.oninput = () => {
+      pinnedAt = null
+      focus(Number(inspector.slider.value))
+    }
+  }
   controls.zoom.onclick = () => zoom(0.5)
   controls.out.onclick = () => zoom(2)
   controls.reset.onclick = reset
@@ -833,11 +866,16 @@ export function multiChart(
       privacy,
       windowRange,
       pinnedAt,
+      inspectedAt,
       hidden: new Set(series.filter((l) => !l.visible).map((l) => l.key)),
       focus: focused
         ? { key: line?.key, action: line ? el.localName : el.dataset.chart, at: bins[current]?.a }
         : null
     })
+    if (inspector) {
+      inspector.slider.oninput = null
+      inspector.slider.removeAttribute('aria-valuetext')
+    }
     access.disconnect()
     observer.disconnect()
     input.dispose()

@@ -1,3 +1,4 @@
+import { overviewEvent } from '../overview.js'
 import { multiChart } from '../chart.js'
 import { esc, format, percent, duration, stamp, csv } from '../lib.js'
 
@@ -532,7 +533,7 @@ export function mount(root, ctx) {
       peaks.append(row)
     }
     el('.an-note').textContent = '每点 ' + duration(report.step) + ' · 在排行中最多叠加六条设备或接口曲线'
-    if (!report.lines.some((l) => l.points.some((pt) => pt[4] > 0))) {
+    if (!report.lines.some((l) => l.points.length)) {
       area.textContent = '所选区间无采样'
       return
     }
@@ -543,26 +544,10 @@ export function mount(root, ctx) {
     }))
     inspect.hidden = false
     if (focused) slider.focus({ preventScroll: true })
-    slider.max = String(lines[0].points.length - 1)
-    slider.oninput = () => {
-      const index = +slider.value
-      const [from, to] = lines[0].points[index]
-      slider.setAttribute('aria-valuetext', range({ from, to }))
-      const values = lines.map((line) => {
-        const [, , down, up, covered] = line.points[index] || []
-        const value = covered
-          ? el('.an-mode').value === 'speed'
-            ? rate((down + up) / covered)
-            : bytes(down + up)
-          : '无采样'
-        return line.name + ' ' + value
-      })
-      point.textContent = range({ from, to }) + ' · ' + values.join(' · ')
-    }
-    slider.oninput()
     cleanup = multiChart(area, {
       lines,
-      events: ctx.privacy ? [] : report.events,
+      events: ctx.privacy ? [] : report.events.map(overviewEvent),
+      inspector: { slider, point, range },
       privacy: ctx.privacy,
       canExport: () => !pending && !disposed && !ctx.signal.aborted && !ctx.privacy && currentHistory(),
       bits: ctx.bits,

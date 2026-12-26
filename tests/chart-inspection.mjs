@@ -1,0 +1,121 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import { readFile } from 'node:fs/promises'
+import { chromium } from 'playwright-core'
+import { livePreview } from '../tools/preview-live.mjs'
+
+// Run after npm run build. Only inject the missing intervals and event fixtures.
+test('production analytics inspection follows the visible chart', async (t) => {
+  const server = await livePreview({ count: 10 })
+  t.after(() => server.stop())
+  const browser = await chromium.launch({
+    channel: process.env.CHROME_CHANNEL || 'chrome',
+    args: ['--disable-background-networking']
+  })
+  t.after(() => browser.close())
+  const p = await browser.newPage({
+    viewport: { width: 320, height: 850 },
+    hasTouch: true,
+    reducedMotion: 'reduce'
+  })
+  p.setDefaultTimeout(7000)
+  const errors = []
+  p.on('pageerror', (e) => errors.push(e.message))
+  const labels = ['检测到路由器重启', '外网已断开', '外网已连接', '外网接口重新连接', '设备上线']
+  await p.route('**/*', async (route) => {
+    const req = route.request(),
+      url = new URL(req.url())
+    if (url.origin !== server.base) return route.abort()
+    if (
+      url.pathname != '/api' ||
+      JSON.parse(new URLSearchParams(req.postData()).get('request'))?.method !== 'analytics.report'
+    )
+      return route.continue()
+    const response = await route.fetch(),
+      json = await response.json()
+    const { lines } = json.data
+    for (const l of lines) for (const pt of l.points.slice(0, 2)) pt.splice(2, 3, 0, 0, 0)
+    json.data.events = ['system.reboot', 'wan.down', 'wan.up', 'wan.redial', 'device.online'].map(
+      (kind, i) => ({
+        kind,
+        at: lines[0].points[i][0],
+        message: i === 0 ? labels[0] : i === 4 ? 'online' : kind
+      })
+    )
+    await route.fulfill({ response, json })
+  })
+  await p.goto(server.base + '/#analytics')
+  await p.waitForSelector('.mc-area')
+  await p.click('#pause')
+  await p.locator('.an-list [data-line]').first().click()
+  await p.waitForSelector('.mc-series:nth-child(2)')
+  const area = p.locator('.mc-area'),
+    slider = p.locator('.an-scrub'),
+    point = p.locator('.an-point'),
+    svg = p.locator('[data-chart=svg]')
+  const second = p.locator('.mc-series').nth(1),
+    name = (await second.locator('label').textContent()).trim()
+  const max = await area.getAttribute('aria-valuemax')
+  const check = (ok, msg) => {
+    if (!ok) errors.push(msg)
+  }
+  const [file] = await Promise.all([p.waitForEvent('download'), svg.click()])
+  const content = await readFile(await file.path(), 'utf8')
+  check(
+    labels.every((l) => content.includes(l)) && !/wan\.(up|down|redial)|>online</.test(content),
+    'SVG event titles'
+  )
+  await slider.press('Home')
+  await slider.press('ArrowRight')
+  check(
+    (await area.getAttribute('aria-valuenow')) === '1' && (await point.textContent()).includes(labels[1]),
+    'slider to chart and translated readout'
+  )
+  await area.press('Home')
+  check((await slider.inputValue()) === '0', 'chart to slider')
+  await second.locator('input').uncheck()
+  check(!(await point.textContent()).includes(name), 'hidden device in inspector')
+  await area.press('Home')
+  await area.press('Shift+ArrowRight')
+  await area.press('Enter')
+  assert.equal(await area.getAttribute('aria-valuemax'), '1')
+  check((await slider.getAttribute('max')) === '1', 'zoom slider max')
+  check((await area.locator('.event-marker').count()) === 2, 'missing window events')
+  check((await area.locator('.mc-gap').count()) === 1, 'missing window shading')
+  check((await area.locator('svg text').count()) >= 2, 'missing window axis')
+  assert.ok((await svg.isDisabled()) && (await p.isDisabled('[data-chart=peak]')))
+  const box = await area.boundingBox()
+  await area.hover({ position: { x: Math.floor(box.width / 4), y: 50 } })
+  assert.equal(await slider.inputValue(), '0')
+  assert.match(await p.innerText('.mc-readout'), /检测到路由器重启/)
+  assert.match(await slider.getAttribute('aria-valuetext'), /检测到路由器重启/)
+  await slider.press('End')
+  check(
+    (await area.getAttribute('aria-valuetext'))?.includes(labels[1]) &&
+      (await point.textContent()).includes('无采样'),
+    'missing window readout'
+  )
+  await p.click('[data-chart=reset]')
+  assert.equal(await slider.getAttribute('max'), max)
+  await second.locator('input').check()
+  await p.selectOption('.an-mode', 'traffic')
+  await area.press('End')
+  await area.press('Shift+ArrowLeft')
+  await area.press('Enter')
+  check(
+    (await slider.getAttribute('max')) === '1' && (await point.textContent()).includes(name),
+    'reverse selection with device'
+  )
+  for (const colorScheme of ['light', 'dark']) {
+    await p.emulateMedia({ colorScheme })
+    assert.ok(await p.evaluate(() => document.documentElement.scrollWidth <= innerWidth))
+  }
+  await p.click('#tabs [data-action=menu]')
+  await p.click('#menu [data-action=preferences]')
+  await p.click('[data-option=privacy]')
+  await p.click('#preferences .primary')
+  await p.waitForSelector('[data-chart=svg][hidden]', { state: 'attached' })
+  assert.equal(await area.locator('.event-marker').count(), 0)
+  assert.ok(!((await point.textContent()) + (await slider.getAttribute('aria-valuetext'))).includes(name))
+  assert.deepEqual(errors, [])
+})
