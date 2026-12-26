@@ -137,7 +137,7 @@ function adaptRule(row) {
   detail.textContent = [
     value(row, 'enabled') === 'true' ? '启用' : '关闭',
     levels[value(row, 'level')],
-    pulse ? 'wan' : value(row, 'target'),
+    value(row, 'metric') === 'device.new' ? '任意新设备' : pulse ? 'wan' : value(row, 'target'),
     parts.join(value(row, 'any') === 'true' ? ' 或 ' : ' 且 ')
   ].join(' · ')
   summary.append(detail)
@@ -151,7 +151,9 @@ function adapt(node) {
     ? 100
     : 1e18 / (isTraffic(k) ? units[unit.value] : 1)
   node.querySelector('.al-hint').textContent = isEvent(k)
-    ? '事件发生即触发，目标为 wan，单独使用。'
+    ? k === 'device.new'
+      ? '发现新设备即触发。未开启通知脱敏时，外部渠道会发送设备的完整 MAC 地址。'
+      : '接口地址变化即触发，通知只标识接口，不发送 IP 地址。'
     : {
         bytes: '每分钟检查一次，按已采集的流量累计。',
         deviation: '最近一小时与前一小时比较，两段各需至少 90% 的采集覆盖。',
@@ -218,8 +220,15 @@ function serialize(form, extensions) {
       if (!channel.enabled && fields[channel.kind].every((k) => !channel[k])) list.splice(i, 1)
     }
   }
-  list.push(...extensions)
-  return { zone: value(form, 'zone').trim(), quiet: value(form, 'quiet').trim(), rules, channels: list }
+  const extensionRows = all(form, '.al-extension')
+  list.push(...extensions.map((c, i) => ({ ...c, enabled: value(extensionRows[i], 'enabled') === 'true' })))
+  return {
+    maskDevices: value(form, 'maskDevices') === 'true',
+    zone: value(form, 'zone').trim(),
+    quiet: value(form, 'quiet').trim(),
+    rules,
+    channels: list
+  }
 }
 export async function mount(root, ctx) {
   root.innerHTML =
@@ -253,9 +262,18 @@ export async function mount(root, ctx) {
     ]
     config.innerHTML = `<form novalidate><fieldset><h3>规则与免打扰</h3>
  <div class="al-grid">${input('zone', '时区', c.zone || ctx.zone || 'Local')}${input('quiet', '免打扰时段，如 22:00-07:00', c.quiet || '')}</div>
- <p>目标可填 wan、d: 加小写 MAC 或 g: 加组名。合并后，成员规则统计整台逻辑设备，拆分后跟随原 MAC。含累计或增幅条件的规则每分钟检查一次，其他非事件规则随采样检查。</p>
+ <p>目标可填 wan、d: 加小写 MAC 或 g: 加组名。合并后，成员规则统计整台逻辑设备，拆分后跟随原 MAC。含累计或增幅条件的规则每分钟检查一次，其他非事件规则随采样检查。日、周、月累计条件进入新周期后，尚未触发的规则重新计算连续次数与持续时间。</p>
  <div class="al-rules">${(c.rules || []).map(rule).join('')}</div>${action('add', '添加规则')}
- <h3>通知渠道</h3>${extensions().length ? '<p>另有 ' + extensions().length + ' 个扩展渠道，保存时保留其设置。</p>' : ''}<p>测试使用上次保存的配置，会立即排队发送。保留星号可沿用原值，清空可删除。通知包含规则名称和目标。</p>
+ <h3>通知渠道</h3>
+ <p>测试使用上次保存的配置，会立即排队发送。保留星号可沿用原值，清空可删除。</p>
+ ${select('maskDevices', '外发通知中的设备标识', String(!!c.maskDevices), { false: '发送完整 MAC 地址', true: '隐藏 MAC 地址' })}
+ <p>浏览器隐私模式不改变后台通知。新设备和指定设备通知默认包含完整 MAC 地址。隐藏后仍会发送规则名称和组名，请避免在名称中填写私人信息。</p>
+ ${extensions()
+   .map(
+     (ch) =>
+       `<div class="al-extension al-grid"><strong>${esc(ch.kind)} · ${ch.enabled ? '已启用' : '关闭'}</strong>${toggle(ch.enabled)}</div>`
+   )
+   .join('')}
  ${order
    .map((k) =>
      channel(
@@ -308,7 +326,15 @@ export async function mount(root, ctx) {
       const n = names(),
         entries = Object.entries(s.states)
       status.innerHTML =
-        `<h3>${esc(s.active)} 条活动告警</h3><p>已发送 ${esc(s.sent)} · 失败 ${esc(s.failed)} · 队列丢弃 ${esc(s.dropped)}</p>` +
+        `<h3>${esc(s.active)} 条活动告警</h3><p>已发送 ${esc(s.sent)} · 失败 ${esc(s.failed)} · 未投递 ${esc(s.dropped)}</p>` +
+        (ctx.privacy
+          ? ''
+          : Object.entries(s.channels || {})
+              .map(
+                ([kind, c]) =>
+                  `<p>${esc(Object.hasOwn(channels, kind) ? channels[kind] : kind)} · 已发送 ${esc(c.sent)} · 失败 ${esc(c.failed)} · 未投递 ${esc(c.dropped)}</p>`
+              )
+              .join('')) +
         (entries
           .map(([id, v]) => {
             const muted = v.mute > ctx.now
@@ -320,7 +346,7 @@ export async function mount(root, ctx) {
         (h.alerts
           .map(
             (v) =>
-              `<div class="al-row"><strong>${esc(levels[v.level])} · ${ctx.privacy ? (v.kind === 'recover' ? '恢复' : '触发') : esc(v.message)}</strong><span>${stamp(v.at)} ${ctx.privacy ? '' : esc(v.key)} ${v.dropped ? '· 队列已满，通知已丢弃' : v.suppressed ? '· 已抑制通知' : ''}</span></div>`
+              `<div class="al-row"><strong>${esc(levels[v.level])} · ${ctx.privacy ? (v.kind === 'recover' ? '恢复' : '触发') : esc(v.message)}</strong><span>${stamp(v.at)} ${ctx.privacy ? '' : esc(v.key)} ${v.dropped ? '· 通知未投递' : v.suppressed ? '· 已抑制通知' : ''}</span></div>`
           )
           .join('') || '暂无告警记录')
     } catch {
@@ -443,7 +469,19 @@ export async function mount(root, ctx) {
       render(next)
       ctx.toast('设置已保存')
       await refresh()
-    } catch {
+    } catch (err) {
+      if (ctx.signal?.aborted || !config.contains(form)) return
+      if (err?.message === 'config_changed') {
+        if (!config.querySelector('[data-action=reload]')) {
+          form.insertAdjacentHTML(
+            'afterend',
+            '<p role="alert">其他会话已修改配置。当前草稿尚未保存。</p>' +
+              action('reload', '放弃草稿并重新读取')
+          )
+          for (const button of all(form, '[data-action=test],.al-save')) button.disabled = true
+        }
+        return
+      }
       ctx.toast('保存失败，请检查目标、阈值、时区及渠道字段')
     } finally {
       busy = false
