@@ -306,7 +306,8 @@ func (cfg *trafficSettings) readTraffic(ctx context.Context, r *Runtime, op stri
 	sample := r.Latest()
 	t := sample.Telemetry
 	issues := append([]Issue{}, t.Issues...)
-	if !sample.Valid || r.now().Unix()-sample.End > sampleSeconds*3 || sample.End > r.now().Unix() {
+	age := r.now().Unix() - sample.End
+	if !sample.Valid || age < 0 || age > 2*r.SampleInterval()+2 {
 		issues = append(issues, Issue{"warning", "stale", "当前采样缺失、过期或时钟异常", "检查采集进程和系统校时，历史仍可查询。"})
 	}
 	if h.limited {

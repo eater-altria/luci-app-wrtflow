@@ -4,10 +4,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/netip"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 )
 
 type serviceCounts struct{ duplicate, invalid, overflow, outside int }
@@ -59,23 +61,53 @@ func (counts *serviceCounts) discover(data []byte) ([]serviceSpec, error) {
 		if v.Enabled == "0" || v.Enabled == "false" || v.Enabled == "off" || v.Target != "" && !strings.EqualFold(v.Target, "DNAT") {
 			continue
 		}
-		var protocols []string
+		// Bound endpoint validation and name sanitisation independently of
+		// repeated protocol tokens in a single UCI redirect.
+		protocols := make([]string, 0, 2)
+		add := func(proto string) {
+			if proto != "tcp" && proto != "udp" {
+				counts.invalid++
+				return
+			}
+			if slices.Contains(protocols, proto) {
+				counts.duplicate++
+				return
+			}
+			protocols = append(protocols, proto)
+		}
+		invalidBefore := counts.invalid
 		switch p := v.Proto.(type) {
 		case nil:
-			protocols = []string{"tcp", "udp"}
+			protocols = append(protocols, "tcp", "udp")
 		case string:
-			protocols = strings.Fields(p)
-		case []any:
-			for _, a := range p {
-				if name, ok := a.(string); ok {
-					protocols = append(protocols, name)
+			// Scan tokens in place so a long list needs no slice of fields.
+			start := -1
+			for i, r := range p {
+				if unicode.IsSpace(r) {
+					if start >= 0 {
+						add(p[start:i])
+						start = -1
+					}
+				} else if start < 0 {
+					start = i
 				}
+			}
+			if start >= 0 {
+				add(p[start:])
+			}
+		case []any:
+			for _, v := range p {
+				proto, _ := v.(string)
+				add(proto)
 			}
 		}
 		if len(protocols) == 0 {
-			counts.invalid++
+			if counts.invalid == invalidBefore {
+				counts.invalid++
+			}
 			continue
 		}
+		label := cleanName(v.Name)
 		if v.Port == "" {
 			v.Port = v.External
 		}
@@ -83,7 +115,7 @@ func (counts *serviceCounts) discover(data []byte) ([]serviceSpec, error) {
 		external, _ := strconv.Atoi(v.External)
 		ip, _ := netip.ParseAddr(v.IP)
 		for _, proto := range protocols {
-			name := cleanName(v.Name)
+			name := label
 			if name == "" {
 				name = fmt.Sprintf("%s %d", strings.ToUpper(proto), external)
 			}

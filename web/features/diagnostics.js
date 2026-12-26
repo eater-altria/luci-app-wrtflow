@@ -15,9 +15,12 @@ export function measured(value) {
 }
 export function coverage(seconds, ctx) {
   if (!Number.isSafeInteger(seconds) || seconds < 0 || seconds > ctx.to - ctx.from) throw Error()
-  return seconds
-    ? duration(seconds) + ' · ' + ((seconds * 100) / (ctx.to - ctx.from)).toFixed(1) + '%'
-    : '无覆盖'
+  if (!seconds) return '无覆盖'
+  const span = ctx.to - ctx.from
+  if (seconds === span) return seconds + ' 秒 · 100.0%'
+  const percent = (seconds * 100) / span
+  const label = percent > 99.9 ? '>99.9' : percent < 0.1 ? '<0.1' : percent.toFixed(1)
+  return seconds + ' 秒 · ' + label + '%'
 }
 // Serialise read/compare/write across same-origin tabs where Web Locks are
 // available. Older/insecure browsers still share a queue within this page.
@@ -106,11 +109,13 @@ export function connect(root, ctx, method, render, editor, parse, bind) {
             const result = await ctx.save('traffic', { ...latest, ...patch, revision })
             if (ctx.signal.aborted) return
             for (const k of Object.keys(patch)) initial[k] = result[k]
-            status.textContent = '已保存，新的统计从下一轮采样开始。'
+            status.textContent = '配置已保存。规则加载后需连续两次有效采样，请在计量诊断中确认覆盖情况。'
           }, ctx.signal)
           await refresh()
         } catch (err) {
-          status.textContent = [err?.code, err?.message].includes('config_conflict')
+          status.textContent = [err?.code, err?.message].some(
+            (v) => v === 'config_conflict' || v === 'config_changed'
+          )
             ? '配置已在别处更新，请重新打开页面后再编辑。'
             : '保存失败，请检查配置、权限和服务状态。'
         } finally {
@@ -366,6 +371,8 @@ function bindTrend(view, { history }, ctx, state) {
 function report({ telemetry: t, issues, meters, history, difference, hardwareOffload }, ctx) {
   if (!Array.isArray(issues) || !Array.isArray(history) || history.length > 96 || !meters || !t)
     throw Error()
+  const unknown = issues.some((i) => i.code === 'offload_unknown')
+  const setting = (value) => (value ? '已开启' : unknown || value !== false ? '未知' : '已关闭')
   const links = (t.wans || [])
     .map(
       (w, i) =>
@@ -380,7 +387,7 @@ function report({ telemetry: t, issues, meters, history, difference, hardwareOff
     })
     .join('')
   return `<section><h3>当前采集状态</h3><ul>${links || '<li>没有外网状态</li>'}</ul>
- <p>内网 ${ctx.privacy ? (t.lans || []).length + ' 个' : (t.lans || []).map(esc).join('、') || '未获取'} · 终端规则${t.rules ? '已加载' : '未就绪'} · 软件卸载${t.softwareOffload ? '已开启' : '未报告开启'} · 硬件卸载${hardwareOffload ? '已开启' : '未报告开启'}</p>
+ <p>内网 ${ctx.privacy ? (t.lans || []).length + ' 个' : (t.lans || []).map(esc).join('、') || '未获取'} · 终端规则${t.rules ? '已加载' : '未就绪'} · 软件卸载配置${setting(t.softwareOffload)} · 硬件卸载配置${setting(hardwareOffload)}。配置开关无法确认实际加速状态。</p>
  ${issues.map((i) => `<div class="wf-diag-note"><strong>${esc(i.message)}</strong><div>${esc(i.advice)}</div></div>`).join('') || '<p>当前未报告采集异常。</p>'}</section>
  <section><h3>流量与覆盖</h3><div class="wf-diag-grid">${rows || '<p>所选时段暂无计量数据。</p>'}</div></section>
  <section><h3>外网差异</h3><p>外网减去终端和路由器自身流量，仅比较共同覆盖时段。零轴上方为正，下方为负。</p>

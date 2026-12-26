@@ -259,10 +259,46 @@ func (s *Sampler) refresh(ctx context.Context, c trafficConfig, now time.Time) {
 		s.hints = deviceHints(ctx)
 		s.nextHints = now.Add(time.Minute)
 		flags, e := trafficCommand(ctx, "", "uci", "-q", "show", "firewall.@defaults[0]")
-		s.unknownDefaults = e != nil
-		s.offload = strings.Contains(string(flags), ".flow_offloading_hw='1'")
-		s.software = strings.Contains(string(flags), ".flow_offloading='1'")
+		s.software, s.offload, s.unknownDefaults = offloadFlags(string(flags))
+		s.unknownDefaults = s.unknownDefaults || e != nil
 	}
+}
+
+// Missing options use fw4 defaults. Unrecognised values are not evidence
+// that either acceleration path is disabled.
+func offloadFlags(flags string) (software, hardware, unknown bool) {
+	unknown = strings.TrimSpace(flags) == ""
+	for flags != "" {
+		var line string
+		line, flags, _ = strings.Cut(flags, "\n")
+		key, raw, _ := strings.Cut(line, "=")
+		section, option, ok := strings.Cut(strings.TrimPrefix(key, "firewall."), ".")
+		if !strings.HasPrefix(key, "firewall.") || section == "" || !ok {
+			continue
+		}
+		var dest *bool
+		switch option {
+		case "flow_offloading":
+			dest = &software
+		case "flow_offloading_hw":
+			dest = &hardware
+		default:
+			continue
+		}
+		val := strings.TrimSpace(raw)
+		if len(val) >= 2 && (val[0] == '\'' || val[0] == '"') && val[0] == val[len(val)-1] {
+			val = val[1 : len(val)-1]
+		}
+		switch strings.ToLower(val) {
+		case "1", "true", "on", "yes":
+			*dest = true
+		case "0", "false", "off", "no":
+			*dest = false
+		default:
+			unknown = true
+		}
+	}
+	return
 }
 
 func (s *Sampler) selectNetworks(o *Observation, c trafficConfig) (lans, wans []Network) {
@@ -287,6 +323,7 @@ func (s *Sampler) selectNetworks(o *Observation, c trafficConfig) (lans, wans []
 	}
 	for _, name := range c.WANs {
 		n, known := s.networks[name]
+		known = known && !n.upUnknown
 
 		state := WANState{Name: name, Known: known, Up: n.Up, IPv4: first(n.IPv4), IPv6: first(n.IPv6), Uptime: n.Uptime}
 		if validNetwork.MatchString(n.Protocol) {
@@ -356,6 +393,15 @@ func (s *Sampler) interfaces(o *Observation, lans, wans []Network, links map[str
 				state.Known = false
 			}
 			o.issue("link_down", "外网链路状态不完整", "核对实际设备和载波状态。")
+		}
+		// A cached netifd uptime belongs to the previous carrier session.
+		// Only a fresh dump may establish the next baseline.
+		if !state.Known || !state.Up {
+			state.Uptime = 0
+			if n, ok := s.networks[state.Name]; ok && n.Uptime != 0 {
+				n.Uptime = 0
+				s.networks[state.Name] = n
+			}
 		}
 		o.Telemetry.WANs[i] = state
 	}
@@ -497,7 +543,7 @@ func (s *Sampler) observeContext(ctx context.Context, now int64) (out Observatio
 	o := Observation{Frame: Frame{Start: s.prev, End: now}, Entities: map[string]Entity{}, Offload: s.offload}
 	o.Telemetry.SoftwareOffload = s.software
 	if s.unknownDefaults {
-		o.issue("offload_unknown", "无法确认卸载状态", "检查防火墙默认配置读取权限。")
+		o.issue("offload_unknown", "无法确认卸载配置", "检查防火墙默认配置的布尔值和读取权限。")
 	}
 	if s.software || s.offload {
 		o.issue("offload", "流量卸载可能使转发计量偏低", "检查软硬件卸载及厂商加速路径，比较独立接口计数。")
