@@ -47,6 +47,7 @@ test('alerts preserves edits and masks, revokes access immediately and uses rout
           signal: new AbortController().signal,
           config: async () => ({ channels }),
           save: async (_, data) => {
+            if (window.stale) throw new Error('config_changed')
             window.saved = data
             return data
           },
@@ -97,6 +98,11 @@ test('alerts preserves edits and masks, revokes access immediately and uses rout
           return refresh()
         })
       }
+      await page.evaluate(() => (window.stale = true))
+      await page.locator('.al-save').click()
+      assert.ok(await page.locator('.al-save').isDisabled())
+      await page.locator('[data-action=reload]').click()
+      assert.ok(await page.locator('.al-save').isEnabled())
       await page.close()
     }
   } finally {
@@ -318,9 +324,21 @@ test('rule editor exposes thresholds, enforces event constraints and preserves e
         url: '********'
       })
       await row.locator('summary').click()
+      await metric.selectOption('device.new')
+      assert.match(await row.innerText(), /完整 MAC/)
+      const extension = page.locator('.al-extension')
+      assert.match(await extension.innerText(), /relay.*已启用/)
+      await extension.locator('[name=enabled]').selectOption('false')
+      await page.locator('[name=maskDevices]').selectOption('true')
       await metric.selectOption('wan.ip')
       assert.ok(await row.locator('[data-action=addCondition]').isDisabled())
       await page.locator('.al-save').click()
+      assert.deepEqual(await page.evaluate(() => saved.channels.find((c) => c.kind === 'relay')), {
+        kind: 'relay',
+        enabled: false,
+        url: '********'
+      })
+      assert.equal(await page.evaluate(() => saved.maskDevices), true)
       const q = await page.evaluate(() => saved.rules[0])
       assert.deepEqual(
         [q.target, q.count, q.duration, q.conditions],

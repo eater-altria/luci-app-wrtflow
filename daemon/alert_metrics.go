@@ -330,7 +330,18 @@ func (a *alertEngine) step(r *Runtime, q alertRule, t int64, yes, known bool) {
 	if q.slow {
 		gap = 150
 	}
-	if !s.Active && (t < s.Seen || t-s.Seen > gap) {
+	// Calendar quotas start a new streak at their local boundary. Existing
+	// incidents still need a known negative observation to recover.
+	reset := t < s.Seen || t-s.Seen > gap
+	if !s.Active && s.Hits > 0 && q.slow && !reset {
+		for _, c := range q.Conditions {
+			if c.Metric == "bytes" && (c.Window == "day" || c.Window == "week" || c.Window == "month") && s.Seen < alertStart(time.Unix(t, 0).In(a.cfg.loc), c.Window) {
+				reset = true
+				break
+			}
+		}
+	}
+	if !s.Active && reset {
 		s.Hits = 0
 		s.Since = 0
 	}
@@ -373,6 +384,10 @@ func (a *alertEngine) evaluate(ctx context.Context, r *Runtime, s Sample, slow b
 	a.Lock()
 	cfg, gen := a.cfg, a.generation
 	t := r.now().Unix()
+	// Tie both the query and duplicate guard to the scheduled sample.
+	if slow && a.next > 0 && t >= a.next-60 && t < a.next {
+		t = a.next - 60
+	}
 	var rules []alertRule
 	for _, q := range cfg.Rules {
 		if !q.Enabled || q.pulse {
@@ -397,7 +412,11 @@ func (a *alertEngine) evaluate(ctx context.Context, r *Runtime, s Sample, slow b
 	}
 	e := alertEval{ctx: ctx, t: time.Unix(t, 0).In(cfg.loc), signals: r.Signals(), devices: r.Devices(), sample: s, meters: map[string]alertMeter{}, cache: map[alertSpan]alertBin{}}
 	if slow {
-		e.h = r.History()
+		h, _, err := r.View(ctx)
+		if err != nil {
+			return
+		}
+		e.h = h
 		e.aggregate(rules)
 	}
 	for _, q := range rules {
