@@ -19,6 +19,8 @@ import (
 
 var intTopic = regexp.MustCompile("^[a-zA-Z0-9_-]{1,32}/(binary_sensor|sensor)/[a-f0-9]{24}$")
 
+const intArchiveLimit = 16
+
 type intManifest struct {
 	Topics     []string `json:"topics"`
 	Pending    int      `json:"pending"`
@@ -73,7 +75,7 @@ func (s *intService) setLocked(v intSnapshot) {
 }
 func (s *intService) restore(b json.RawMessage) error {
 	var v intSnapshot
-	if len(b) > 1<<20 || decodeArgs(b, &v) != nil || !v.intManifest.valid() || v.Version < 0 || v.Version > 1 || len(v.Archived) > 16 || v.Scope != "" && !intScopePattern.MatchString(v.Scope) {
+	if len(b) > 1<<20 || decodeArgs(b, &v) != nil || !v.intManifest.valid() || v.Version < 0 || v.Version > 1 || len(v.Archived) > intArchiveLimit || v.Scope != "" && !intScopePattern.MatchString(v.Scope) {
 		return errInvalid
 	}
 	for k, m := range v.Archived {
@@ -98,8 +100,27 @@ func (s *intService) restore(b json.RawMessage) error {
 	return nil
 }
 
-// Only the MQTT worker changes manifests. The platform invokes Snapshot
-// synchronously during Checkpoint, so no module lock may span this call.
+func (v intSnapshot) needsArchive(scope string) bool {
+	return v.Scope != "" && v.Scope != scope && (len(v.Topics) > 0 || v.Partial || v.Unverified)
+}
+
+// Revisiting an archived broker consumes its old slot before parking the
+// outgoing manifest. Never connect (including a retained Will) if it won't fit.
+func (v intSnapshot) blocked(scope string) bool {
+	_, known := v.Archived[scope]
+	return v.needsArchive(scope) && !known && len(v.Archived) >= intArchiveLimit
+}
+
+func (v intSnapshot) lookup(scope string) (intManifest, bool) {
+	if v.Scope == scope {
+		return v.intManifest, true
+	}
+	m, ok := v.Archived[scope]
+	return m, ok
+}
+
+// Offline review is permitted only after the previous worker has exited.
+// The synchronous Checkpoint below must never hold the module lock.
 func (s *intService) commitManifest(before intSnapshot, scope string, next intManifest) bool {
 	if before.Scope == scope && before.Pending == next.Pending && before.Partial == next.Partial && before.Unverified == next.Unverified && slices.Equal(before.Topics, next.Topics) {
 		return true
@@ -110,8 +131,8 @@ func (s *intService) commitManifest(before intSnapshot, scope string, next intMa
 			archived[k] = m
 		}
 	}
-	if before.Scope != "" && before.Scope != scope && (len(before.Topics) > 0 || before.Partial || before.Unverified) {
-		if len(archived) >= 16 {
+	if before.needsArchive(scope) {
+		if before.blocked(scope) {
 			return false
 		}
 		archived[before.Scope] = before.intManifest
@@ -301,6 +322,9 @@ func (s *intService) batch(m *intSession, c intBroker, points []intPoint, first 
 	fresh := s.fresh
 	s.Unlock()
 	scope := intScope(c)
+	if before.blocked(scope) {
+		return false
+	}
 	current := before.intManifest
 	if before.Scope != "" && before.Scope != scope {
 		var found bool
@@ -413,7 +437,12 @@ func (s *intService) batch(m *intSession, c intBroker, points []intPoint, first 
 func (s *intService) publish(ctx context.Context, r *Runtime, c intConfig) {
 	s.Lock()
 	s.checkpoint = func() error { return r.Checkpoint("integrations") }
+	blocked := s.stateLocked().blocked(intScope(c.MQTT))
 	s.Unlock()
+	if blocked {
+		s.record(ctx, "mqtt", false)
+		return
+	}
 	var m *intSession
 	var stop func() bool
 	confirmed := map[string]bool{}
@@ -436,9 +465,7 @@ func (s *intService) publish(ctx context.Context, r *Runtime, c intConfig) {
 			finished = true
 			s.Lock()
 			if ctx.Err() == nil {
-				var nonce [16]byte
-				rand.Read(nonce[:])
-				s.reviewRef = fmt.Sprintf("%x", nonce)
+				s.reviewRef = intReviewRef()
 				s.cleaned = true
 			}
 			s.Unlock()
@@ -456,14 +483,35 @@ func (s *intService) publish(ctx context.Context, r *Runtime, c intConfig) {
 	}
 }
 
-// Only a completed cleanup can be acknowledged. The worker is parked in this
-// mode. The gateway serializes writes and persists the updated snapshot.
+func intReviewRef() string {
+	var nonce [16]byte
+	if _, err := rand.Read(nonce[:]); err != nil {
+		return ""
+	}
+	return fmt.Sprintf("%x", nonce)
+}
+
+func (s *intService) offlineReviewLocked() bool {
+	c := s.cfg.MQTT
+	if c.Enabled || c.URL == "" || s.mqttRunning {
+		return false
+	}
+	m, ok := s.stateLocked().lookup(intScope(c))
+	return ok && len(m.Topics) == 0 && (m.Partial || m.Unverified)
+}
+
 func (s *intService) reviewRefLocked() string {
+	if s.offlineReviewLocked() {
+		return s.reviewRef
+	}
 	if !s.cleaned || !s.cfg.MQTT.Enabled || !s.cfg.MQTT.Cleanup || s.scope != intScope(s.cfg.MQTT) || !(s.partial || s.unverified) {
 		return ""
 	}
 	return s.reviewRef
 }
+
+// A completed cleanup parks the publisher. With MQTT disabled an operator
+// can instead verify an exact, empty archived scope without contacting it.
 func (s *intService) confirmCleanup(_ context.Context, _ *Runtime, op string, raw json.RawMessage) (any, error) {
 	if op != "confirmCleanup" {
 		return nil, errMethod
@@ -480,8 +528,13 @@ func (s *intService) confirmCleanup(_ context.Context, _ *Runtime, op string, ra
 	if q.Ref != s.reviewRefLocked() {
 		return nil, errInvalid
 	}
-	s.partial = false
-	s.unverified = false
+	if scope := intScope(s.cfg.MQTT); scope != s.scope {
+		delete(s.archived, scope)
+	} else {
+		s.partial = false
+		s.unverified = false
+	}
+	s.reviewRef = ""
 	s.revision++
 	return map[string]bool{"ok": true}, nil
 }
