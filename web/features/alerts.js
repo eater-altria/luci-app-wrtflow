@@ -1,5 +1,5 @@
 import { saveConfig, showWarning } from './config-feedback.js'
-import { esc, stamp } from '../lib.js'
+import { esc, format, stamp } from '../lib.js'
 
 const metrics = {
   bytes: '累计流量',
@@ -8,7 +8,9 @@ const metrics = {
   offline: '指定设备离线',
   'device.new': '发现新设备',
   'quality.wanDown': 'WAN 断线',
-  'quality.redials': '每小时重拨次数',
+  'quality.redials': '近一小时接口重连次数（估计）',
+  'quality.pppoeRedials': '近一小时 PPPoE 重拨次数（确认）',
+  'quality.publicIPChanged': '公网地址变化（确认）',
   'wan.ip': '接口地址变化',
   'quality.ipv6Down': 'IPv6 不可用',
   'quality.rtt': '延迟 · ms',
@@ -55,7 +57,7 @@ const select = (key, label, value, opts) =>
 const num = (k, l, v, min, max) => input(k, l, v, 'number', `required min="${min}" max="${max}"`)
 const toggle = (v) => select('enabled', '状态', String(!!v), { false: '关闭', true: '启用' })
 const units = { B: 1, KiB: 1024, MiB: 1024 ** 2, GiB: 1024 ** 3, TiB: 1024 ** 4 }
-const isEvent = (k) => ['device.new', 'wan.ip'].includes(k)
+const isEvent = (k) => ['device.new', 'wan.ip', 'quality.publicIPChanged'].includes(k)
 const isTraffic = (k) => ['bytes', 'rate'].includes(k)
 function condition(v = {}) {
   const size = v.threshold ?? 1
@@ -154,12 +156,16 @@ function adapt(node) {
   node.querySelector('.al-hint').textContent = isEvent(k)
     ? k === 'device.new'
       ? '发现新设备即触发。未开启通知脱敏时，外部渠道会发送设备的完整 MAC 地址。'
-      : '接口地址变化即触发，通知只标识接口，不发送 IP 地址。'
+      : k === 'quality.publicIPChanged'
+        ? '需先配置公网地址探测。仅在确认地址变化时触发，通知不含探测标识或地址。'
+        : '接口地址变化即触发，不代表公网出口变化。通知只标识接口，不发送 IP 地址。'
     : {
         bytes: '每分钟检查一次，按已采集的流量累计。',
         deviation: '最近一小时与前一小时比较，两段各需至少 90% 的采集覆盖。',
         rate: '按每次采样计算，可配合连续次数和持续秒数使用。',
         offline: '请在目标中填写 d: 和设备的小写 MAC 地址。',
+        'quality.pppoeRedials': '只统计近一小时确认的 PPPoE 重拨。缺少证据时不判断。',
+        'quality.redials': '按接口状态与运行时间估计近一小时的重连次数，包含非 PPPoE 接口。',
         'quality.lossPct': '按探测失败比例计算，范围为 0 到 100%。'
       }[k] || '单独使用网络质量或系统条件时，目标填 wan。'
   for (const [name, show] of Object.entries({
@@ -173,6 +179,7 @@ function adapt(node) {
       'quality.rtt',
       'quality.lossPct',
       'quality.redials',
+      'quality.pppoeRedials',
       'quality.jitter',
       'system.storagePct'
     ].includes(k)
@@ -231,6 +238,75 @@ function serialize(form, extensions) {
     channels: list
   }
 }
+function baselineText(state, rule, bits) {
+  const rows = state.baselines
+  const empty = '小时增幅暂无评估数据'
+  if (!Array.isArray(rows) || !rows.length)
+    return rule?.conditions?.some((c) => c.metric === 'deviation') ? '<p>' + empty + '</p>' : ''
+  const directions = { down: '下行', up: '上行', total: '上下行合计' }
+  const hour = (rate, seconds) => {
+    if (!Number.isInteger(seconds) || seconds < 0 || seconds > 3600) return '未知'
+    let speed = '—'
+    if (seconds && Number.isFinite(rate) && rate >= 0) {
+      const amount = bits ? rate * 8 : rate
+      speed =
+        amount > 0 && amount < 100
+          ? Number(amount.toPrecision(4)) + (bits ? ' bit/s' : ' B/s')
+          : format(rate, true, bits)
+    }
+    return speed + ' · 覆盖 ' + Number((seconds / 36).toFixed(2)) + '%'
+  }
+  const at =
+    Number.isSafeInteger(state.seen) && state.seen > 0 && state.seen <= 253402300799
+      ? stamp(state.seen)
+      : '—'
+  return (
+    '<div class="al-baseline"><strong>最近评估 · ' +
+    esc(at) +
+    '</strong>' +
+    rows
+      .slice(0, 6)
+      .map((b) => {
+        if (!b || typeof b.direction !== 'string' || !Object.hasOwn(directions, b.direction))
+          return '<p>' + empty + '</p>'
+        const reason =
+          b.reason === 'target'
+            ? '目标不可用'
+            : b.reason === 'coverage'
+              ? '两段覆盖均需达到 90%'
+              : b.reason === 'zero_base'
+                ? '前一小时均速为零'
+                : '数据不足'
+        const result =
+          !b.reason &&
+          [b.previousSeconds, b.currentSeconds].every(
+            (s) => Number.isInteger(s) && s >= 3240 && s <= 3600
+          ) &&
+          Number.isFinite(b.previousRate) &&
+          b.previousRate > 0 &&
+          Number.isFinite(b.currentRate) &&
+          b.currentRate >= 0 &&
+          Number.isFinite(b.changePct) &&
+          b.changePct >= -100
+            ? '实际增幅 ' + Number(b.changePct.toFixed(2)) + '%'
+            : '无法评估，' + reason
+        return (
+          '<p>' +
+          directions[b.direction] +
+          ' · ' +
+          result +
+          '<br>最近一小时均速 ' +
+          hour(b.currentRate, b.currentSeconds) +
+          '<br>前一小时均速 ' +
+          hour(b.previousRate, b.previousSeconds) +
+          '</p>'
+        )
+      })
+      .join('') +
+    '</div>'
+  )
+}
+
 export async function mount(root, ctx) {
   root.innerHTML =
     '<section class="al-page"><h2>告警中心</h2><div class="al-status" aria-live="polite">正在读取状态…</div><div class="al-config"></div><div class="al-log"></div></section>'
@@ -376,7 +452,15 @@ export async function mount(root, ctx) {
         (entries
           .map(([id, v]) => {
             const muted = v.mute > ctx.now
-            return `<div class="al-row"><span>${ctx.privacy ? '规则' : esc(n.get(id) || id)} · ${v.active ? (v.ack ? '已确认' : '告警中') : v.hits ? '持续观察' : '未触发'}${muted ? ' · 静默至 ' + stamp(v.mute) : ''}</span>${saved && ctx.writable && !ctx.privacy ? '<div class="al-actions">' + (v.active && !v.ack && typeof v.incidentRef === 'string' && v.incidentRef ? action('ack', '确认', id, v.incidentRef) : '') + action(muted ? 'unmute' : 'mute', muted ? '解除静默' : '静默 1 小时', id) + '</div>' : ''}</div>`
+            return `<div class="al-row"><span>${ctx.privacy ? '规则' : esc(n.get(id) || id)} · ${v.active ? (v.ack ? '已确认' : '告警中') : v.hits ? '持续观察' : '未触发'}${muted ? ' · 静默至 ' + stamp(v.mute) : ''}</span>${saved && ctx.writable && !ctx.privacy ? '<div class="al-actions">' + (v.active && !v.ack && typeof v.incidentRef === 'string' && v.incidentRef ? action('ack', '确认', id, v.incidentRef) : '') + action(muted ? 'unmute' : 'mute', muted ? '解除静默' : '静默 1 小时', id) + '</div>' : ''}${
+              ctx.privacy
+                ? ''
+                : baselineText(
+                    v,
+                    saved?.rules?.find((q) => q.id === id),
+                    ctx.bits
+                  )
+            }</div>`
           })
           .join('') || '暂无启用的规则')
       log.innerHTML =
@@ -515,7 +599,7 @@ export async function mount(root, ctx) {
         problem = '仅使用网络质量或系统指标时，目标须填 wan'
       for (const c of q.conditions) {
         if (
-          ['device.new', 'wan.ip'].includes(c.metric) &&
+          isEvent(c.metric) &&
           (q.target !== 'wan' || q.count !== 1 || q.duration || q.conditions.length !== 1)
         )
           problem = '事件需单独设置，目标为 wan，连续 1 次，持续 0 秒'

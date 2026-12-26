@@ -52,13 +52,74 @@ test('alerts preserves edits and masks, revokes access immediately and uses rout
             return data
           },
           read: async (k) =>
-            k.endsWith('history') ? { alerts: [] } : { active: 0, states: { r: { mute: now + 3600 } } },
+            k.endsWith('history')
+              ? { alerts: [] }
+              : {
+                  active: 0,
+                  states: {
+                    r: {
+                      mute: now + 3600,
+                      seen: now,
+                      baselines: [
+                        {
+                          direction: 'down',
+                          previousSeconds: 3240,
+                          currentSeconds: 3600,
+                          previousRate: 2,
+                          currentRate: 2.3,
+                          changePct: 15
+                        },
+                        {
+                          direction: 'up',
+                          previousSeconds: 3600,
+                          currentSeconds: 3100,
+                          previousRate: 50,
+                          currentRate: 20,
+                          reason: 'coverage'
+                        },
+                        {
+                          direction: 'total',
+                          previousSeconds: 3600,
+                          currentSeconds: 3600,
+                          previousRate: 0,
+                          currentRate: 25,
+                          reason: 'zero_base'
+                        },
+                        { direction: 'up', previousSeconds: 0, currentSeconds: 0, reason: 'target' },
+                        { direction: '<img src=x>', reason: '<img src=x>' }
+                      ]
+                    }
+                  }
+                },
           toast: () => {},
           refresh: (f) => (window.refresh = f)
         }
         await alerts.mount(document.querySelector('main'), ctx)
       })
       assert.equal(await page.locator('.al-status button').getAttribute('data-action'), 'unmute')
+      const evidence = page.locator('.al-baseline')
+      const text = await evidence.innerText()
+      for (const part of [
+        '最近评估',
+        '下行 · 实际增幅 15%',
+        '最近一小时均速 2.3 B/s · 覆盖 100%',
+        '前一小时均速 2 B/s · 覆盖 90%',
+        '两段覆盖均需达到 90%',
+        '前一小时均速为零',
+        '目标不可用',
+        '均速 — · 覆盖 0%'
+      ])
+        assert.ok(text.includes(part), text)
+      assert.equal(await evidence.locator('img').count(), 0)
+      await page.addScriptTag({ path: require.resolve('axe-core/axe.min.js') })
+      const baselineViolations = await page.evaluate(async () =>
+        (
+          await axe.run(document.querySelector('.al-baseline'), {
+            runOnly: { type: 'tag', values: ['wcag2a', 'wcag2aa', 'wcag21aa'] }
+          })
+        ).violations.map((v) => v.id)
+      )
+      assert.deepEqual(baselineViolations, [])
       await page.locator('.al-channel summary').first().click()
       const from = page.locator('[name=from]')
       await from.fill('changed@example.invalid')
@@ -91,6 +152,7 @@ test('alerts preserves edits and masks, revokes access immediately and uses rout
           [writable, privacy]
         )
         assert.ok(hidden)
+        if (privacy) assert.equal(await evidence.count(), 0)
         assert.equal(await page.locator('button,[name=from]').count(), 0)
         await page.evaluate(() => {
           ctx.privacy = false
@@ -254,7 +316,11 @@ test('rule editor exposes thresholds, enforces event constraints and preserves e
         assert.ok(summary.includes(part), summary)
       await row.locator('summary').click()
       const metric = row.locator('[name=metric]').first()
-      assert.equal(await metric.locator('option').count(), 16)
+      assert.equal(await metric.locator('option').count(), 18)
+      assert.match(await metric.locator('[value="quality.redials"]').textContent(), /接口.*估计/)
+      assert.match(await metric.locator('[value="quality.pppoeRedials"]').textContent(), /PPPoE.*确认/)
+      assert.match(await metric.locator('[value="quality.publicIPChanged"]').textContent(), /公网.*确认/)
+      assert.match(await metric.locator('[value="wan.ip"]').textContent(), /接口/)
       const controls = await row.evaluate((node) => {
         const select = node.querySelector('[name=metric]')
         const result = {}
@@ -278,6 +344,7 @@ test('rule editor exposes thresholds, enforces event constraints and preserves e
             'quality.rtt',
             'quality.jitter',
             'quality.redials',
+            'quality.pppoeRedials',
             'quality.lossPct',
             'system.storagePct'
           ].includes(key)
@@ -292,6 +359,7 @@ test('rule editor exposes thresholds, enforces event constraints and preserves e
       await row.locator('[name=threshold]').fill('1.5')
       await row.locator('[data-action=addCondition]').click()
       assert.ok(await metric.locator('[value="wan.ip"]').isDisabled())
+      assert.ok(await metric.locator('[value="quality.publicIPChanged"]').isDisabled())
       await row.locator('[data-action=removeCondition]').last().click()
       assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 320)
       await page.addScriptTag({ path: require.resolve('axe-core/axe.min.js') })
@@ -344,6 +412,22 @@ test('rule editor exposes thresholds, enforces event constraints and preserves e
         [q.target, q.count, q.duration, q.conditions],
         ['wan', 1, 0, [{ metric: 'wan.ip', threshold: 1 }]]
       )
+      await row.locator('summary').click()
+      await metric.selectOption('quality.publicIPChanged')
+      assert.ok(await row.locator('[data-action=addCondition]').isDisabled())
+      await page.locator('.al-save').click()
+      const pulse = await page.evaluate(() => saved.rules[0])
+      assert.deepEqual(
+        [pulse.target, pulse.count, pulse.duration, pulse.conditions],
+        ['wan', 1, 0, [{ metric: 'quality.publicIPChanged', threshold: 1 }]]
+      )
+      await row.locator('summary').click()
+      await metric.selectOption('quality.pppoeRedials')
+      await row.locator('[name=threshold]').fill('3')
+      await page.locator('.al-save').click()
+      assert.deepEqual(await page.evaluate(() => saved.rules[0].conditions), [
+        { metric: 'quality.pppoeRedials', threshold: 3 }
+      ])
       await page.close()
     }
   } finally {

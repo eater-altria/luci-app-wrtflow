@@ -97,7 +97,7 @@ func validateAlerts(raw json.RawMessage) (any, error) {
 				}
 				q.slow = q.slow || v.Metric != "rate"
 				continue
-			case "device.new", "wan.ip":
+			case "device.new", "wan.ip", "quality.publicIPChanged":
 				if q.Target != "wan" || len(q.Conditions) != 1 || q.Duration != 0 || q.Count != 1 || v.Threshold != 1 {
 					return nil, errInvalid
 				}
@@ -114,7 +114,7 @@ func validateAlerts(raw json.RawMessage) (any, error) {
 				if v.Threshold > 100 {
 					return nil, errInvalid
 				}
-			case "quality.redials", "quality.rtt", "quality.jitter":
+			case "quality.redials", "quality.pppoeRedials", "quality.rtt", "quality.jitter":
 			default:
 				return nil, errInvalid
 			}
@@ -138,17 +138,19 @@ func (c alertCondition) global() bool {
 func alertLevel(v string) bool { return v == "warning" || v == "info" || v == "critical" }
 
 type alertState struct {
-	IncidentRef string        `json:"incidentRef,omitempty"`
-	Receipt     *alertReceipt `json:"receipt,omitempty"`
-	Active      bool          `json:"active"`
-	Ack         bool          `json:"ack"`
-	Since       int64         `json:"since"`
-	Hits        int           `json:"hits"`
-	Last        int64         `json:"last"`
-	Mute        int64         `json:"mute"`
-	Seen        int64         `json:"seen"`
-	SampleEnd   int64         `json:"sampleEnd,omitempty"`
-	Opened      bool          `json:"opened,omitempty"`
+	// Only exposed by status. The observation belongs to this runtime.
+	Baselines   []alertBaseline `json:"baselines,omitempty"`
+	IncidentRef string          `json:"incidentRef,omitempty"`
+	Receipt     *alertReceipt   `json:"receipt,omitempty"`
+	Active      bool            `json:"active"`
+	Ack         bool            `json:"ack"`
+	Since       int64           `json:"since"`
+	Hits        int             `json:"hits"`
+	Last        int64           `json:"last"`
+	Mute        int64           `json:"mute"`
+	Seen        int64           `json:"seen"`
+	SampleEnd   int64           `json:"sampleEnd,omitempty"`
+	Opened      bool            `json:"opened,omitempty"`
 }
 type alertEntry struct {
 	outcome    *alertOutcome
@@ -307,6 +309,11 @@ func (a *alertEngine) copyState(history bool) alertSnapshot {
 	v.Channels = maps.Clone(a.Channels)
 	v.States = map[string]alertState{}
 	for k, s := range a.States {
+		if history {
+			s.Baselines = nil
+		} else {
+			s.Baselines = slices.Clone(s.Baselines)
+		}
 		if s.Receipt != nil {
 			if history {
 				s.Receipt = &alertReceipt{Delivered: slices.Clone(s.Receipt.Delivered)}
@@ -375,6 +382,7 @@ func (a *alertEngine) restore(raw json.RawMessage) error {
 	}
 	v.Active = 0
 	for id, s := range v.States {
+		s.Baselines = nil
 		if s.Receipt != nil {
 			if !s.Opened || len(s.Receipt.Delivered) > 6 {
 				return errInvalid
@@ -560,7 +568,13 @@ func (a *alertEngine) record(r *Runtime, q alertRule, key string, t int64, s *al
 	r.Emit("alert."+kind, target, msg, q.Level)
 }
 func (a *alertEngine) event(r *Runtime, e Event) {
-	if e.Kind != "device.new" && e.Kind != "wan.ip" {
+	switch e.Kind {
+	case "quality.publicIPChanged":
+		if !qualityID.MatchString(e.Key) {
+			return
+		}
+	case "device.new", "wan.ip":
+	default:
 		return
 	}
 	a.Lock()
@@ -599,6 +613,9 @@ func (a *alertEngine) event(r *Runtime, e Event) {
 		q.eventID = e.ID
 		if e.Kind == "wan.ip" && validNetwork.MatchString(e.Key) {
 			q.evidence = "接口 " + e.Key
+		} else if e.Kind == "quality.publicIPChanged" {
+			// A probe ID is user-defined. Do not forward it or the measured address.
+			q.evidence = "公网地址已确认变化"
 		}
 		a.record(r, q, key, e.At, &s, false)
 		a.States[q.ID] = s

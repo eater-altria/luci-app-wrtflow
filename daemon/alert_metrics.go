@@ -268,6 +268,53 @@ func alertWeighted(b Bytes, dir string, seconds int64) *big.Int {
 	}
 	return n.Mul(n, big.NewInt(seconds))
 }
+
+// Each deviation condition uses the two bins already aggregated for its
+// target. A missing rate differs from a measured idle hour.
+type alertBaseline struct {
+	Direction       string   `json:"direction"`
+	CurrentSeconds  int64    `json:"currentSeconds"`
+	PreviousSeconds int64    `json:"previousSeconds"`
+	CurrentRate     *float64 `json:"currentRate,omitempty"`
+	PreviousRate    *float64 `json:"previousRate,omitempty"`
+	ChangePct       *float64 `json:"changePct,omitempty"`
+	Reason          string   `json:"reason,omitempty"`
+}
+
+func (b alertBaseline) value() (float64, bool) {
+	if b.ChangePct == nil {
+		return 0, false
+	}
+	return *b.ChangePct, true
+}
+
+func (e *alertEval) deviation(key, dir string) alertBaseline {
+	t := e.t.Unix()
+	v, p := e.bin(key, t-3600, t), e.bin(key, t-7200, t-3600)
+	b := alertBaseline{Direction: dir, CurrentSeconds: v.seconds, PreviousSeconds: p.seconds}
+	if v.seconds > 0 {
+		rate := alertAmount(v.b, dir) / float64(v.seconds)
+		b.CurrentRate = &rate
+	}
+	if p.seconds > 0 {
+		rate := alertAmount(p.b, dir) / float64(p.seconds)
+		b.PreviousRate = &rate
+	}
+	base := alertWeighted(p.b, dir, v.seconds)
+	switch {
+	case v.seconds < 3240 || p.seconds < 3240:
+		b.Reason = "coverage"
+	case base.Sign() == 0:
+		b.Reason = "zero_base"
+	default:
+		delta := alertWeighted(v.b, dir, p.seconds)
+		delta.Sub(delta, base).Mul(delta, big.NewInt(100))
+		pct, _ := new(big.Rat).SetFrac(delta, base).Float64()
+		b.ChangePct = &pct
+	}
+	return b
+}
+
 func (e *alertEval) value(key string, c alertCondition) (float64, bool) {
 	m, ok := e.meters[key]
 	if !ok {
@@ -289,48 +336,62 @@ func (e *alertEval) value(key string, c alertCondition) (float64, bool) {
 		v := e.bin(key, alertStart(e.t, c.Window), t)
 		return alertAmount(v.b, c.Direction), v.seconds > 0
 	case "deviation":
-		v, p := e.bin(key, t-3600, t), e.bin(key, t-7200, t-3600)
-		base := alertWeighted(p.b, c.Direction, v.seconds)
-		if v.seconds < 3240 || p.seconds < 3240 || base.Sign() == 0 {
-			return 0, false
-		}
-		delta := alertWeighted(v.b, c.Direction, p.seconds)
-		delta.Sub(delta, base).Mul(delta, big.NewInt(100))
-		pct, _ := new(big.Rat).SetFrac(delta, base).Float64()
-		return pct, true
+		return e.deviation(key, c.Direction).value()
 	default:
 		v, ok := e.signals[c.Metric]
 		return v, ok && !math.IsNaN(v) && !math.IsInf(v, 0)
 	}
 }
 func (e *alertEval) match(q alertRule) (bool, bool) {
-	yes, known, _ := e.matchEvidence(q)
+	yes, known, _, _ := e.matchEvidence(q)
 	return yes, known
 }
-func (e *alertEval) matchEvidence(q alertRule) (bool, bool, string) {
+func (e *alertEval) matchEvidence(q alertRule) (bool, bool, string, []alertBaseline) {
+	var baselines []alertBaseline
+	missing := false
 	if q.Target != "wan" {
 		m, ok := e.meters[q.Target]
 		if !ok {
 			m = alertMembers(q.Target, e.devices)
 			e.meters[q.Target] = m
 		}
-		if len(m.keys) == 0 {
-			return false, false, ""
-		}
+		missing = len(m.keys) == 0
 	}
+	// Collect every condition even when an earlier AND clause fails.
+	for _, c := range q.Conditions {
+		if c.Metric != "deviation" {
+			continue
+		}
+		b := alertBaseline{Direction: c.Direction, Reason: "target"}
+		if !missing {
+			b = e.deviation(q.Target, c.Direction)
+		}
+		baselines = append(baselines, b)
+	}
+	if missing {
+		return false, false, "", baselines
+	}
+	index := 0
 	known, yes := true, false
 	var local, global, mixed bool
 	for _, c := range q.Conditions {
 		isGlobal := c.global()
 		mixed = mixed || isGlobal
-		v, ok := e.value(q.Target, c)
+		var v float64
+		var ok bool
+		if c.Metric == "deviation" {
+			v, ok = baselines[index].value()
+			index++
+		} else {
+			v, ok = e.value(q.Target, c)
+		}
 		if !ok {
 			known = false
 			continue
 		}
 		if v < c.Threshold {
 			if !q.Any {
-				return false, true, ""
+				return false, true, "", baselines
 			}
 			continue
 		}
@@ -339,7 +400,7 @@ func (e *alertEval) matchEvidence(q alertRule) (bool, bool, string) {
 		local = local || !isGlobal
 	}
 	if !known && (!q.Any || !yes) {
-		return false, false, ""
+		return false, false, "", baselines
 	}
 	evidence := ""
 	if q.Target != "wan" && mixed && yes {
@@ -356,7 +417,7 @@ func (e *alertEval) matchEvidence(q alertRule) (bool, bool, string) {
 			evidence = "仅" + scope + "条件满足"
 		}
 	}
-	return yes, true, evidence
+	return yes, true, evidence, baselines
 }
 func (a *alertEngine) step(r *Runtime, q alertRule, t int64, yes, known bool) {
 	s := a.States[q.ID]
@@ -481,7 +542,7 @@ func (a *alertEngine) evaluateObservation(ctx context.Context, r *Runtime, s Sam
 		e.aggregate(rules)
 	}
 	for _, q := range rules {
-		yes, known, evidence := e.matchEvidence(q)
+		yes, known, evidence, baselines := e.matchEvidence(q)
 		q.evidence = evidence
 		a.Lock()
 		if gen != a.generation || ctx.Err() != nil {
@@ -493,7 +554,10 @@ func (a *alertEngine) evaluateObservation(ctx context.Context, r *Runtime, s Sam
 			a.Unlock()
 			continue
 		}
-		if !slow && s.Valid && s.End > 0 && s.End <= t {
+		if slow {
+			state.Baselines = baselines
+			a.States[q.ID] = state
+		} else if s.Valid && s.End > 0 && s.End <= t {
 			state.SampleEnd = s.End
 			a.States[q.ID] = state
 		}

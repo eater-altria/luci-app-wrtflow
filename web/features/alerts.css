@@ -109,3 +109,16 @@
   cursor: default;
   color: var(--label-2);
 }
+.al-page .al-baseline {
+  flex: 1 0 100%;
+  min-width: 0;
+  box-sizing: border-box;
+  padding: 12px;
+  background: var(--bg-elevated);
+  border-radius: var(--radius-md);
+  font-size: var(--text-subhead);
+  font-variant-numeric: tabular-nums;
+}
+.al-page .al-baseline p {
+  margin: 8px 0 0;
+}
