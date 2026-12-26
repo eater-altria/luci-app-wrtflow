@@ -1,0 +1,107 @@
+.an,
+.an .an-results,
+.an article,
+.an form,
+.an .an-heat {
+  display: grid;
+  gap: 14px;
+  grid-template-columns: minmax(0, 1fr);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.an [hidden],
+.an [role="status"]:empty {
+  display: none;
+}
+.an article,
+.an form {
+  padding: 16px;
+  background: var(--bg-cell);
+  box-shadow: var(--cell-shadow);
+  border-radius: var(--radius-lg);
+}
+.an p,
+.an label,
+.an .an-cards {
+  font-size: var(--text-footnote);
+  color: var(--label-2);
+}
+.an .an-flex {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.an label {
+  display: grid;
+  flex: 1 1 120px;
+  min-width: 0;
+  gap: 4px;
+}
+.an form .an-flex {
+  align-items: end;
+}
+.an :is(button, input, select) {
+  min-height: 44px;
+  min-width: 44px;
+  max-width: 100%;
+  padding: 6px 10px;
+  background: var(--fill-2);
+  font-size: var(--text-subhead);
+  color: var(--label);
+}
+.an button {
+  color: var(--accent-text);
+  white-space: normal;
+}
+.an button[aria-pressed="true"],
+.an .an-action {
+  background: var(--accent-fill);
+  color: white;
+}
+.an .an-cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 180px), 1fr));
+  gap: 8px;
+}
+.an .an-cards div {
+  background: var(--fill-2);
+  padding: 12px;
+  border-radius: var(--radius-md);
+}
+.an .an-cards strong {
+  display: block;
+  font-size: var(--text-title-2);
+  color: var(--label);
+  margin: 4px 0;
+}
+.an .an-list {
+  max-height: 32rem;
+  overflow: auto;
+}
+.an .an-list > div {
+  padding: 10px 0;
+  border-top: 1px solid var(--separator);
+}
+.an .an-list p {
+  margin-top: 5px;
+}
+.an [data-line] {
+  margin-inline-start: auto;
+}
+.an .an-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(60px, 1fr));
+  gap: 4px;
+  max-height: 18rem;
+  overflow: auto;
+}
+.an .an-grid button {
+  padding: 2px;
+  font-size: var(--text-caption-1);
+  color: var(--label);
+  background: color-mix(in srgb, var(--accent) var(--level), var(--bg-elevated));
+}
+.an .an-chart {
+  min-width: 0;
+}
