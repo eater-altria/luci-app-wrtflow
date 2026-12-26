@@ -95,7 +95,7 @@ func (n Network) prefixes() []netip.Prefix {
 // Observe the client-facing edge. Ingress precedes the software flowtable.
 // Egress sees replies after NAT and also includes transparent proxy replies.
 // No fw4 chain, policy, mark, verdict or packet is changed.
-func rulesFor(lan Network) (string, error) {
+func rulesFor(lan Network, relays ...relayMatch) (string, error) {
 	if !lan.Up || !validInterface.MatchString(lan.L3) {
 		return "", errors.New("LAN not ready")
 	}
@@ -127,6 +127,7 @@ func rulesFor(lan Network) (string, error) {
 			}
 			name := dir + suffix
 			fmt.Fprintf(&declarations, "set %s { type ether_addr . %s; flags dynamic,timeout; timeout 30m; size %d; counter; }\n", name, kind, setCapacity)
+			writeRelays(chain, relays, family, name, key, other)
 			// Separate return rules allow overlapping delegated IPv6 prefixes.
 			for _, cidr := range append(skip, local...) {
 				fmt.Fprintf(chain, "%s %s %s return\n", family, other, cidr)
@@ -265,11 +266,11 @@ func (m *Meter) clear() {
 	m.prev = nil
 }
 
-func (m *Meter) sample(lan Network, now int64) (map[Pair]Bytes, map[Pair]int64, string) {
+func (m *Meter) sample(lan Network, now int64, relays []relayMatch) (map[Pair]Bytes, map[Pair]int64, string) {
 	if now < m.retry {
 		return nil, nil, "unavailable"
 	}
-	spec, err := rulesFor(lan)
+	spec, err := rulesFor(lan, relays...)
 	if err != nil {
 		m.clear()
 		return nil, nil, "lan"

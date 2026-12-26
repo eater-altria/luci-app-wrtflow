@@ -4,5 +4,10 @@
     "read": {
       "uci": ["wrtflow"]
     }
+  },
+  "luci-app-wrtflow-config": {
+    "description": "配置 WRTFlow 转发流量计量",
+    "read": { "uci": ["wrtflow"] },
+    "write": { "uci": ["wrtflow"] }
   }
 }

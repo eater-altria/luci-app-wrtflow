@@ -231,6 +231,7 @@ export function summary(s, d) {
       }[d.storeError]
     )
   if (d.limited) warnings.push('达到采集容量上限，历史记录可能不完整')
+  if (d.ignoredRelays) warnings.push(d.ignoredRelays + ' 条转发计量规则未生效')
   if (d.last && d.now - d.last > 20) warnings.push('采样已中断，请检查采集服务')
   $('notice').hidden = !warnings.length
   $('notice').innerHTML = warnings.length
@@ -477,6 +478,26 @@ export function table(s, d) {
   $('sort').value = s.sort
 }
 
+export function relaySummary(d) {
+  const rules = d?.relays || []
+  const info = rules.length
+    ? '以下服务与路由器之间的流量已计入终端统计。' +
+      '<br>' +
+      rules.map(esc).join('<br>') +
+      '<br>路由器直接访问这些服务也会计入。'
+    : '默认不统计路由器与内网服务之间的流量。'
+  const warning = d?.ignoredRelays
+    ? '<br>' +
+      esc(String(d.ignoredRelays)) +
+      ' 条规则未生效。请检查内网地址、协议和端口，最多启用 32 条不同的规则。'
+    : ''
+  return (
+    info +
+    warning +
+    '<br><a class="text-button" href="/cgi-bin/luci/admin/status/wrtflow/settings">设置转发计量</a>'
+  )
+}
+
 export function help(d) {
   const summary = d?.first
     ? '首条记录 ' +
@@ -500,8 +521,9 @@ export function help(d) {
       '终端统计',
       '按 MAC 地址统计经过 ' +
         esc(d?.lan || '局域网接口') +
-        '、与本地网段以外通信的单播流量。局域网内部互传、访问路由器本机的流量不计入终端占比。代理、协议开销和硬件卸载都可能造成差异。'
+        '、与本地网段以外通信的单播流量。默认排除局域网互传。代理、协议开销和硬件卸载都可能造成差异。'
     ],
+    ['转发计量', relaySummary(d)],
     [
       '曲线和时段',
       '实时显示最近 10 分钟。每 5 秒采样，所选时段内的下载和上传相加得到总流量。曲线可切换为分时流量，点速率单位可切换字节和比特。时间采用浏览器时区，1 MB 为 1,000,000 字节。'

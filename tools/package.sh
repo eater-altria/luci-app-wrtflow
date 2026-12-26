@@ -6,7 +6,7 @@ cd "$(dirname "$0")/.."
 apktool="${APK_TOOL:-apk}"
 name=luci-app-wrtflow
 arch="${ARCH:-aarch64_generic}"
-version="${VERSION:-1.0.1-r1}"
+version="${VERSION:-1.1.0-r3}"
 umask 022
 if [ ! -f build/arch ] || [ "$(cat build/arch)" != "$arch" ]; then
   echo "Run ARCH=$arch sh tools/build.sh before packaging this target." >&2

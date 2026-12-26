@@ -1,5 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import {
   csv,
   esc,
@@ -14,6 +15,30 @@ import {
 } from '../web/lib.js'
 import { plotModel, smooth } from '../web/chart.js'
 import { fixture } from '../tools/preview.mjs'
+import { relaySummary } from '../web/panels.js'
+
+test('sessions created before the upgrade can open settings without acquiring write access', () => {
+  const config = (file) =>
+    JSON.parse(readFileSync(new URL('../package/root/usr/share/' + file, import.meta.url), 'utf8'))
+  const menu = config('luci/menu.d/luci-app-wrtflow.json')
+  const acl = config('rpcd/acl.d/luci-app-wrtflow.json')
+  const dashboard = 'admin/status/wrtflow'
+  assert.deepEqual(menu[dashboard + '/settings'].depends.acl, menu[dashboard].depends.acl)
+  assert.deepEqual(menu[dashboard].depends.acl, ['luci-app-wrtflow'])
+  assert.deepEqual(acl['luci-app-wrtflow'].read.uci, ['wrtflow'])
+  assert.equal(acl['luci-app-wrtflow'].write, undefined)
+  assert.deepEqual(acl['luci-app-wrtflow-config'].write, { uci: ['wrtflow'] })
+})
+
+test('relay summary links settings and separates active and skipped entries', () => {
+  const empty = relaySummary({})
+  assert.match(empty, /默认不统计/)
+  assert.match(empty, /href="\/cgi-bin\/luci\/admin\/status\/wrtflow\/settings"/)
+  const active = relaySummary({ relays: ['TCP 192.168.3.2:443', '<bad>'], ignoredRelays: 2 })
+  assert.match(active, /TCP 192.168.3.2:443/)
+  assert.match(active, /2 条规则未生效/)
+  assert.ok(!active.includes('<bad>'))
+})
 
 test('units distinguish bits, bytes, rates and zero', () => {
   assert.equal(format(1234000), '1.23 MB')

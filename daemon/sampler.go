@@ -157,6 +157,7 @@ type Sampler struct {
 	lan, wan                     Network
 	links                        map[string]Link
 	meter                        Meter
+	relays                       relayConfig
 	hints                        map[string]Host
 	nextNetwork, nextHints, prev int64
 	offload                      bool
@@ -167,6 +168,8 @@ type Observation struct {
 	Frame
 	Entities              map[string]Entity
 	LAN, WAN, DeviceError string
+	Relays                []string
+	IgnoredRelays         int
 	Offload               bool
 }
 
@@ -219,7 +222,14 @@ func (s *Sampler) observe(now int64) (Observation, error) {
 	s.wasWAN = o.WAN
 	s.prev = now
 	s.links = links
-	deltas, fresh, status := s.meter.sample(s.lan, now)
+	relays, ignored := s.relays.resolve(s.lan)
+	o.IgnoredRelays = ignored
+	deltas, fresh, status := s.meter.sample(s.lan, now, relays)
+	if status != "unavailable" && status != "lan" {
+		for _, m := range relays {
+			o.Relays = append(o.Relays, strings.ToUpper(m.proto)+" "+m.addr.String())
+		}
+	}
 	o.DeviceError = status
 	o.Clients = deltas != nil
 	if deltas != nil {

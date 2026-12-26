@@ -9,6 +9,10 @@
     },
     "depends": { "acl": ["luci-app-wrtflow"] }
   },
+  "admin/status/wrtflow/settings": {
+    "action": { "type": "view", "path": "wrtflow/settings" },
+    "depends": { "acl": ["luci-app-wrtflow"] }
+  },
   "admin/status/wrtflow/data": {
     "action": {
       "type": "function",

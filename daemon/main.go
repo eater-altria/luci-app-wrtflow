@@ -84,6 +84,8 @@ func serve(args []string) error {
 	dir := flags.String("history", "/usr/lib/wrtflow", "private history directory")
 	days := flags.Int("days", 90, "retention days")
 	limit := flags.Int("limit", 16, "disk limit MiB")
+	var relays relayConfig
+	flags.Func("relay", "router relay backend: protocol,IP,port (repeatable)", relays.add)
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
@@ -122,7 +124,7 @@ func serve(args []string) error {
 	}
 	defer listener.Close()
 	go s.accept(listener)
-	collector := &Sampler{lanName: *lan, wanName: *wan}
+	collector := &Sampler{lanName: *lan, wanName: *wan, relays: relays}
 	defer collector.meter.clear()
 	lastFlush := now / quarter
 	lastDay := now/day - 1
@@ -139,6 +141,8 @@ func serve(args []string) error {
 			s.status.WAN = o.WAN
 			s.status.Offload = o.Offload
 			s.status.DeviceError = o.DeviceError
+			s.status.Relays = o.Relays
+			s.status.IgnoredRelays = o.IgnoredRelays
 			s.Unlock()
 			if o.DeviceError != lastError && o.DeviceError != "" && o.DeviceError != "starting" {
 				log.Printf("client meter: %s", o.DeviceError)

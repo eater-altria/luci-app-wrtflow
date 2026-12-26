@@ -255,17 +255,19 @@ type Row struct {
 	Recent Bytes `json:"recent"`
 }
 type Status struct {
-	Router      string `json:"router"`
-	WAN         string `json:"wan"`
-	LAN         string `json:"lan"`
-	DeviceError string `json:"deviceError,omitempty"`
-	StoreError  string `json:"storeError,omitempty"`
-	Offload     bool   `json:"hardwareOffload,omitempty"`
-	Saved       int64  `json:"saved"`
-	DiskBytes   int64  `json:"diskBytes"`
-	DiskLimit   int64  `json:"diskLimit"`
-	MemoryLimit bool   `json:"limited,omitempty"`
-	Days        int    `json:"days"`
+	Router        string   `json:"router"`
+	WAN           string   `json:"wan"`
+	LAN           string   `json:"lan"`
+	DeviceError   string   `json:"deviceError,omitempty"`
+	Relays        []string `json:"relays,omitempty"`
+	IgnoredRelays int      `json:"ignoredRelays,omitempty"`
+	StoreError    string   `json:"storeError,omitempty"`
+	Offload       bool     `json:"hardwareOffload,omitempty"`
+	Saved         int64    `json:"saved"`
+	DiskBytes     int64    `json:"diskBytes"`
+	DiskLimit     int64    `json:"diskLimit"`
+	MemoryLimit   bool     `json:"limited,omitempty"`
+	Days          int      `json:"days"`
 }
 type Result struct {
 	Status

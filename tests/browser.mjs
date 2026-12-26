@@ -159,6 +159,10 @@ try {
       await page.tap('#dates [data-action=close]')
       await page.tap('.mobile-info')
       assert.ok(await page.isVisible('#about'))
+      assert.equal(
+        await page.locator('#help a').getAttribute('href'),
+        '/cgi-bin/luci/admin/status/wrtflow/settings'
+      )
       await page.tap('#about .primary')
     }
     await page.close()
