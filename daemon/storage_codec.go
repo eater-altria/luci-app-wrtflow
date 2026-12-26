@@ -164,41 +164,41 @@ func decodeArchive(in io.Reader, a *storedArchive) error {
 // Older readers may reject a new field even before reaching version.
 // Probe only on decode failure or before destructive disposal. Do not
 // materialize unknown arrays or interpret nested version keys.
-func archiveVersion(in io.Reader) error {
+func archiveVersion(in io.Reader) (int, error) {
 	gz, err := gzip.NewReader(in)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	defer gz.Close()
 	dec := json.NewDecoder(io.LimitReader(gz, 16*MiB))
 	dec.UseNumber()
 	tok, err := dec.Token()
 	if err != nil {
-		return err
+		return 0, err
 	}
 	if tok != json.Delim('{') {
-		return invalidBackup
+		return 0, invalidBackup
 	}
 	for dec.More() {
 		key, e := dec.Token()
 		if e != nil {
-			return e
+			return 0, e
 		}
 		if key == "version" {
 			var v int
 			if e = dec.Decode(&v); e != nil {
-				return e
+				return 0, e
 			}
 			if v > 2 {
-				return errUnknownVersion
+				return v, errUnknownVersion
 			}
-			return nil
+			return v, nil
 		}
 		depth := 0
 		for {
 			tok, e = dec.Token()
 			if e != nil {
-				return e
+				return 0, e
 			}
 			switch tok {
 			case json.Delim('{'), json.Delim('['):
@@ -211,5 +211,5 @@ func archiveVersion(in io.Reader) error {
 			}
 		}
 	}
-	return invalidBackup
+	return 0, invalidBackup
 }

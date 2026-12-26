@@ -177,8 +177,15 @@ func readArchive(f segment) (a storedArchive, err error) {
 			if _, e := file.Seek(0, io.SeekStart); e != nil {
 				return a, e
 			}
-			if errors.Is(archiveVersion(reader), errUnknownVersion) {
+			// A malformed earlier field can hide the top-level version
+			// from strict decoding. Retain the migration hint only; the
+			// original error still invalidates every row in this file.
+			version, probeErr := archiveVersion(reader)
+			if errors.Is(probeErr, errUnknownVersion) {
 				return a, errUnknownVersion
+			}
+			if probeErr == nil && (version == 1 || version == 2) {
+				a.Version = version
 			}
 		}
 		return a, err
@@ -744,7 +751,7 @@ func (s *Store) discard(files []segment, cut int64, quota bool) ([]segment, erro
 		if err != nil {
 			return nil, err
 		}
-		err = archiveVersion(in)
+		_, err = archiveVersion(in)
 		in.Close()
 		if err != nil {
 			if errors.Is(err, errUnknownVersion) {
