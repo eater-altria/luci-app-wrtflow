@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdir, readFile, writeFile } from 'node:fs/promises'
+import { copyFile, mkdir, readFile, readdir, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { chromium } from 'playwright-core'
 import { livePreview, buildFixture } from '../tools/preview-live.mjs'
@@ -246,11 +246,81 @@ async function empty(server, page) {
   pass('zero devices, all empty and read-only views at 320px')
 }
 
+async function backups(server, page) {
+  const alpha = join(server.dir, 'alpha', 'wrtflow')
+  const beta = join(server.dir, 'beta', 'wrtflow')
+  await mkdir(beta, { recursive: true })
+  const manage = async (tab, op) => {
+    const [res] = await Promise.all([
+      tab.waitForResponse(method('storage.' + op)),
+      tab.click(op === 'backup' ? '[data-op=backup]' : '[data-confirm]')
+    ])
+    const result = await res.json()
+    assert.ok(result.data?.accepted && result.data.jobId, JSON.stringify(result))
+    await tab.waitForFunction(() =>
+      /已完成|失败|未确认/.test(document.querySelector('[data-feedback]').innerText)
+    )
+    assert.match(await tab.innerText('[data-feedback]'), /已完成/)
+  }
+  const selectDir = async (tab, dir) => {
+    await tab.fill('[name=backupDir]', dir)
+    const [res] = await Promise.all([
+      tab.waitForResponse(method('config.set')),
+      tab.click('[data-config=storage] [type=submit]')
+    ])
+    assert.equal((await res.json()).data?.config?.backupDir, dir)
+    await tab.waitForSelector('[data-op=backup]:enabled')
+  }
+  const b = await page('settings')
+  await selectDir(b, alpha)
+  await manage(b, 'backup')
+  const names = (dir) => readdir(dir).then((files) => files.filter((f) => f.endsWith('.wfb')))
+  const originals = await names(alpha)
+  assert.equal(originals.length, 1)
+  const file = originals[0]
+  await copyFile(join(alpha, file), join(beta, file))
+  const a = await page('settings')
+  await a.waitForSelector('[data-op=delete]:enabled')
+  assert.equal(await a.inputValue('[name=backupDir]'), alpha)
+  await selectDir(b, beta)
+  await waitText(a, '[data-selection]', '其他会话')
+  assert.equal(await a.inputValue('[name=backupDir]'), alpha)
+  for (const op of ['backup', 'restore', 'delete', 'maintain'])
+    assert.ok(await a.isDisabled('[data-op=' + op + ']'))
+  await a.click('[data-refresh]')
+  await a.waitForSelector('[data-backups]:enabled')
+  assert.equal(await a.inputValue('[name=backupDir]'), beta)
+  assert.ok(await a.isDisabled('[data-op=delete]'))
+  assert.deepEqual(await names(alpha), originals)
+  assert.deepEqual(await names(beta), originals)
+  pass('a second management session cannot silently retarget a selected backup')
+  for (const op of ['restore', 'delete']) {
+    await a.waitForSelector('[data-backups]:enabled')
+    const index = await a
+      .locator('[data-backups] option')
+      .evaluateAll((all, f) => all.findIndex((el) => el.textContent.includes('manual/' + f)), file)
+    assert.ok(index >= 0)
+    await a.selectOption('[data-backups]', { index })
+    await a.click('[data-op=' + op + ']')
+    assert.ok((await a.innerText('[data-choice]')).includes(join(beta, file)))
+    await manage(a, op)
+  }
+  assert.deepEqual(await names(alpha), originals)
+  assert.deepEqual(await names(beta), [])
+  assert.ok((await names(join(server.dir, 'wrtflow'))).length > 0, 'restore saves the previous history')
+  await a.click('[data-op=maintain]')
+  await manage(a, 'maintain')
+  await a.close()
+  await b.close()
+  pass('real backup, verified restore, rollback snapshot, delete and retention jobs')
+}
+
 try {
   await scenario(10, true, async (...args) => {
     await devices(...args)
     await recover(...args)
   })
+  await scenario(2, true, backups)
   await scenario(0, false, empty)
   assert.deepEqual(errors, [])
 } finally {

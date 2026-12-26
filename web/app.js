@@ -224,6 +224,7 @@ async function load(interactive = true, rangeChanged = false) {
     )
     if (request === controller) {
       $('skeleton').hidden = true
+      container.setAttribute('aria-busy', 'false')
       controller = null
       syncState()
       schedule()
