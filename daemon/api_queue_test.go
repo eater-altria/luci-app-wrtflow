@@ -1,9 +1,12 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -91,5 +94,99 @@ func TestDashboardReadBurst(t *testing.T) {
 				t.Fatal("reader slot leaked", result)
 			}
 		})
+	}
+}
+
+func TestEventsReadBudget(t *testing.T) {
+	a, _ := isolatedService(t)
+	a.r.mu.Lock()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancel()
+	done := make(chan string, 1)
+	go func() {
+		done <- string(a.api.response(ctx, []byte(`{"version":1,"method":"events.list","args":{"wait":0}}`), false))
+	}()
+	time.Sleep(180 * time.Millisecond)
+	if len(done) == 0 {
+		t.Error("events.list still blocked after deadline")
+	}
+	a.r.mu.Unlock()
+	if got := <-done; !strings.Contains(got, "timeout") {
+		t.Error(got)
+	}
+}
+func TestReadersObserveProfileIncrease(t *testing.T) {
+	a, _ := isolatedService(t)
+	g := a.api
+	profile := func(name string) {
+		out := g.response(context.Background(), []byte(fmt.Sprintf(`{"version":1,"method":"config.set","args":{"module":"system","config":{"profile":%q}}}`, name)), true)
+		if !bytes.Contains(out, []byte(`"data"`)) {
+			t.Fatal(string(out))
+		}
+	}
+	profile("lite")
+	for i := 0; i < 2; i++ {
+		if !g.enterRead(context.Background()) {
+			t.Fatal()
+		}
+		defer g.leaveRead()
+	}
+	old := make(chan bool, 1)
+	start := time.Now()
+	go func() { old <- g.enterRead(context.Background()) }()
+	deadline := time.Now().Add(time.Second)
+	for {
+		if time.Now().After(deadline) {
+			t.Fatal("queue not reached")
+		}
+		g.readMu.Lock()
+		queued := g.readable != nil
+		g.readMu.Unlock()
+		if queued {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	profile("standard")
+	fresh := g.enterRead(context.Background())
+	if fresh {
+		defer g.leaveRead()
+	}
+	admitted := <-old
+	if admitted {
+		defer g.leaveRead()
+	}
+	if !admitted || !fresh {
+		t.Error("older waiter missed capacity increase")
+	}
+	t.Log("limit", g.readerLimit(), "fresh", fresh, "queued", admitted, "elapsed", time.Since(start))
+}
+func TestEventsWakeCancellation(t *testing.T) {
+	a, _ := isolatedService(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	args := []byte(fmt.Sprintf(`{"wait":3,"after":%d}`, a.r.seq))
+	go func() { _, e := a.api.events(ctx, args); done <- e }()
+	deadline := time.Now().Add(time.Second)
+	for len(a.api.stream) == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("stream not occupied")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	a.r.mu.Lock()
+	close(a.r.changed)
+	a.r.changed = make(chan struct{})
+	time.Sleep(30 * time.Millisecond)
+	cancel()
+	time.Sleep(120 * time.Millisecond)
+	if len(a.api.stream) != 0 {
+		t.Error("cancelled event waiter retained stream slot")
+	}
+	t.Log("after cancel stream", len(a.api.stream), "returned", len(done))
+	a.r.mu.Unlock()
+	if err := <-done; err != context.Canceled {
+		t.Fatal(err)
 	}
 }

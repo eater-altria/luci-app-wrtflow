@@ -71,10 +71,15 @@ func (g *gateway) events(ctx context.Context, args json.RawMessage) (any, error)
 		return nil, errInvalid
 	}
 	r := g.r
-	r.mu.RLock()
+	if err := acquireUntil(ctx, r.mu.TryRLock); err != nil {
+		return nil, err
+	}
 	ch := r.changed
 	current := r.seq
 	r.mu.RUnlock()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if q.Wait > 0 && current == q.After {
 		select {
 		case g.stream <- struct{}{}:
@@ -89,8 +94,13 @@ func (g *gateway) events(ctx context.Context, args json.RawMessage) (any, error)
 			return nil, errors.New("busy")
 		}
 	}
-	r.mu.RLock()
+	if err := acquireUntil(ctx, r.mu.TryRLock); err != nil {
+		return nil, err
+	}
 	defer r.mu.RUnlock()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	events := make([]Event, 0)
 	reset := q.After > r.seq || q.After > 0 && (q.After <= r.bootCursor || len(r.events) > 0 && r.events[0].ID > q.After+1)
 	for _, e := range r.events {
@@ -128,7 +138,15 @@ func (g *gateway) call(ctx context.Context, q apiRequest, write bool) (any, erro
 		if write != (q.Method == "config.set") {
 			return nil, errors.New("forbidden")
 		}
-		return g.config.handleContext(ctx, write, q.Args)
+		out, err := g.config.handleContext(ctx, write, q.Args)
+		if write && err == nil {
+			// A profile change may increase the limit while every existing
+			// reader is still busy. Wake queued requests to recheck it.
+			g.readMu.Lock()
+			g.wakeReaders()
+			g.readMu.Unlock()
+		}
+		return out, err
 	case "events.list":
 		if write {
 			return nil, errMethod
@@ -325,11 +343,15 @@ func (g *gateway) enterRead(ctx context.Context) bool {
 func (g *gateway) leaveRead() {
 	g.readMu.Lock()
 	g.readers--
+	g.wakeReaders()
+	g.readMu.Unlock()
+}
+
+func (g *gateway) wakeReaders() {
 	if g.readable != nil {
 		close(g.readable)
 		g.readable = nil
 	}
-	g.readMu.Unlock()
 }
 
 func (g *gateway) reply(c net.Conn, write bool) {
