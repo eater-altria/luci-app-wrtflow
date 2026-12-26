@@ -7,7 +7,11 @@ import { chromium } from 'playwright-core'
 test('settings in an offline browser', async (t) => {
   const source = (
     await build({
-      entryPoints: ['web/features/settings.js'],
+      stdin: {
+        contents:
+          "export { mount } from './web/features/settings.js'; export { connect } from './web/api.js'",
+        resolveDir: process.cwd()
+      },
       bundle: true,
       globalName: 'settings',
       write: false
@@ -69,8 +73,8 @@ test('settings in an offline browser', async (t) => {
       lastResult: 'ok',
       lastAt: 100,
       backups: [
-        { name: 'private/a.wfb', at: 101, kind: 'manual', bytes: 500 },
-        { name: 'local/b.wfb', at: 99, kind: 'local', bytes: 450 }
+        { name: 'private/a.wfb', ref: 'a1', at: 101, kind: 'manual', bytes: 500 },
+        { name: 'local/b.wfb', ref: 'b1', at: 99, kind: 'local', bytes: 450 }
       ]
     }
     window.writes = []
@@ -93,7 +97,9 @@ test('settings in an offline browser', async (t) => {
       },
       write: async (op, args) => {
         writes.push([op, args])
-        return { accepted: true }
+        const jobId = 'job-' + writes.length
+        disk.jobs = [{ jobId, op: op.slice(8), result: 'running', at: disk.lastAt }]
+        return { accepted: true, jobId }
       },
       refresh: (fn) => {
         window.update = fn
@@ -114,6 +120,8 @@ test('settings in an offline browser', async (t) => {
   await t.test('responsive layout and escaped status under light and dark themes', async () => {
     assert.equal(await loc('#feature img').count(), 0)
     assert.match(await page.innerText('[data-system]'), /<img/)
+    assert.match(await page.innerText('[data-storage]'), /90 天.*提前裁剪/)
+    assert.match(await page.innerText('[data-storage]'), /24 小时.*4 份/)
     assert.equal(await loc('progress').getAttribute('value'), '20')
     assert.equal(await loc('.ws-uci').getAttribute('href'), '/cgi-bin/luci/admin/status/wrtflow/settings')
     await click('[data-dest=integrations]')
@@ -141,7 +149,7 @@ test('settings in an offline browser', async (t) => {
             .map((el) => el.outerHTML)
         ])
         assert.deepEqual(issues, [0], String(width))
-        if (width === 390 || width === 1440) {
+        if (width === 320 || width === 390 || width === 1440) {
           if (process.env.SETTINGS_SCREENSHOTS)
             await page.screenshot({ path: 'build/settings-' + width + '-' + colorScheme + '.png' })
           const violations = await page.evaluate(async () =>
@@ -244,7 +252,14 @@ test('settings in an offline browser', async (t) => {
     await page.evaluate(() => Object.assign(disk, { busy: true, lastResult: 'running' }))
     await update()
     assert.ok(await loc('[data-op=restore]').isDisabled())
-    await page.evaluate(() => Object.assign(disk, { busy: false, lastResult: 'ok', lastAt: 110 }))
+    await page.evaluate(() =>
+      Object.assign(disk, {
+        busy: false,
+        lastResult: 'ok',
+        lastAt: 110,
+        jobs: [{ ...disk.jobs[0], result: 'ok' }]
+      })
+    )
     await page.waitForFunction(() =>
       document.querySelector('[data-feedback]').textContent.includes('已完成')
     )
@@ -258,17 +273,27 @@ test('settings in an offline browser', async (t) => {
     await confirm('restore')
     assert.deepEqual(await page.evaluate(() => writes.at(-1)), [
       'storage.restore',
-      { name: 'local/b.wfb', confirm: 'restore' }
+      { name: 'local/b.wfb', ref: 'b1', confirm: 'restore' }
     ])
-    await page.evaluate(() => Object.assign(disk, { lastOp: 'restore', lastResult: 'failed', lastAt: 120 }))
+    await page.evaluate(() =>
+      Object.assign(disk, {
+        lastOp: 'restore',
+        lastResult: 'failed',
+        lastAt: 120,
+        jobs: [{ ...disk.jobs[0], result: 'failed' }]
+      })
+    )
     await update()
     assert.match(await feedback(), /失败/)
     await confirm('delete')
     assert.deepEqual(await page.evaluate(() => writes.at(-1)), [
       'storage.delete',
-      { name: 'local/b.wfb', confirm: 'delete' }
+      { name: 'local/b.wfb', ref: 'b1', confirm: 'delete' }
     ])
-    await page.evaluate(() => disk.backups.pop())
+    await page.evaluate(() => {
+      disk.backups.pop()
+      disk.jobs[0].result = 'ok'
+    })
     await update()
     assert.match(await feedback(), /已完成/)
     await click('[data-op=restore]')
@@ -281,7 +306,14 @@ test('settings in an offline browser', async (t) => {
       'storage.maintain',
       { confirm: 'maintain' }
     ])
-    await page.evaluate(() => Object.assign(disk, { lastOp: 'maintain', lastAt: 130, lastResult: 'ok' }))
+    await page.evaluate(() =>
+      Object.assign(disk, {
+        lastOp: 'maintain',
+        lastAt: 130,
+        lastResult: 'ok',
+        jobs: [{ ...disk.jobs[0], result: 'ok' }]
+      })
+    )
     await update()
     assert.match(await feedback(), /已完成/)
   })
@@ -329,5 +361,203 @@ test('settings in an offline browser', async (t) => {
     await page.evaluate(() => dispose())
     assert.equal(await loc('.ws-settings').count(), 0)
   })
+  async function reset(ref = 'folder-A') {
+    await page.evaluate((ref) => {
+      dispose()
+      window.disk = {
+        path: '/mnt/private/wrtflow',
+        bytes: 1000,
+        limit: 5000,
+        busy: false,
+        lastOp: 'reload',
+        lastAt: 100,
+        lastResult: 'ok',
+        backups: [{ name: 'same.wfb', ref, at: 99, bytes: 5, kind: 'manual' }]
+      }
+      writes.length = 0
+      ctx.writable = true
+      ctx.write = async (method, args) => {
+        writes.push([method, args])
+        return { accepted: true, jobId: 'mine' }
+      }
+      window.dispose = settings.mount(document.querySelector('#feature'), ctx)
+    }, ref)
+    await page.waitForSelector('[data-budget] dl')
+  }
+  await t.test('old inventory without refs cannot restore or delete', async () => {
+    await reset(null)
+    assert.ok(await loc('[data-op=restore]').isDisabled())
+    assert.ok(await loc('[data-op=delete]').isDisabled())
+    assert.match(await page.innerText('[data-selection]'), /刷新/)
+  })
+  await t.test('another session replaces an identical entry during confirmation', async () => {
+    for (const op of ['restore', 'delete']) {
+      await reset()
+      await click('[data-op=' + op + ']')
+      await page.evaluate(() => (disk.backups[0].ref = 'folder-B'))
+      await update()
+      assert.equal(await loc('dialog').isVisible(), false)
+      assert.equal(await count(), 0)
+      await confirm(op)
+      assert.deepEqual(await page.evaluate(() => writes[0]), [
+        'storage.' + op,
+        { name: 'same.wfb', ref: 'folder-B', confirm: op }
+      ])
+    }
+  })
+  await t.test('accepted without a job ID never confirms success', async () => {
+    await reset()
+    await page.evaluate(() => (ctx.write = async () => ({ accepted: true })))
+    await click('[data-op=backup]')
+    assert.match(await feedback(), /未能确认/)
+  })
+  await t.test('two management sessions keep the original ref across a directory switch', async (t) => {
+    const cfg = await page.evaluate(() => window.cfg)
+    const requests = []
+    let ref = 'folder-A'
+    let release
+    const pending = new Promise((resolve) => {
+      release = resolve
+    })
+    t.after(() => release())
+    async function session(token) {
+      const tab = await browser.newPage({ offline: true })
+      t.after(() => tab.close())
+      tab.setDefaultTimeout(3500)
+      tab.on('pageerror', (e) => errors.push(e.message))
+      await tab.setContent('<main></main>')
+      await tab.addScriptTag({ content: source })
+      await tab.exposeFunction('respond', async ({ method, args }, auth) => {
+        if (method === 'config.get') return { config: cfg[args.module] }
+        if (method === 'system.status') return {}
+        if (method === 'storage.status') {
+          if (token === 'B' && ref === 'folder-B') await pending
+          return { busy: false, backups: [{ name: 'same.wfb', ref, bytes: 5, at: 99 }] }
+        }
+        requests.push([auth, method, args])
+        if (method === 'config.set') {
+          cfg.storage = args.config
+          ref = 'folder-B'
+          return { config: cfg.storage }
+        }
+        if (args.ref !== ref) return { error: 'invalid' }
+        return { accepted: true, jobId: 'new' }
+      })
+      await tab.evaluate(async (token) => {
+        window.fetch = async (path, { body }) => {
+          const data = body
+            ? await respond(JSON.parse(body.get('request')), body.get('token'))
+            : { token, writable: true }
+          return Response.json(data.error ? data : { version: 1, data })
+        }
+        const signal = new AbortController().signal
+        const api = await settings.connect(signal)
+        settings.mount(document.querySelector('main'), { ...api, signal, refresh: () => {} })
+      }, token)
+      await tab.waitForSelector('[data-op=delete]:enabled')
+      return tab
+    }
+    const a = await session('A')
+    const b = await session('B')
+    await a.click('[data-op=delete]')
+    await b.fill('[name=backupDir]', '/mnt/B/wrtflow')
+    await b.click('[data-config=storage] button')
+    await b.waitForFunction(
+      () => document.querySelector('[data-config=storage] [role=status]').textContent === '已保存'
+    )
+    assert.equal(cfg.storage.backupDir, '/mnt/B/wrtflow')
+    assert.ok(await b.isDisabled('[data-op=delete]'))
+    assert.ok(await b.isDisabled('[data-op=restore]'))
+    assert.doesNotMatch(await b.innerText('[data-backups]'), /same.wfb/)
+    await a.click('[data-confirm]')
+    await a.waitForFunction(() =>
+      document.querySelector('[data-feedback]').textContent.includes('未能确认')
+    )
+    assert.deepEqual(requests.at(-1), [
+      'A',
+      'storage.delete',
+      { name: 'same.wfb', ref: 'folder-A', confirm: 'delete' }
+    ])
+    release()
+    await b.click('[data-op=restore]')
+    await b.click('[data-confirm]')
+    await b.waitForFunction(() => document.querySelector('[data-feedback]').textContent.includes('未确认'))
+    assert.deepEqual(requests.at(-1), [
+      'B',
+      'storage.restore',
+      { name: 'same.wfb', ref: 'folder-B', confirm: 'restore' }
+    ])
+  })
+  await t.test('same-second failed deletion cannot succeed from a missing row', async () => {
+    await reset()
+    await page.evaluate(() => {
+      disk.lastOp = 'delete'
+      const write = ctx.write
+      ctx.write = async (...args) => {
+        Object.assign(disk, {
+          backups: [],
+          lastResult: 'failed',
+          jobId: 'mine',
+          jobs: [{ jobId: 'mine', op: 'delete', result: 'failed', at: 100 }]
+        })
+        return write(...args)
+      }
+    })
+    await update()
+    await confirm('delete')
+    assert.match(await feedback(), /失败/)
+    assert.doesNotMatch(await feedback(), /已完成/)
+  })
+  await t.test('other sessions cannot confirm this job or hide its result', async () => {
+    for (const result of ['failed', 'ok', null]) {
+      await reset()
+      await page.evaluate((result) => {
+        const other = { jobId: 'other', op: 'delete', result: result === 'ok' ? 'failed' : 'ok', at: 101 }
+        const write = ctx.write
+        ctx.write = async (...args) => {
+          Object.assign(disk, {
+            backups: [],
+            lastOp: 'delete',
+            lastAt: 101,
+            lastResult: other.result,
+            jobId: 'other',
+            jobs: [other, ...(result ? [{ jobId: 'mine', op: 'delete', result, at: 100 }] : [])]
+          })
+          return write(...args)
+        }
+      }, result)
+      await confirm('delete')
+      assert.match(await feedback(), result === 'ok' ? /已完成/ : result ? /失败/ : /未确认/)
+    }
+  })
+  await t.test('restore boundary, reload, protected legacy branch and mount failure', async () => {
+    await reset()
+    assert.match(await page.innerText('[data-last]'), /加载历史.*完成/)
+    await click('[data-op=restore]')
+    const warning = await page.innerText('[data-warning]')
+    assert.match(warning, /提交后.*样本.*保留|保留.*提交后.*样本/)
+    assert.match(warning, /配置不变/)
+    assert.doesNotMatch(warning, /暂停采集/)
+    await click('[data-cancel]')
+    await page.evaluate(() =>
+      Object.assign(disk, {
+        lastResult: 'failed',
+        legacyBytes: 5000,
+        legacyChanged: true,
+        problem: 'backup_unavailable'
+      })
+    )
+    await update()
+    assert.match(await page.innerText('[data-last]'), /加载历史.*失败/)
+    const status = await page.innerText('[data-storage]')
+    assert.match(status, /旧版.*5 KB/)
+    assert.match(status, /已变化/)
+    assert.match(status, /备份.*挂载/)
+    await page.evaluate(() => Object.assign(disk, { lastResult: 'ok', problem: '' }))
+    await update()
+    assert.match(await page.innerText('[data-last]'), /加载历史.*完成/)
+    assert.doesNotMatch(await page.innerText('[data-storage]'), /不可用/)
+  })
+  await page.evaluate(() => dispose())
   assert.deepEqual(errors, [])
 })

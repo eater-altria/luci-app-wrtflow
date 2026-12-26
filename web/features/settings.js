@@ -2,6 +2,7 @@ import { esc, icon, format, stamp, duration } from '../lib.js'
 
 const profiles = { lite: '轻量', standard: '标准', advanced: '增强' }
 const operations = {
+  reload: '加载历史',
   save: '保存历史',
   backup: '立即备份',
   scheduled: '定时备份',
@@ -11,6 +12,8 @@ const operations = {
 }
 const results = { ok: '完成', failed: '失败', running: '进行中' }
 const problems = {
+  backup_unavailable: '备份目录不可用，请检查备份挂载点、目录权限和剩余空间。',
+  write: '历史写入失败，请检查挂载、目录权限和剩余空间。',
   damaged: '部分历史损坏，请检查介质并核对备份。',
   pruned: '历史已按容量上限裁剪，实际保留时间可能缩短。',
   unavailable: '存储不可用，请检查挂载、目录权限和剩余空间。'
@@ -36,7 +39,7 @@ const schema = {
     days: ['保留天数', '天', 1, 36500],
     limitMiB: ['历史容量', 'MiB', 1, 4096],
     backupHours: ['备份间隔', '小时', 0, 8760],
-    backupCount: ['保留备份', '份', 1, 32]
+    backupCount: ['保留定时备份', '份', 1, 32]
   }
 }
 const lookup = (dict, key, fallback = '—') => (Object.hasOwn(dict, key) ? dict[key] : fallback)
@@ -99,7 +102,7 @@ const layout = `<div class="ws-top"><p data-access></p><button type="button" dat
       'database',
       `
       ${fields('storage')}
-      <p>先达到的时间或容量上限会缩短保留期。备份另占空间。备份间隔填 0 可停用定时备份。</p>
+      <p>先达到的时间或容量上限会缩短保留期。备份另占空间，手动备份不参与定时轮换。备份间隔填 0 可停用定时备份。</p>
       <label data-dir>备份目录<input name="backupDir" autocomplete="off" spellcheck="false" placeholder="留空使用历史目录"></label>
       <label data-dir>备份挂载点（可选）<input name="backupMount" autocomplete="off" spellcheck="false" placeholder="例如 /mnt/nas" aria-describedby="ws-mount-help"></label>
       <p id="ws-mount-help">使用 /mnt 下的目录时，留空要求备份目录的直接父目录已挂载。若备份到 /mnt/nas/archive/wrtflow，实际挂载点为 /mnt/nas，请填写 /mnt/nas。</p>
@@ -140,11 +143,11 @@ function systemHTML(st, privacy) {
       : issues.map((i) => `<p class="ws-alert">${esc(i.message)} ${esc(i.advice)}</p>`).join(''))
   )
 }
-function storageHTML(st, privacy) {
+function storageHTML(st, privacy, policy) {
   if (!st) return '<p class="ws-danger">无法读取存储状态，已暂停管理操作。请刷新重试。</p>'
   const pct =
     Number.isFinite(st.bytes) && st.bytes >= 0 && st.limit > 0 ? (100 * st.bytes) / st.limit : null
-  return `<div class="ws-highlight"><strong>${bytes(st.bytes)}</strong><span>上限 ${bytes(st.limit)}</span></div>
+  return `<div class="ws-highlight"><strong>${bytes(st.bytes)}</strong><span>上限 ${bytes(st.limit)}${pct == null ? '' : ' · 已用 ' + number(Math.round(pct)) + '%'}</span></div>
     ${pct == null ? '' : `<progress aria-label="历史空间使用率" value="${Math.min(100, pct)}" max="100"></progress>`}
     ${facts([
       ['最早记录', time(st.earliest)],
@@ -152,23 +155,23 @@ function storageHTML(st, privacy) {
       ['已写入', bytes(st.writtenBytes)],
       ['最近保存', time(st.lastSave)]
     ])}
+    ${
+      policy
+        ? `<div class="ws-policy">
+      <p>最多保留 ${number(policy.days)} 天，超限提前裁剪。</p>
+      <p>${policy.backupHours === 0 ? '已停用定时备份' : `每 ${number(policy.backupHours)} 小时定时备份，保留 ${number(policy.backupCount)} 份`}。</p>
+    </div>`
+        : ''
+    }
     <p>历史目录　${privacy ? '已隐藏' : esc(st.path || '—')}</p>
+    ${st.legacyBytes > 0 ? `<p>旧版历史已独立保留 · ${bytes(st.legacyBytes)}，不计入当前历史上限。</p>` : ''}
+    ${st.legacyChanged ? '<p class="ws-alert">旧版历史在升级后已变化，两个版本的数据分开保留。请核对回滚期间的记录。</p>' : ''}
+    ${st.stateProblem ? '<p class="ws-alert">运行状态保存失败，请检查挂载和写入权限。</p>' : ''}
     ${st.problem ? `<p class="ws-alert">${lookup(problems, st.problem, '存储异常，请检查目录和剩余空间。')}</p>` : ''}`
 }
 
-function jobResult(job, st) {
-  if (!st || st.busy || st.lastResult === 'running') {
-    if (st?.lastOp === job.op && st.lastResult === 'running') job.running = true
-    return ''
-  }
-  const fresh = st.lastOp === job.op && (job.running || st.lastAt > (job.before || 0))
-  if (fresh && st.lastResult === 'failed') return 'failed'
-  if (job.op === 'delete' && Array.isArray(st.backups) && !st.backups.some((b) => b.name === job.name))
-    return 'ok'
-  if (!fresh) return ''
-  if (st.lastResult === 'ok' && job.op !== 'delete') return 'ok'
-  return ''
-}
+const validId = (id) => typeof id === 'string' && id.trim().length > 0
+const sameBackup = (a, b) => !!a && !!b && a.name === b.name && a.ref === b.ref
 
 export function mount(root, ctx) {
   const page = document.createElement('div')
@@ -184,6 +187,7 @@ export function mount(root, ctx) {
     dirty = new Set()
   let system,
     storage,
+    policy,
     list = [],
     selected,
     choice,
@@ -198,10 +202,11 @@ export function mount(root, ctx) {
   const alive = () => !stopped && !ctx.signal?.aborted
   const allowed = () => alive() && ctx.writable && !writing && !job
   const busy = () => !storage || storage.busy || storage.lastResult === 'running'
-  const option = () => list.find((b) => b.name === selected)
   const label = (b) => [lookup(kinds, b.kind, '备份'), time(b.at), bytes(b.bytes), b.name].join(' · ')
   const can = (op) =>
-    allowed() && !busy() && (!['restore', 'delete'].includes(op) || (!ctx.privacy && !!option()))
+    allowed() &&
+    !busy() &&
+    (!['restore', 'delete'].includes(op) || (!ctx.privacy && validId(selected?.ref)))
   function controls() {
     $('[data-access]').textContent = !ctx.writable
       ? '当前会话只读。请使用具有管理权限的账户修改设置。'
@@ -237,21 +242,24 @@ export function mount(root, ctx) {
       input.value = paths.includes(input) && ctx.privacy ? '' : (config[input.name] ?? '')
       input.setCustomValidity('')
     }
+    if (key === 'storage') policy = config
     loaded.add(key)
     dirty.delete(key)
     budget()
   }
   function selection() {
-    selected = list[Number(picker.value)]?.name
+    selected = list[picker.selectedIndex]
     $('[data-selection]').textContent = ctx.privacy
       ? '备份详情已隐藏'
-      : option()
-        ? '备份标识　' + option().name
+      : selected
+        ? validId(selected.ref)
+          ? '备份标识　' + selected.name
+          : '此备份缺少有效标识，请刷新清单后重试。'
         : ''
     controls()
   }
   function showStorage() {
-    $('[data-storage]').innerHTML = storageHTML(storage, ctx.privacy)
+    $('[data-storage]').innerHTML = storageHTML(storage, ctx.privacy, policy)
     const st = storage
     $('[data-last]').innerHTML = facts([
       [
@@ -274,13 +282,14 @@ export function mount(root, ctx) {
       picker._options = options
       picker.selectedIndex = Math.max(
         0,
-        list.findIndex((b) => b.name === selected)
+        list.findIndex((b) => sameBackup(b, selected))
       )
     }
     selection()
     if (
       choice &&
-      (!can(choice.op) || (choice.name && (choice.name !== selected || choice.label !== label(option()))))
+      (!can(choice.op) ||
+        (choice.entry && (!sameBackup(choice.entry, selected) || choice.label !== label(selected))))
     ) {
       dialog.close()
       choice = null
@@ -290,13 +299,16 @@ export function mount(root, ctx) {
   function checkJob() {
     if (!job) return
     clearTimeout(timer)
-    const result = jobResult(job, storage)
+    const match = Array.isArray(storage?.jobs)
+      ? storage.jobs.find((item) => item?.jobId === job.id && item.op === job.op)
+      : undefined
     const name = operations[job.op]
-    if (result) {
-      feedback.textContent = result === 'ok' ? name + '已完成。' : name + '失败，请检查存储状态和可用空间。'
+    if (match?.result === 'ok' || match?.result === 'failed') {
+      feedback.textContent =
+        match.result === 'ok' ? name + '已完成。' : name + '失败，请检查存储状态和可用空间。'
       job = null
-    } else if (Date.now() >= job.deadline) {
-      feedback.textContent = name + '结果尚未核实。请刷新状态并核对最近任务，避免重复提交。'
+    } else if ((storage && match?.result !== 'running') || Date.now() >= job.deadline) {
+      feedback.textContent = name + '结果未确认。请刷新状态并核对任务，避免重复提交。'
       job = null
     } else {
       feedback.textContent =
@@ -347,6 +359,7 @@ export function mount(root, ctx) {
           populate(form, config)
           state.textContent = ''
         } else {
+          if (form.dataset.config === 'storage') policy = undefined
           loaded.delete(form.dataset.config)
           state.textContent = '配置读取失败，请刷新重试。'
         }
@@ -403,6 +416,11 @@ export function mount(root, ctx) {
       writing = true
       version++
       controls()
+      if (key === 'storage') {
+        // Discard the old inventory even when the save response is lost.
+        storage = { ...storage, backups: null, busy: true }
+        showStorage()
+      }
       state.textContent = '正在保存…'
       try {
         const saved = await ctx.save(key, payload)
@@ -423,19 +441,19 @@ export function mount(root, ctx) {
       }
     }
   }
-  async function run(op, name) {
-    if (!can(op) || (name && selected !== name)) return
+  async function run(op, entry) {
+    if (!can(op) || (entry && !sameBackup(entry, selected))) return
     writing = true
     version++
     controls()
-    const before = storage.lastAt
     feedback.textContent = '正在提交…'
     try {
-      const args = op === 'backup' ? {} : name ? { name, confirm: op } : { confirm: op }
+      const args =
+        op === 'backup' ? {} : entry ? { name: entry.name, ref: entry.ref, confirm: op } : { confirm: op }
       const result = await ctx.write('storage.' + op, args)
       if (!alive()) return
-      if (result?.accepted !== true) throw Error('unconfirmed')
-      job = { op, name, before, deadline: Date.now() + 45000 }
+      if (result?.accepted !== true || !validId(result.jobId)) throw Error('unconfirmed')
+      job = { op, id: result.jobId, deadline: Date.now() + 45000 }
       feedback.textContent = '任务已接收，等待存储服务确认。'
     } catch (err) {
       if (alive())
@@ -457,13 +475,13 @@ export function mount(root, ctx) {
       const op = button.dataset.op
       if (!can(op)) return
       if (op === 'backup') return run(op)
-      const name = op === 'maintain' ? null : selected
-      choice = { op, name, label: name ? label(option()) : '' }
+      const entry = op === 'maintain' ? null : selected
+      choice = { op, entry, label: entry ? label(entry) : '' }
       $('#ws-confirm-heading').textContent = operations[op]
       $('[data-choice]').textContent = choice.label
       $('[data-warning]').textContent = {
         restore:
-          '恢复期间暂停采集和保存。当前历史将由所选备份替换，配置不变。请先备份当前历史，并核对备份来源。',
+          '所选备份将替换提交恢复任务前的历史。提交后收到的样本会保留，配置不变。请先备份当前历史，并核对备份来源。',
         delete: '将永久删除以下备份，无法撤销。当前历史不受影响。',
         maintain: '将按已保存的天数和容量上限整理历史。过期及超额记录会被删除，无法撤销。'
       }[op]
@@ -481,7 +499,7 @@ export function mount(root, ctx) {
     const action = choice
     choice = null
     dialog.close()
-    if (action) run(action.op, action.name)
+    if (action) run(action.op, action.entry)
   }
   const unsubscribe = ctx.refresh(() => refresh())
   controls()
