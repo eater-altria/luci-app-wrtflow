@@ -1,0 +1,129 @@
+.dv-panel {
+  background: var(--bg-cell);
+  color: var(--label);
+  padding: var(--space-4);
+  border-radius: var(--radius-md);
+  font: var(--text-subhead)/1.45 var(--font);
+  overflow-wrap: anywhere;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+.dv-panel h3 {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 12px 0;
+  font-size: var(--text-headline);
+}
+.dv-panel :is(button, input, select, summary, label) {
+  box-sizing: border-box;
+  min-width: 44px;
+  min-height: 44px;
+  max-width: 100%;
+  font: inherit;
+  color: inherit;
+}
+.dv-panel :is(button, input, select) {
+  background: var(--fill-2);
+  border: 0;
+  border-radius: var(--radius-sm);
+  padding: 8px;
+  font-size: 16px;
+}
+.dv-panel :is(button, summary) {
+  cursor: pointer;
+  color: var(--accent-text);
+}
+.dv-panel summary {
+  line-height: 44px;
+}
+.dv-panel :is(button, input, select, summary):focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+.dv-panel [hidden] {
+  display: none;
+}
+.dv-panel input[type="checkbox"] {
+  width: 44px;
+  height: 44px;
+  margin: 0;
+  accent-color: var(--accent-fill);
+  background: transparent;
+  appearance: auto;
+}
+.dv-panel :is(label, .dv-controls, .dv-row, .dv-line, .dv-row button) {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.dv-panel :is(label, .dv-controls, .dv-line) {
+  flex-wrap: wrap;
+}
+.dv-panel .dv-controls > * {
+  flex: 1 1 120px;
+}
+.dv-panel form {
+  display: grid;
+  gap: 10px;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 230px), 1fr));
+}
+.dv-panel label :is(input:not([type="checkbox"]), select) {
+  flex: 1 1 140px;
+}
+.dv-panel .dv-content {
+  max-height: min(65vh, 600px);
+  overflow: auto;
+}
+.dv-panel .dv-content:has(h3) {
+  max-height: none;
+  overflow: visible;
+}
+.dv-panel :is(.dv-row, .dv-line, details) {
+  border-top: 1px solid var(--fill);
+}
+.dv-panel .dv-line {
+  justify-content: space-between;
+  padding: 8px 0;
+}
+.dv-panel .dv-row button {
+  flex: 1;
+  min-width: 0;
+  background: transparent;
+  text-align: left;
+  color: var(--label);
+}
+.dv-panel .dv-row button:hover {
+  background: var(--fill-2);
+}
+.dv-panel .dv-row span {
+  flex: 1;
+  min-width: 0;
+}
+.dv-panel :is(small, .dv-line span, figcaption) {
+  display: block;
+  color: var(--label-2);
+  font-size: var(--text-footnote);
+}
+.dv-panel .icon {
+  flex: none;
+  width: 20px;
+  height: 20px;
+  color: var(--accent-text);
+}
+.dv-panel figure {
+  margin: 12px 0;
+}
+.dv-panel .dv-bars {
+  display: flex;
+  align-items: end;
+  height: 80px;
+  background: var(--fill-2);
+}
+.dv-panel .dv-bars > * {
+  flex: 1;
+}
+.dv-panel .dv-bars i {
+  background: var(--accent-fill);
+}

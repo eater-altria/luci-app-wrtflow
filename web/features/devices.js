@@ -1,0 +1,352 @@
+import { esc, format, duration, stamp, deviceIcon, icon } from '../lib.js'
+const states = { online: '在线', unknown: '待确认', offline: '离线' }
+const kinds = {
+  smartphone: '手机',
+  tablet: '平板',
+  monitor: '电脑',
+  laptop: '笔记本',
+  router: '路由器',
+  tv: '电视',
+  server: '服务器',
+  cctv: '摄像头',
+  speaker: '音箱',
+  box: '其他',
+  watch: '手表',
+  printer: '打印机',
+  lightbulb: '照明',
+  'gamepad-2': '游戏机'
+}
+const opts = (map, v) =>
+  Object.entries(map)
+    .map(([k, n]) => `<option value="${esc(k)}" ${k === v ? 'selected' : ''}>${esc(n)}</option>`)
+    .join('')
+const keyOK = (k) => /^d:([0-9a-f]{2}:){5}[0-9a-f]{2}$/.test(k)
+const valid = (d) =>
+  d &&
+  keyOK(d.key) &&
+  Array.isArray(d.members) &&
+  d.members.every(keyOK) &&
+  Object.hasOwn(states, d.state) &&
+  d.profile &&
+  typeof d.name === 'string'
+const when = (t) => (Number.isFinite(t) ? stamp(t, 'export') : '—')
+const type = (d) => d.profile.kind || deviceIcon({ name: d.name, role: 'device' })
+const glyph = (d) =>
+  icon(
+    Object.hasOwn(kinds, d.profile.icon) ? d.profile.icon : Object.hasOwn(kinds, type(d)) ? type(d) : 'box'
+  )
+const line = (title, value) =>
+  `<div class="dv-line"><span>${esc(title)}</span><strong>${esc(value)}</strong></div>`
+const section = (title, rows, empty = '暂无记录') =>
+  `<details><summary>${esc(title)}</summary>${rows || `<p>${empty}</p>`}</details>`
+function editor(d) {
+  const p = d.profile
+  return `<details><summary>编辑设备</summary><form>
+${[
+  ['name', '名称', 64],
+  ['group', '分组', 32],
+  ['tags', '标签（逗号分隔）', 199],
+  ['note', '备注', 160]
+]
+  .map(
+    ([k, n, max]) =>
+      `<label>${n}<input name="${k}" maxlength="${max}" value="${esc(k === 'tags' ? p.tags?.join(', ') : p[k])}"></label>`
+  )
+  .join('')}
+<label>类型<select name="kind">${opts({ '': '自动', ...kinds }, p.kind)}</select></label>
+<label>图标<select name="icon">${opts({ '': '随类型', ...kinds }, p.icon)}</select></label>
+<label><input type="checkbox" name="pinned" ${p.pinned ? 'checked' : ''}>收藏置顶</label>
+<label><input type="checkbox" name="archived" ${p.archived ? 'checked' : ''}>归档</label>
+<button>保存档案</button></form></details>`
+}
+function curve(series, bits) {
+  const max = Math.max(1, ...series.filter(Number.isFinite))
+  return `<figure><figcaption>合并速率 · 左侧为区间起点</figcaption><div class="dv-bars">${series.map((n) => (Number.isFinite(n) && n >= 0 ? `<i title="${format(n, true, bits)}" style="height:${Math.max(1, (n / max) * 100)}%"></i>` : '<span></span>')).join('')}</div></figure>`
+}
+function stats({ device: d, periods: p, series, connections }, ctx) {
+  const s = p.selected
+  const pct = (n) => (Number.isFinite(n) ? n.toFixed(1) + '%' : '—')
+  const rate = (n) => format(n, true, ctx.bits)
+  return `<h3>${glyph(d)} ${esc(ctx.privacy ? '设备详情' : d.name)} · ${states[d.state]}</h3>
+${ctx.privacy ? '' : line('设备地址', d.members.map((k) => k.slice(2)).join(' / ')) + line('类型 · 厂商', (kinds[type(d)] || '其他') + ' · ' + (d.vendor || '未识别')) + line('分组 · 标签', [d.group, ...(d.profile.tags || [])].filter(Boolean).join(' · ') || '—') + line('备注', d.profile.note || '—')}
+${line('首次发现', when(d.first)) + line('最后发现', when(d.last)) + line('连续在线', duration(d.continuous)) + line('累计在线', duration(d.online)) + line('已判定时段在线率', d.known ? pct((100 * d.online) / d.known) : '—')}
+<h3>${d.members.length > 1 ? '合并流量' : '流量'} · 下载 / 上传</h3>
+${Object.entries({
+  current: '当前',
+  selected: '所选时段',
+  today: '今天',
+  week: '本周',
+  month: '本月',
+  history: '保留期'
+})
+  .map(([k, n]) => {
+    const v = p[k]
+    return line(
+      n,
+      v?.seconds > 0
+        ? [v.down, v.up].map((x) => (k === 'current' ? rate(x / v.seconds) : format(x))).join(' / ')
+        : '—'
+    )
+  })
+  .join('')}
+${line('双向峰值', s.seconds ? rate(s.peak || 0) : '—') + line('峰值时间', when(s.peakAt)) + line('终端占比 · 排名', pct(s.sharePct) + ' · ' + (s.rank || '—'))}
+${d.members.length > 1 ? curve(series, ctx.bits) : ''}
+${section(
+  '在线时间线',
+  [...(d.timeline || [])]
+    .reverse()
+    .map((x) => line(when(x.at), states[x.state]))
+    .join('')
+)}
+${
+  ctx.privacy
+    ? ''
+    : section(
+        'IP 历史',
+        [...(d.addresses || [])]
+          .sort((a, b) => b.at - a.at)
+          .map((x) => line(when(x.at), x.ip + ' · ' + x.key.slice(2)))
+          .join('')
+      ) +
+      section(
+        '当前连接',
+        connections?.map((x) => line('目标', x)).join(''),
+        connections ? '暂无可用连接' : '连接跟踪不可用'
+      )
+}
+`
+}
+export function mount(root, ctx) {
+  const detail = keyOK(ctx.target)
+  const writable = ctx.writable && !ctx.privacy
+  root.innerHTML = `<section class="dv-panel"><div role="status">正在读取设备…</div><div class="dv-tools"></div><div class="dv-content"></div><div class="dv-related"></div><div class="dv-edit"></div></section>`
+  const find = (s) => root.querySelector(s),
+    tools = find('.dv-tools'),
+    content = find('.dv-content'),
+    related = find('.dv-related'),
+    edit = find('.dv-edit'),
+    status = find('[role=status]')
+  let rows = [],
+    selected = new Set(),
+    generation = 0,
+    closed = false,
+    busy = false,
+    primary
+  const dead = () => closed || ctx.signal?.aborted
+  function draw() {
+    const q = find('[name=query]').value.trim().toLowerCase(),
+      filter = find('[name=filter]').value,
+      sort = find('[name=sort]').value
+    const shown = rows.filter(
+      (d) =>
+        (filter === 'archived'
+          ? d.archived
+          : !d.archived &&
+            (filter === 'all' ||
+              filter === d.state ||
+              (filter === 'fresh' && d.fresh) ||
+              (filter === 'pinned' && d.profile.pinned))) &&
+        (ctx.privacy ||
+          [
+            d.name,
+            d.vendor,
+            d.group,
+            kinds[type(d)],
+            d.profile.note,
+            ...d.members,
+            ...(d.profile.tags || []),
+            ...(d.addresses || []).map((a) => a.ip)
+          ]
+            .join(' ')
+            .toLowerCase()
+            .includes(q))
+    )
+    shown.sort(
+      (a, b) =>
+        Number(!!b.profile.pinned) - Number(!!a.profile.pinned) ||
+        (sort === 'name' ? a.name.localeCompare(b.name) : b[sort] - a[sort])
+    )
+    const names = {},
+      pinned = [],
+      visible = []
+    for (const d of rows)
+      for (const k of d.members) {
+        if (!ctx.privacy) names[k] = d.name
+        if (d.profile.pinned) pinned.push(k)
+      }
+    for (const d of shown) visible.push(...d.members)
+    ctx.updateDevices({
+      names,
+      pinned,
+      visible: filter === 'all' && !q && !rows.some((d) => d.archived) ? null : visible
+    })
+    const focus = content.contains(document.activeElement) ? document.activeElement.dataset.key : null
+    content.innerHTML =
+      shown
+        .map(
+          (d, i) => `<div class="dv-row">
+ ${writable ? `<input type="checkbox" data-key="${d.key}" aria-label="选择 ${esc(d.name)}" ${selected.has(d.key) ? 'checked' : ''}>` : ''}
+ <button data-open="${d.key}">${glyph(d)}<span>${esc(ctx.privacy ? '设备 ' + (i + 1) : d.name)}${d.profile.pinned ? ' ★' : ''}${d.fresh ? ' · 新' : ''}<small>${esc(ctx.privacy ? '' : [d.group, ...(d.profile.tags || []), d.vendor, d.members.length > 1 ? d.members.length + ' 个地址' : d.key.slice(2)].filter(Boolean).join(' · '))}</small></span><small>${states[d.state]}</small></button></div>`
+        )
+        .join('') || `<p>${rows.length ? '没有匹配的设备' : '尚未发现设备，等待下一次采样。'}</p>`
+    if (focus && keyOK(focus)) find(`[data-key="${focus}"]`)?.focus({ preventScroll: true })
+    if (writable) find('output').textContent = '已选 ' + selected.size
+  }
+  if (!detail) {
+    tools.innerHTML = `<h3>设备档案</h3><div class="dv-controls"><input type="search" name="query" placeholder="搜索名称、地址或标签" aria-label="搜索设备" ${ctx.privacy ? 'hidden' : ''}><select name="filter" aria-label="筛选">${opts({ all: '未归档', ...states, fresh: '新设备', pinned: '已收藏', archived: '已归档' })}</select><select name="sort" aria-label="排序">${opts({ last: '最近发现', first: '最新加入', online: '累计在线', name: '名称' })}</select></div>
+ ${writable ? `<details><summary>批量管理 · <output>已选 0</output></summary><div class="dv-controls"><select name="action" aria-label="操作">${opts({ pinned: '收藏置顶', unpin: '取消置顶', archived: '归档', restore: '恢复', group: '移入分组', tags: '替换标签', merge: '合并到首选设备', split: '拆分所有成员' })}</select><input hidden name="value" aria-label="分组或标签" placeholder="分组或逗号分隔标签"><button data-apply>执行</button><button data-clear>清空选择</button></div></details>` : ''}`
+    tools.oninput = () => {
+      if (writable) find('[name=value]').hidden = !['group', 'tags'].includes(find('[name=action]').value)
+      draw()
+    }
+  }
+
+  function replace(el, html) {
+    const opens = [...el.querySelectorAll('details')].map((x) => x.open)
+    el.innerHTML = html
+    el.querySelectorAll('details').forEach((x, i) => (x.open = !!opens[i]))
+  }
+  async function refresh() {
+    const seq = ++generation
+    const stale = () => dead() || seq !== generation
+    try {
+      const { from, to, zone } = ctx
+      if (!detail) {
+        const data = await ctx.read('devices.list', {})
+        if (stale()) return
+        if (!data.devices.every(valid)) throw Error()
+        rows = data.devices
+        selected = new Set([...selected].filter((k) => rows.some((d) => d.key === k)))
+        draw()
+        status.textContent = data.full ? '设备档案已满，无法添加新设备。' : ''
+        return
+      }
+      const data = await ctx.read('devices.detail', { key: ctx.target, from, to, zone })
+      if (stale()) return
+      const d = data.device
+      if (!valid(d) || !d.members.includes(ctx.target)) throw Error()
+      replace(content, stats(data, ctx))
+      status.textContent = ''
+      if (writable && primary !== d.key) {
+        primary = d.key
+        edit.innerHTML = editor(d)
+      }
+      if (ctx.privacy) return
+      const results = await Promise.allSettled([
+        ...[...d.members].map((key) => Promise.resolve().then(() => ctx.read('alerts.history', { key }))),
+        Promise.resolve().then(() => ctx.read('traffic.services', { from, to }))
+      ])
+      if (stale()) return
+      const services = results.pop().value?.services
+      const alerts = results
+        .flatMap((x) => x.value?.alerts || [])
+        .filter((x) => d.members.includes(x.key))
+        .sort((a, b) => b.at - a.at)
+      replace(
+        related,
+        section(
+          '关联告警',
+          alerts
+            .slice(0, 50)
+            .map((x) => line(when(x.at), x.message))
+            .join('') +
+            (results.some((x) => !Array.isArray(x.value?.alerts)) ? '<p>部分告警不可用</p>' : '')
+        ) +
+          section(
+            '所选时段服务',
+            Array.isArray(services)
+              ? services
+                  .filter((x) => d.members.includes(x.key))
+                  .slice(0, 50)
+                  .map((x) => line([x.name || x.ip, x.proto, x.port].join(' · '), format(x.down + x.up)))
+                  .join('')
+              : '<p>服务统计不可用</p>'
+          )
+      )
+    } catch {
+      if (!stale()) status.innerHTML = '读取失败，当前数据可能已过期。 <button data-retry>重试</button>'
+    }
+  }
+  const tags = (s) =>
+    s
+      .split(/[,，]/)
+      .map((t) => t.trim())
+      .filter(Boolean)
+  async function save(op, keys, profile) {
+    if (dead() || busy || !writable || !keys.length) return
+    busy = true
+    try {
+      await ctx.write('devices.' + op, profile ? { keys, profile } : { keys })
+      if (dead()) return
+      selected.clear()
+      ctx.toast('设备档案已更新')
+      await refresh()
+    } catch {
+      if (!dead()) ctx.toast('保存失败，请检查字段长度、选择数量或写入权限。')
+    } finally {
+      busy = false
+    }
+  }
+  content.onchange = (e) => {
+    const k = e.target.dataset.key
+    if (!writable || !keyOK(k)) return
+    if (e.target.checked) selected.add(k)
+    else selected.delete(k)
+    find('output').textContent = '已选 ' + selected.size
+  }
+  edit.onsubmit = (e) => {
+    e.preventDefault()
+    const f = new FormData(e.target)
+    const profile = Object.fromEntries([...f].map(([k, v]) => [k, v.trim()]))
+    profile.tags = tags(profile.tags)
+    for (const k of ['archived', 'pinned']) profile[k] = f.has(k)
+    save('update', [primary], profile)
+  }
+  const click = (e) => {
+    const btn = e.target.closest('button')
+    if (!btn) return
+    if (btn.hasAttribute('data-retry')) return refresh()
+    if (keyOK(btn.dataset.open)) return ctx.go('devices', btn.dataset.open)
+    if (!writable) return
+    if (btn.hasAttribute('data-clear')) {
+      selected.clear()
+      draw()
+      return
+    }
+    if (!btn.hasAttribute('data-apply')) return
+    const keys = [...selected],
+      a = find('[name=action]').value,
+      v = find('[name=value]').value.trim()
+    if (!keys.length || keys.length > 64) return ctx.toast('请选择 1 至 64 个设备')
+    if (a === 'merge' || a === 'split') {
+      if (a === 'merge' && keys.length < 2) return ctx.toast('请至少选择两个设备')
+      const name = rows.find((d) => d.key === keys[0]).name
+      if (
+        window.confirm(
+          a === 'merge' ? `将所选设备合并到「${name}」？原始历史会保留。` : '拆分所选设备的全部成员？'
+        )
+      )
+        save(a, keys)
+      return
+    }
+    save(
+      'update',
+      keys,
+      {
+        pinned: { pinned: true },
+        unpin: { pinned: false },
+        archived: { archived: true },
+        restore: { archived: false },
+        group: { group: v },
+        tags: { tags: tags(v) }
+      }[a]
+    )
+  }
+  root.addEventListener('click', click)
+  ctx.refresh(refresh)
+  refresh()
+  return () => {
+    closed = true
+    root.removeEventListener('click', click)
+  }
+}
