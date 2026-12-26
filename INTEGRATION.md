@@ -11,3 +11,21 @@
 ## 复核记录格式
 
 每条问题列出严重度、文件及位置、问题、复现、预期、建议和复验结果。发布或推送不在本次操作范围内。
+
+## 实现分工
+
+2026-12-26 10:48 UTC，九个 Codex Astra 工作树并行。B、I、J 从基线审计转入实现。C、D、E、F、G、H 各自负责一个领域。I 与领域页面通过 mount 和 ctx 协作。API、主循环与文档由主工作树集成。
+
+| 组 | 工作树 ID 前缀 | 契约 |
+| --- | --- | --- |
+| B | 898d3011 | traffic |
+| C | 25d864f7 | devices |
+| D | 487a8969 | analytics |
+| E | 50d110a7 | quality |
+| F | 59931fe2 | storage |
+| G | b690a1da | alerts |
+| H | 69a71152 | integrations |
+| I | 9c11341e | shell |
+| J | e5779786 | package |
+
+原版网页 7 个单元测试和 3 组浏览器回归通过。依据官方清单为 ARM64 准备独立测试内核和文件系统，已核验 SHA-256。公开源镜像不含 socket 模块，安装依赖采用既有 rpcd 和 ucode-mod-ubus。
