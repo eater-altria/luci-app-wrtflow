@@ -191,3 +191,21 @@
   outline: 2px solid var(--accent-text);
   outline-offset: -2px;
 }
+.wq .wq-pages {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+.wq .wq-pages button {
+  width: auto;
+  margin: 0;
+}
+.wq .wq-admin [role='status'] {
+  color: var(--label);
+  margin-bottom: 12px;
+}
+.wq .wq-latency .wq-range span {
+  max-width: 48%;
+}
