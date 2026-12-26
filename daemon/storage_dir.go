@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"syscall"
@@ -119,9 +120,127 @@ func (s *Store) check() error {
 
 func (s *Store) maintain(h *History, now int64) error { return s.save(h, now, true) }
 
+// Files are ordered by start, widest first. A daily file can coexist with
+// interrupted compaction sources or independent records from another version.
+func dayGroup(files []segment) []segment {
+	end := (files[0].start/day + 1) * day
+	i := 1
+	for i < len(files) && files[i].start < end {
+		i++
+	}
+	return files[:i]
+}
+
+var errDailyConflict = errors.New("inconsistent daily and hourly history")
+var errKeepSources = errors.New("independent daily and hourly history")
+
+// Reconcile one daily row at a time. Only an exact reconstruction proves
+// that an hourly source may be discarded. Never infer equality by prorating
+// a partial overlap of an aggregate.
+func walkDay(files []segment, read func(segment) (storedArchive, error), emit func(storedArchive, Frame) error) (daily, keep bool, err error) {
+	var base storedArchive
+	if len(files) > 0 && files[0].width == day {
+		base, err = read(files[0])
+		if err != nil {
+			if !errors.Is(err, errQuarantined) {
+				return false, false, err
+			}
+			base = storedArchive{}
+		} else {
+			daily = true
+		}
+		files = files[1:]
+	}
+	var parts []Frame
+	peaks := map[int64][]peakRate{}
+	take := func() error {
+		if len(parts) > 0 {
+			return errDailyConflict
+		}
+		r := base.Frames[0]
+		base.Frames = base.Frames[1:]
+		return emit(base, r)
+	}
+	order := archiveOrder{emit: func(a storedArchive, r Frame) error {
+		for len(base.Frames) > 0 && base.Frames[0].End <= r.Start {
+			if e := take(); e != nil {
+				return e
+			}
+		}
+		if len(base.Frames) == 0 || r.End <= base.Frames[0].Start {
+			keep = daily
+			return emit(a, r)
+		}
+		for at := r.Start; at < r.End; {
+			if len(base.Frames) == 0 {
+				return errDailyConflict
+			}
+			target := base.Frames[0]
+			next := target.Start
+			if len(parts) > 0 {
+				next = parts[0].End
+			}
+			if at != next || !sameCoverage(target, r) {
+				return errDailyConflict
+			}
+			part := clip(r, at, min(r.End, target.End))
+			parts = roll(parts, peaks, part, a.Peaks[r.Start], day)
+			if len(parts) != 1 || len(parts[0].Values) > len(target.Values) {
+				return errDailyConflict
+			}
+			at = part.End
+			if at == target.End {
+				if !slices.Equal(parts[0].Values, target.Values) {
+					return errDailyConflict
+				}
+				x, y := base.Peaks[target.Start], peaks[target.Start]
+				if len(y) > 0 && len(x) == 0 {
+					if base.Peaks == nil {
+						base.Peaks = make(map[int64][]peakRate)
+					}
+					base.Peaks[target.Start] = y
+					keep = true
+				} else if len(y) > 0 && !slices.Equal(x, y) {
+					return errDailyConflict
+				}
+				delete(peaks, target.Start)
+				parts = nil
+				if e := take(); e != nil {
+					return e
+				}
+			}
+		}
+		return nil
+	}}
+	for _, f := range files {
+		if err = order.before(f); err != nil {
+			return
+		}
+		a, e := read(f)
+		if errors.Is(e, errQuarantined) {
+			continue
+		}
+		if e != nil {
+			return false, false, e
+		}
+		if err = order.add(f, a); err != nil {
+			return
+		}
+	}
+	if err = order.flush(); err != nil {
+		return
+	}
+	for len(base.Frames) > 0 {
+		if err = take(); err != nil {
+			return
+		}
+	}
+	return daily, keep, nil
+}
+
 func (s *Store) compactDay(files []segment, d, now int64) error {
 	h := dailyHistory(d, now)
-	order := archiveOrder{emit: func(a storedArchive, r Frame) error {
+	emit := func(a storedArchive, r Frame) error {
 		if h.readings+len(r.Values) > 32768 || len(h.tiers[0]) >= 4096 {
 			return errSegmentLimit
 		}
@@ -138,33 +257,20 @@ func (s *Store) compactDay(files []segment, d, now int64) error {
 		}
 		h.insert(0, r, a.Peaks[r.Start])
 		return nil
-	}}
-	first := sort.Search(len(files), func(i int) bool { return files[i].start >= d })
-	for _, f := range files[first:] {
-		if f.start >= d+day {
-			break
-		}
-		if err := order.before(f); err != nil {
-			return err
-		}
-		a, err := s.readLive(f)
-		if errors.Is(err, errQuarantined) || os.IsNotExist(err) && f.width == day {
-			continue
-		}
-		if err != nil {
-			return err
-		}
-		if f.width == day {
-			// The rename may be visible after an unsuccessful directory sync.
-			// Never unlink the source segments until the verified replacement is durable.
-			return s.syncHistory()
-		}
-		if err = order.add(f, a); err != nil {
-			return err
-		}
 	}
-	if err := order.flush(); err != nil {
+	first := sort.Search(len(files), func(i int) bool { return files[i].start >= d })
+	if first == len(files) || files[first].start >= d+day {
+		return nil
+	}
+	daily, keep, err := walkDay(dayGroup(files[first:]), s.readLive, emit)
+	if err != nil {
 		return err
+	}
+	if keep {
+		return errKeepSources
+	}
+	if daily {
+		return s.syncHistory()
 	}
 	return s.write(h, d, day)
 }

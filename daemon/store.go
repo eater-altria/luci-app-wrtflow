@@ -23,6 +23,7 @@ const reserve = 12 * MiB
 const shardWidth = 5 * minute
 
 type Store struct {
+	migration                    *migrationState
 	dir                          string
 	identity                     os.FileInfo
 	mountID                      string
@@ -230,9 +231,7 @@ func (s *Store) load(h *History, now int64) error {
 	h.replayEnd.Store(0)
 	h.shardEnd.Store(0)
 	h.uncertain.Store(0)
-	// A completed daily snapshot supersedes the hours even if power failed
-	// before they were unlinked. Never replay any interval twice.
-	order := archiveOrder{emit: func(a storedArchive, r Frame) error {
+	emit := func(a storedArchive, r Frame) error {
 		if r.Start < h.last() || r.End > now || r.End <= lower {
 			return nil
 		}
@@ -255,37 +254,21 @@ func (s *Store) load(h *History, now int64) error {
 		h.insert(len(h.tiers)-1-level, r, p)
 		h.reduce(lower)
 		return nil
-	}}
-	days := map[int64]bool{}
-	for _, f := range entries {
-		if f.start+f.width <= lower || days[f.start/day] {
-			continue
-		}
-		if f.width == shardWidth && f.start/hour == now/hour {
-			h.shardEnd.Store(f.start/hour*hour + hour)
-		}
-		if f.start > now {
-			continue
-		}
-		if err := order.before(f); err != nil {
-			return err
-		}
-		a, err := s.readLive(f)
-		if errors.Is(err, errQuarantined) {
-			continue
-		}
-		if err != nil {
-			return err
-		}
-		if f.width == day {
-			days[f.start/day] = true
-		}
-		if err = order.add(f, a); err != nil {
-			return err
-		}
 	}
-	if err = order.flush(); err != nil {
-		return err
+	for len(entries) > 0 {
+		group := dayGroup(entries)
+		entries = entries[len(group):]
+		if group[0].start > now || (group[0].start/day+1)*day <= lower {
+			continue
+		}
+		for _, f := range group {
+			if f.width == shardWidth && f.start/hour == now/hour {
+				h.shardEnd.Store(f.start/hour*hour + hour)
+			}
+		}
+		if _, _, err = walkDay(group, s.readLive, emit); err != nil {
+			return err
+		}
 	}
 	index.finish()
 	h.trim(now)
@@ -326,6 +309,9 @@ func (s *Store) confirmRename(h *History) error {
 	if err = s.syncHistory(); err != nil {
 		return err
 	}
+	if err = s.setMigrationEmpty(false); err != nil {
+		return err
+	}
 	s.saved = receipt.end
 	h.durable.Store(s.saved)
 	h.uncertain.Store(0)
@@ -340,11 +326,6 @@ func (s *Store) write(h *History, start, width int64) error {
 	// Keep the durable prefix even if memory pressure evicted it.
 	if width != day {
 		from = max(start, s.saved)
-		if _, err := os.Lstat(filepath.Join(s.dir, fileName(start/day*day, day))); err == nil {
-			return errors.New("daily history conflict")
-		} else if !os.IsNotExist(err) {
-			return err
-		}
 		if _, err := os.Lstat(path); err == nil {
 			old, err := s.readLive(segment{path, start, width, 0})
 			if errors.Is(err, errQuarantined) {
@@ -414,6 +395,26 @@ func (s *Store) write(h *History, start, width int64) error {
 		return nil
 	}
 	if width != day {
+		// A late sample can fill an unobserved interval in a day that
+		// already has an archive. Empty checkpoint hours need no write.
+		d := start / day * day
+		daily := filepath.Join(s.dir, fileName(d, day))
+		if _, err := os.Lstat(daily); err == nil {
+			existing, e := s.readLive(segment{daily, d, day, 0})
+			if e != nil && !errors.Is(e, errQuarantined) {
+				return e
+			}
+			if e == nil {
+				for _, r := range a.Frames[len(oldFrames):] {
+					i := sort.Search(len(existing.Frames), func(i int) bool { return existing.Frames[i].End > r.Start })
+					if i < len(existing.Frames) && existing.Frames[i].Start < r.End {
+						return errDailyConflict
+					}
+				}
+			}
+		} else if !os.IsNotExist(err) {
+			return err
+		}
 		sort.Slice(a.Frames, func(i, j int) bool { return a.Frames[i].Start < a.Frames[j].Start })
 		for i := 1; i < len(a.Frames); i++ {
 			if a.Frames[i].Start < a.Frames[i-1].End {
@@ -468,7 +469,11 @@ func (s *Store) write(h *History, start, width int64) error {
 		return err
 	}
 	s.writtenBytes += int64(buf.Len())
-	if err = s.syncHistory(); err != nil && width != day {
+	err = s.syncHistory()
+	if err == nil {
+		err = s.setMigrationEmpty(false)
+	}
+	if err != nil && width != day {
 		end := min(h.last(), start+width)
 		s.retry = &renameReceipt{path, end, sha256.Sum256(buf.Bytes())}
 		h.uncertain.Store(end)
@@ -494,8 +499,8 @@ func (s *Store) prune(h *History, now int64, compact bool) error {
 		}
 		done := map[int64]bool{}
 		deferred := map[int64]bool{}
-		for _, f := range files {
-			if f.width == day && compact && (f.start+day == (now/day-90)*day || f.start+day == (now/day-365)*day) {
+		for i, f := range files {
+			if f.width == day && (i+1 == len(files) || files[i+1].start >= f.start+day) && compact && (f.start+day == (now/day-90)*day || f.start+day == (now/day-365)*day) {
 				if err := s.repack(f, now); errors.Is(err, errStorageReserve) || errors.Is(err, errSegmentLimit) || errors.Is(err, errQuarantined) {
 					continue
 				} else if err != nil {
@@ -512,7 +517,7 @@ func (s *Store) prune(h *History, now int64, compact bool) error {
 			}
 			if !done[d] {
 				if err := s.compactDay(files, d, now); err != nil {
-					if errors.Is(err, errSegmentLimit) || errors.Is(err, errStorageReserve) {
+					if errors.Is(err, errSegmentLimit) || errors.Is(err, errStorageReserve) || errors.Is(err, errKeepSources) {
 						deferred[d] = true
 						continue
 					}
@@ -541,7 +546,7 @@ func (s *Store) prune(h *History, now int64, compact bool) error {
 // remove the oldest remaining files until the footprint is within budget.
 func (s *Store) discard(files []segment, cut int64, quota bool) ([]segment, error) {
 	keep := files[:0]
-	for _, f := range files {
+	for i, f := range files {
 		expired := f.start+f.width <= cut
 		if !expired && (!quota || s.usage <= s.limit) {
 			keep = append(keep, f)
@@ -550,7 +555,16 @@ func (s *Store) discard(files []segment, cut int64, quota bool) ([]segment, erro
 		if err := s.check(); err != nil {
 			return nil, err
 		}
+		last := i == len(files)-1 && len(keep) == 0
+		if last {
+			if err := s.setMigrationEmpty(true); err != nil {
+				return nil, err
+			}
+		}
 		if err := os.Remove(f.path); err != nil {
+			if last {
+				return nil, errors.Join(err, s.setMigrationEmpty(false))
+			}
 			return nil, err
 		}
 		if !expired {
@@ -569,11 +583,9 @@ func (s *Store) enforceQuota(files []segment, cut, now int64) error {
 	// File starts are bucket boundaries, not observations. A rewind may
 	// also place an earlier row in a shard sorted after the hour prefix.
 	s.earliest = 0
-	var coveredUntil int64
+
 	for _, f := range kept {
-		if f.start < coveredUntil {
-			continue
-		}
+
 		if f.start > now || s.earliest != 0 && f.start >= s.earliest {
 			break
 		}
@@ -593,9 +605,7 @@ func (s *Store) enforceQuota(files []segment, cut, now int64) error {
 			}
 			break
 		}
-		if f.width == day {
-			coveredUntil = f.start + day
-		}
+
 	}
 	return nil
 }

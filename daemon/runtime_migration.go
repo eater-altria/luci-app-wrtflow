@@ -25,9 +25,10 @@ var (
 )
 
 type migrationManifest struct {
-	Digest string `json:"digest"`
-	Count  int    `json:"count"`
-	Bytes  int64  `json:"bytes"`
+	Digest     string `json:"digest"`
+	Count      int    `json:"count"`
+	Bytes      int64  `json:"bytes"`
+	EmptyFiles int    `json:"emptyFiles,omitempty"`
 }
 
 type archiveOrigin struct {
@@ -41,9 +42,11 @@ type archiveOrigin struct {
 // A receipt on a removable volume alone cannot authorize a switch. This
 // record lives with the daemon's private state, keyed by configured path.
 type migrationProof struct {
-	ID        string `json:"id"`
-	Receipt   string `json:"receipt,omitempty"`
-	Committed bool   `json:"committed"`
+	ID         string `json:"id"`
+	Receipt    string `json:"receipt,omitempty"`
+	Committed  bool   `json:"committed"`
+	Generation uint64 `json:"generation,omitempty"`
+	Empty      bool   `json:"empty,omitempty"`
 }
 
 func migrationHash(data []byte) string { return fmt.Sprintf("%x", sha256.Sum256(data)) }
@@ -52,12 +55,15 @@ func validMigrationHash(s string) bool {
 	return err == nil && len(b) == sha256.Size && hex.EncodeToString(b) == s
 }
 func (m migrationManifest) valid() bool {
+	if m.EmptyFiles < 0 || m.EmptyFiles > m.Count {
+		return false
+	}
 	if m.Count == 0 {
 		return m.Bytes == 0 && m.Digest == migrationHash(nil)
 	}
 	// Fixed-width ten-digit names have fewer than 10^8 aligned slots.
 	return m.Count > 0 && m.Count < 100000000 && validMigrationHash(m.Digest) && m.Bytes%4096 == 0 &&
-		m.Bytes >= 4096*int64(m.Count) && m.Bytes <= 17*MiB*int64(m.Count)
+		m.Bytes >= 4096*int64(m.Count-m.EmptyFiles) && m.Bytes <= 17*MiB*int64(m.Count-m.EmptyFiles)
 }
 
 func migrationDigest(path string, limit int64) (string, error) {
@@ -70,7 +76,7 @@ func migrationDigest(path string, limit int64) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > limit {
+	if !info.Mode().IsRegular() || info.Size() < 0 || info.Size() > limit {
 		return "", errMigrationPath
 	}
 	h := sha256.New()
@@ -88,6 +94,7 @@ func migrationDigest(path string, limit int64) (string, error) {
 func legacyStamp(files []segment) (migrationManifest, error) {
 	h := sha256.New()
 	var total int64
+	var empty int
 	for _, f := range files {
 		digest, err := migrationDigest(f.path, 17*MiB)
 		if err != nil {
@@ -95,8 +102,11 @@ func legacyStamp(files []segment) (migrationManifest, error) {
 		}
 		fmt.Fprintln(h, filepath.Base(f.path), digest)
 		total += f.bytes
+		if f.bytes == 0 {
+			empty++
+		}
 	}
-	return migrationManifest{hex.EncodeToString(h.Sum(nil)), len(files), total}, nil
+	return migrationManifest{hex.EncodeToString(h.Sum(nil)), len(files), total, empty}, nil
 }
 
 func migrationJournal(dir string, limit int64) (string, error) {
@@ -165,6 +175,44 @@ func (p migrationProof) save(path string) error {
 		return err
 	}
 	return writePrivate(path, b)
+}
+
+// The private proof is bound to the migration ID and signed-off seed.
+// Empty permission is revoked by the first replacement segment.
+type migrationState struct {
+	path  string
+	proof migrationProof
+}
+
+func (s *Store) setMigrationEmpty(empty bool) error {
+	state := s.migration
+	if state == nil || state.proof.Empty == empty {
+		return nil
+	}
+	if err := s.check(); err != nil {
+		return err
+	}
+	current, err := readMigrationProof(state.path)
+	if err != nil || !current.Committed || state.proof.Generation == ^uint64(0) {
+		return errMigrationReceipt
+	}
+	next := state.proof
+	next.Generation++
+	next.Empty = empty
+	switch current {
+	case next:
+		// A previous private rename succeeded before parent sync failed.
+		err = syncDirectory(filepath.Dir(state.path))
+	case state.proof:
+		err = next.save(state.path)
+	default:
+		return errMigrationReceipt
+	}
+	if err != nil {
+		return err
+	}
+	state.proof = next
+	return nil
 }
 
 func (d *diskWorker) prepare() error {
@@ -253,7 +301,7 @@ func (d *diskWorker) prepareMigration() error {
 	var origin archiveOrigin
 	data, err := readPrivate(filepath.Join(dst, "origin.json"), 2048)
 	if err != nil || migrationHash(data) != proof.Receipt || decodeArgs(data, &origin) != nil || origin.Version != 2 || origin.ID != proof.ID ||
-		!origin.Source.valid() || !origin.Seed.valid() || origin.Journal != "" && !validMigrationHash(origin.Journal) ||
+		!origin.Source.valid() || !origin.Seed.valid() || origin.Seed.EmptyFiles != 0 || origin.Journal != "" && !validMigrationHash(origin.Journal) ||
 		origin.Journal == "" && (origin.Seed != origin.Source || origin.Source.Count == 0) {
 		return errMigrationReceipt
 	}
@@ -282,11 +330,13 @@ func (d *diskWorker) prepareMigration() error {
 			return err
 		}
 		proof.Committed = true
+		proof.Empty = len(current) == 0
+		proof.Generation = 1
 		if err = proof.save(proofPath); err != nil {
 			return err
 		}
 	} else if _, e := os.Lstat(filepath.Join(active, journal)); os.IsNotExist(e) {
-		if len(current) == 0 && origin.Seed.Count != 0 {
+		if len(current) == 0 && (proof.Generation == 0 && origin.Seed.Count != 0 || proof.Generation != 0 && !proof.Empty) {
 			return errMigrationReceipt
 		}
 		for _, file := range current {
@@ -296,6 +346,20 @@ func (d *diskWorker) prepareMigration() error {
 		}
 	} else if e != nil {
 		return e
+	}
+	// Upgrade old committed proofs without authorizing an unexpected empty directory.
+	if proof.Generation == 0 {
+		proof.Generation = 1
+		proof.Empty = origin.Seed.Count == 0 && len(current) == 0
+		if err = proof.save(proofPath); err != nil {
+			return err
+		}
+	}
+	next.migration = &migrationState{proofPath, proof}
+	if len(current) > 0 {
+		if err = next.setMigrationEmpty(false); err != nil {
+			return err
+		}
 	}
 	stamp, err := legacyStamp(files)
 	if err != nil {
@@ -314,6 +378,9 @@ func (d *diskWorker) prepareMigration() error {
 	d.status.LegacyBytes = stamp.Bytes
 	d.status.LegacyChanged = origin.Source != stamp
 	d.mu.Unlock()
+	if stamp.EmptyFiles > 0 {
+		d.r.Emit("system.migration", "residual", "回滚目录含空归档，已原样保留，请核对旧版历史", "warning")
+	}
 	if origin.Source != stamp {
 		d.r.Emit("system.migration", "", "旧版历史在升级后有变化，已分开保留，请核对回滚时段", "warning")
 		d.r.SetSignals("migration", map[string]float64{"diverged": 1})
@@ -333,10 +400,8 @@ func migrationCopy(from, to string, limit int64) error {
 
 func (s *Store) seedUpgrade(root, proofPath string, files []segment, pending string, now int64) (migrationProof, error) {
 	var p migrationProof
-	source, err := legacyStamp(files)
-	if err != nil {
-		return p, err
-	}
+	var source migrationManifest
+	var err error
 	var token [32]byte
 	if _, err = rand.Read(token[:]); err != nil {
 		return p, err
@@ -397,6 +462,10 @@ func (s *Store) seedUpgrade(root, proofPath string, files []segment, pending str
 			return p, err
 		}
 	} else {
+		source, err = legacyStamp(files)
+		if err != nil {
+			return p, err
+		}
 		if err = freeSpace(root, source.Bytes); err != nil {
 			return p, err
 		}
@@ -405,6 +474,14 @@ func (s *Store) seedUpgrade(root, proofPath string, files []segment, pending str
 			if err = migrationCopy(filepath.Join(root, base), filepath.Join(active, base), 17*MiB); err != nil {
 				return p, err
 			}
+		}
+	}
+	if pending != "" {
+		// The validated journal determines the seed. Fingerprint rollback
+		// artifacts separately, including the digest of an empty regular file.
+		source, err = legacyStamp(files)
+		if err != nil {
+			return p, err
 		}
 	}
 	copied, err := seed.files()
@@ -423,6 +500,15 @@ func (s *Store) seedUpgrade(root, proofPath string, files []segment, pending str
 		for _, file := range copied {
 			if _, e := readArchive(file); e != nil {
 				return p, e
+			}
+		}
+	}
+	for len(copied) > 0 {
+		group := dayGroup(copied)
+		copied = copied[len(group):]
+		if group[0].width == day && len(group) > 1 {
+			if _, _, err = walkDay(group, readArchive, func(storedArchive, Frame) error { return nil }); err != nil {
+				return p, err
 			}
 		}
 	}

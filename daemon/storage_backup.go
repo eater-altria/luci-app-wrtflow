@@ -352,6 +352,9 @@ func (s *Store) install(stage string) error {
 	if err = syncDirectory(s.dir); err != nil {
 		return err
 	}
+	if err = s.setMigrationEmpty(len(next) == 0); err != nil {
+		return err
+	}
 	if err = os.Remove(filepath.Join(s.dir, journal)); err != nil {
 		return err
 	}
