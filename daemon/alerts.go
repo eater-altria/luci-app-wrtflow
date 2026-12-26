@@ -1,0 +1,438 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"reflect"
+	"regexp"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+)
+
+type alertConfig struct {
+	Zone     string         `json:"zone"`
+	Quiet    string         `json:"quiet"`
+	Rules    []alertRule    `json:"rules"`
+	Channels []alertChannel `json:"channels"`
+	loc      *time.Location
+}
+type alertRule struct {
+	ID         string           `json:"id"`
+	Name       string           `json:"name"`
+	Target     string           `json:"target"`
+	Level      string           `json:"level"`
+	Enabled    bool             `json:"enabled"`
+	Any        bool             `json:"any"`
+	Count      int              `json:"count"`
+	Duration   int64            `json:"duration"`
+	Cooldown   int64            `json:"cooldown"`
+	Conditions []alertCondition `json:"conditions"`
+	slow       bool
+	pulse      bool
+}
+type alertCondition struct {
+	Metric    string  `json:"metric"`
+	Direction string  `json:"direction,omitempty"`
+	Window    string  `json:"window,omitempty"`
+	Threshold float64 `json:"threshold"`
+}
+
+var alertID = regexp.MustCompile("^[a-zA-Z0-9_-]{1,32}$")
+var alertMAC = regexp.MustCompile("^d:([0-9a-f]{2}:){5}[0-9a-f]{2}$")
+var alertQuiet = regexp.MustCompile("^([01][0-9]|2[0-3]):[0-5][0-9]-([01][0-9]|2[0-3]):[0-5][0-9]$")
+
+func alertText(s string, n int) bool {
+	return len(s) <= n && strings.TrimSpace(s) != "" && !strings.ContainsAny(s, "\r\n\x00")
+}
+func alertTarget(s string) bool {
+	return s == "wan" || alertMAC.MatchString(s) || strings.HasPrefix(s, "g:") && alertText(s[2:], 96)
+}
+func validateAlerts(raw json.RawMessage) (any, error) {
+	var c alertConfig
+	if decodeArgs(raw, &c) != nil || len(c.Rules) > 32 || len(c.Channels) > 6 || c.Quiet != "" && (!alertQuiet.MatchString(c.Quiet) || c.Quiet[:5] == c.Quiet[6:]) {
+		return nil, errInvalid
+	}
+	if c.Zone == "" {
+		c.Zone = "Local"
+	}
+	if len(c.Zone) > 64 {
+		return nil, errInvalid
+	}
+	loc, err := time.LoadLocation(c.Zone)
+	if err != nil {
+		return nil, errInvalid
+	}
+	c.loc = loc
+	ids := map[string]bool{}
+	for i := range c.Rules {
+		q := &c.Rules[i]
+		if !alertID.MatchString(q.ID) || ids[q.ID] || !alertText(q.Name, 96) || !alertTarget(q.Target) || !alertLevel(q.Level) || q.Count < 1 || q.Count > 720 || q.Duration < 0 || q.Duration > 86400 || q.Cooldown < 0 || q.Cooldown > 604800 || len(q.Conditions) < 1 || len(q.Conditions) > 6 {
+			return nil, errInvalid
+		}
+		ids[q.ID] = true
+		for _, v := range q.Conditions {
+			if v.Threshold <= 0 || v.Threshold > 1e18 || v.Metric != "bytes" && v.Window != "" {
+				return nil, errInvalid
+			}
+			switch v.Metric {
+			case "rate", "bytes", "deviation":
+				if !slices.Contains([]string{"up", "down", "total"}, v.Direction) {
+					return nil, errInvalid
+				}
+				if v.Metric == "bytes" && !slices.Contains([]string{"day", "week", "month", "24h", "30d"}, v.Window) {
+					return nil, errInvalid
+				}
+				q.slow = q.slow || v.Metric != "rate"
+				continue
+			case "device.new", "wan.ip":
+				if q.Target != "wan" || len(q.Conditions) != 1 || q.Duration != 0 || q.Count != 1 || v.Threshold != 1 {
+					return nil, errInvalid
+				}
+				q.pulse = true
+			case "offline":
+				if !alertMAC.MatchString(q.Target) || v.Threshold != 1 {
+					return nil, errInvalid
+				}
+			case "quality.wanDown", "quality.ipv6Down", "quality.dnsDown", "system.storeFailed", "system.collectorFailed":
+				if v.Threshold != 1 {
+					return nil, errInvalid
+				}
+			case "quality.lossPct", "system.storagePct":
+				if v.Threshold > 100 {
+					return nil, errInvalid
+				}
+			case "quality.redials", "quality.rtt", "quality.jitter":
+			default:
+				return nil, errInvalid
+			}
+			if v.Direction != "" {
+				return nil, errInvalid
+			}
+		}
+	}
+	kinds := map[string]bool{}
+	for _, ch := range c.Channels {
+		if kinds[ch.Kind] || !ch.valid() {
+			return nil, errInvalid
+		}
+		kinds[ch.Kind] = true
+	}
+	return c, nil
+}
+func alertLevel(v string) bool { return v == "warning" || v == "info" || v == "critical" }
+
+type alertState struct {
+	Active    bool  `json:"active"`
+	Ack       bool  `json:"ack"`
+	Since     int64 `json:"since"`
+	Hits      int   `json:"hits"`
+	Last      int64 `json:"last"`
+	Mute      int64 `json:"mute"`
+	Seen      int64 `json:"seen"`
+	SampleEnd int64 `json:"sampleEnd,omitempty"`
+	Opened    bool  `json:"opened,omitempty"`
+}
+type alertEntry struct {
+	At         int64  `json:"at"`
+	ID         string `json:"id"`
+	Key        string `json:"key"`
+	Level      string `json:"level"`
+	Kind       string `json:"kind"`
+	Message    string `json:"message"`
+	Suppressed bool   `json:"suppressed"`
+	Dropped    bool   `json:"dropped,omitempty"`
+}
+type alertSnapshot struct {
+	States  map[string]alertState `json:"states"`
+	Alerts  []alertEntry          `json:"alerts,omitempty"`
+	Active  int                   `json:"active"`
+	Failed  uint64                `json:"failed"`
+	Dropped uint64                `json:"dropped"`
+	Sent    uint64                `json:"sent"`
+}
+type alertEngine struct {
+	sync.Mutex
+	alertSnapshot
+	runtime    *Runtime
+	cfg        alertConfig
+	generation uint64
+	delivery   uint64
+	stopBatch  context.CancelFunc
+	next       int64
+	work       chan struct{}
+	queue      chan alertJob
+}
+
+func init() {
+	register("alerts", func() Module {
+		a := &alertEngine{work: make(chan struct{}, 1), queue: make(chan alertJob, 64)}
+		a.States = map[string]alertState{}
+		return Module{Validate: validateAlerts, Apply: a.apply, Sample: a.sample, Event: a.event, Read: a.read, Write: a.write, Run: a.run, Snapshot: a.snapshot, Restore: a.restore}
+	})
+}
+
+// Configuration arrays may be reordered or padded with disabled channels
+// by the editor. Only a change to an enabled destination invalidates jobs.
+func sameAlertDestinations(a, b []alertChannel) bool {
+	for _, ch := range a {
+		if ch.Enabled && !slices.Contains(b, ch) {
+			return false
+		}
+	}
+	for _, ch := range b {
+		if ch.Enabled && !slices.Contains(a, ch) {
+			return false
+		}
+	}
+	return true
+}
+func (a *alertEngine) apply(r *Runtime, v any) {
+	a.Lock()
+	defer a.Unlock()
+	c := v.(alertConfig)
+	sameChannels := sameAlertDestinations(a.cfg.Channels, c.Channels)
+	if a.generation != 0 && sameChannels && a.cfg.Zone == c.Zone && a.cfg.Quiet == c.Quiet && reflect.DeepEqual(a.cfg.Rules, c.Rules) {
+		a.cfg = c
+		return
+	}
+	if !sameChannels {
+		a.delivery++
+		if a.stopBatch != nil {
+			a.stopBatch()
+		}
+	drain:
+		for {
+			select {
+			case <-a.queue:
+				a.Dropped++
+			default:
+				break drain
+			}
+		}
+	}
+	states := map[string]alertState{}
+	for _, q := range c.Rules {
+		if !q.Enabled {
+			continue
+		}
+		if a.generation == 0 || slices.ContainsFunc(a.cfg.Rules, func(old alertRule) bool {
+			return old.ID == q.ID && old.Target == q.Target && old.Any == q.Any && old.Count == q.Count && old.Duration == q.Duration && slices.Equal(old.Conditions, q.Conditions)
+		}) {
+			state := a.States[q.ID]
+			if !sameChannels && a.generation != 0 {
+				state.Opened = false
+				state.Last = 0
+			}
+			states[q.ID] = state
+		} else {
+			states[q.ID] = alertState{}
+		}
+	}
+	a.runtime = r
+	a.cfg = c
+	a.generation++
+	a.next = 0
+	a.States = states
+	a.publish(r)
+}
+func (a *alertEngine) publish(r *Runtime) {
+	a.Active = 0
+	for _, s := range a.States {
+		if s.Active {
+			a.Active++
+		}
+	}
+	r.SetSignals("alerts", map[string]float64{"active": float64(a.Active), "failed": float64(a.Failed)})
+}
+func (a *alertEngine) copyState(history bool) alertSnapshot {
+	v := a.alertSnapshot
+	v.States = map[string]alertState{}
+	for k, s := range a.States {
+		v.States[k] = s
+	}
+	v.Alerts = nil
+	if history {
+		v.Alerts = slices.Clone(a.Alerts)
+	}
+	return v
+}
+func (a *alertEngine) snapshot() any { a.Lock(); defer a.Unlock(); return a.copyState(true) }
+func (a *alertEngine) restore(raw json.RawMessage) error {
+	var v alertSnapshot
+	if len(raw) > 1<<20 || decodeArgs(raw, &v) != nil || len(v.States) > 32 || len(v.Alerts) > 256 {
+		return errInvalid
+	}
+	v.Active = 0
+	for id, s := range v.States {
+		if !alertID.MatchString(id) || s.Hits < 0 || s.Hits > 720 || s.SampleEnd < 0 || s.Opened && !s.Active || s.Mute < 0 || s.Last < 0 || s.Seen < 0 || s.Since < 0 || s.Ack && !s.Active {
+			return errInvalid
+		}
+		if s.Active {
+			v.Active++
+		}
+	}
+	for _, e := range v.Alerts {
+		if !alertID.MatchString(e.ID) || !alertTarget(e.Key) || e.At <= 0 || !alertText(e.Message, 256) || !alertLevel(e.Level) || (e.Kind != "open" && e.Kind != "recover") {
+			return errInvalid
+		}
+	}
+	a.Lock()
+	defer a.Unlock()
+	if a.generation != 0 {
+		for k := range v.States {
+			if _, ok := a.States[k]; !ok {
+				delete(v.States, k)
+			}
+		}
+		for k := range a.States {
+			if v.States == nil {
+				v.States = map[string]alertState{}
+			}
+			if _, ok := v.States[k]; !ok {
+				v.States[k] = alertState{}
+			}
+		}
+	}
+	a.alertSnapshot = v
+	if a.runtime != nil {
+		a.publish(a.runtime)
+	}
+	return nil
+}
+func (a *alertEngine) read(_ context.Context, _ *Runtime, op string, raw json.RawMessage) (any, error) {
+	a.Lock()
+	defer a.Unlock()
+	switch op {
+	case "history":
+		var p struct {
+			Key string `json:"key"`
+		}
+		if decodeArgs(raw, &p) != nil || p.Key != "" && !alertTarget(p.Key) {
+			return nil, errInvalid
+		}
+		rows := []alertEntry{}
+		for i := len(a.Alerts) - 1; i >= 0; i-- {
+			e := a.Alerts[i]
+			if p.Key == "" || p.Key == e.Key {
+				rows = append(rows, e)
+			}
+		}
+		return map[string]any{"alerts": rows}, nil
+	case "status":
+		if decodeArgs(raw, &struct{}{}) != nil {
+			return nil, errInvalid
+		}
+		return a.copyState(false), nil
+	}
+	return nil, errMethod
+}
+func (a *alertEngine) write(_ context.Context, r *Runtime, op string, raw json.RawMessage) (any, error) {
+	a.Lock()
+	defer a.Unlock()
+	ok := map[string]bool{"ok": true}
+	switch op {
+	case "ack":
+		var p struct{ ID string }
+		if decodeArgs(raw, &p) != nil || !a.States[p.ID].Active {
+			return nil, errInvalid
+		}
+		s := a.States[p.ID]
+		s.Ack = true
+		a.States[p.ID] = s
+	case "mute":
+		var p struct {
+			ID      string
+			Seconds *int64
+		}
+		if decodeArgs(raw, &p) != nil || p.Seconds == nil || *p.Seconds < 0 || *p.Seconds > 604800 {
+			return nil, errInvalid
+		}
+		s, exists := a.States[p.ID]
+		if !exists {
+			return nil, errInvalid
+		}
+		s.Mute = 0
+		if *p.Seconds > 0 {
+			s.Mute = r.now().Unix() + *p.Seconds
+		}
+		a.States[p.ID] = s
+	case "test":
+		var p struct{ Kind string }
+		if decodeArgs(raw, &p) != nil || !slices.ContainsFunc(a.cfg.Channels, func(c alertChannel) bool { return c.Enabled && c.Kind == p.Kind }) {
+			return nil, errInvalid
+		}
+		if !a.enqueue(p.Kind, "WRTFlow 通知测试") {
+			return nil, errors.New("queue_full")
+		}
+	default:
+		return nil, errMethod
+	}
+	return ok, nil
+}
+func (c alertConfig) quiet(t int64) bool {
+	if c.Quiet == "" {
+		return false
+	}
+	start, end := c.Quiet[:5], c.Quiet[6:]
+	now := time.Unix(t, 0).In(c.loc).Format("15:04")
+	if start > end {
+		return now >= start || now < end
+	}
+	return now >= start && now < end
+}
+func (a *alertEngine) record(r *Runtime, q alertRule, key string, t int64, s *alertState, recovery bool) {
+	kind, label := "open", "触发"
+	muted := s.Mute > t || a.cfg.quiet(t) || !slices.ContainsFunc(a.cfg.Channels, func(c alertChannel) bool { return c.Enabled })
+	if recovery {
+		kind, label = "recover", "恢复"
+		muted = muted || !s.Opened
+	} else {
+		muted = muted || s.Last > 0 && t >= s.Last && t-s.Last < q.Cooldown
+	}
+	s.Opened = false
+	msg := fmt.Sprintf("%s · %s", q.Name, label)
+	e := alertEntry{At: t, ID: q.ID, Key: key, Level: q.Level, Kind: kind, Message: msg, Suppressed: muted}
+	if !muted {
+		if !a.enqueue("", q.Level+" · "+msg+" · "+key) {
+			e.Dropped = true
+			e.Suppressed = true
+		} else if !recovery {
+			s.Last = t
+			s.Opened = !q.pulse
+		}
+	}
+	if len(a.Alerts) >= 256 {
+		a.Alerts = a.Alerts[1:]
+	}
+	a.Alerts = append(a.Alerts, e)
+	r.Emit("alert."+kind, key, msg, q.Level)
+}
+func (a *alertEngine) event(r *Runtime, e Event) {
+	if e.Kind != "device.new" && e.Kind != "wan.ip" {
+		return
+	}
+	a.Lock()
+	defer a.Unlock()
+	key := "wan"
+	if e.Kind == "device.new" {
+		if !alertMAC.MatchString(e.Key) {
+			return
+		}
+		key = e.Key
+	}
+	for _, q := range a.cfg.Rules {
+		if !q.Enabled || !q.pulse || q.Conditions[0].Metric != e.Kind {
+			continue
+		}
+		if slices.ContainsFunc(a.Alerts, func(v alertEntry) bool { return v.At == e.At && v.Key == key && v.ID == q.ID }) {
+			continue
+		}
+		s := a.States[q.ID]
+		a.record(r, q, key, e.At, &s, false)
+		a.States[q.ID] = s
+	}
+}

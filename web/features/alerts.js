@@ -1,0 +1,349 @@
+import { esc, stamp } from '../lib.js'
+
+const metrics = {
+  bytes: '累计流量 · B',
+  rate: '持续带宽 · B/s',
+  deviation: '较前一小时增幅 · %',
+  offline: '指定设备离线',
+  'device.new': '发现新设备',
+  'quality.wanDown': 'WAN 断线',
+  'quality.redials': '每小时重拨次数',
+  'wan.ip': '公网 IP 变化',
+  'quality.ipv6Down': 'IPv6 不可用',
+  'quality.rtt': '延迟 · ms',
+  'quality.jitter': '抖动 · ms',
+  'quality.lossPct': '丢包率 · %',
+  'quality.dnsDown': 'DNS 故障',
+  'system.storagePct': '存储占用 · %',
+  'system.storeFailed': '持久化失败',
+  'system.collectorFailed': '采集异常'
+}
+const levels = { info: '提示', warning: '警告', critical: '严重' }
+const channels = {
+  webhook: 'Webhook',
+  bark: 'Bark',
+  telegram: 'Telegram',
+  gotify: 'Gotify',
+  ha: 'Home Assistant',
+  smtp: 'SMTP'
+}
+const fields = {
+  webhook: ['url'],
+  bark: ['url', 'token'],
+  telegram: ['token', 'chat'],
+  gotify: ['url', 'token'],
+  ha: ['url', 'token'],
+  smtp: ['url', 'from', 'to', 'password']
+}
+const labels = {
+  url: '完整 HTTPS 地址',
+  from: '发件邮箱兼登录名',
+  to: '收件邮箱',
+  password: '授权密码',
+  token: '令牌',
+  chat: '会话 ID'
+}
+const action = (k, label, id = '') =>
+  `<button type="button" data-action="${k}" data-id="${esc(id)}">${label}</button>`
+const input = (key, label, value, type = 'text', attrs = '') =>
+  `<label>${label}<input name="${key}" type="${type}" autocomplete="off" value="${esc(value)}" ${attrs}></label>`
+const select = (key, label, value, opts) =>
+  `<label>${label}<select name="${key}">${Object.entries(opts)
+    .map(([k, v]) => `<option value="${esc(k)}" ${k === value ? 'selected' : ''}>${esc(v)}</option>`)
+    .join('')}</select></label>`
+const num = (k, l, v, min, max) => input(k, l, v, 'number', `required min="${min}" max="${max}"`)
+const toggle = (v) => select('enabled', '状态', String(!!v), { false: '关闭', true: '启用' })
+function condition(v = {}) {
+  return `<div class="al-condition al-grid">${select('metric', '指标', v.metric || 'quality.wanDown', metrics)}
+ ${input('threshold', '达到阈值', v.threshold ?? 1, 'number', 'required step="any" min="0.000000001" max="1000000000000000000"')}
+ ${select('direction', '方向', v.direction || 'total', { total: '上下行合计', up: '上行', down: '下行' })}
+ ${select('window', '周期', v.window || 'day', { day: '今天', week: '本周', month: '本月', '24h': '滚动 24 小时', '30d': '滚动 30 天' })}
+ ${action('removeCondition', '移除条件')}</div>`
+}
+function rule(v) {
+  return `<details class="al-rule" data-id="${esc(v.id)}" ${v.name ? '' : 'open'}><summary>${esc(v.name || '新规则')}</summary>
+ <div class="al-grid">${input('name', '规则名称', v.name, 'text', 'required maxlength="96"')}${toggle(v.enabled)}
+ ${input('target', '目标', v.target || 'wan', 'text', 'required maxlength="98"')}
+ ${select('level', '级别', v.level || 'warning', levels)}
+ ${select('any', '匹配方式', String(!!v.any), { false: '全部满足', true: '任一满足' })}
+ ${num('count', '连续次数', v.count ?? 1, 1, 720)}
+ ${num('duration', '持续秒数', v.duration ?? 0, 0, 86400)}
+ ${num('cooldown', '冷却秒数', v.cooldown ?? 300, 0, 604800)}</div>
+ <div class="al-conditions">${(v.conditions || [{}]).map(condition).join('')}</div>
+ <div class="al-actions">${action('addCondition', '添加条件')}${action('delete', '删除规则')}</div></details>`
+}
+function channel(kind, v = {}) {
+  return `<details class="al-channel" data-id="${kind}"><summary>${channels[kind]} · ${v.enabled ? '已启用' : '关闭'}</summary><div class="al-grid">${toggle(v.enabled)}
+ ${fields[kind]
+   .map((k) => {
+     let label = labels[k]
+     if (k === 'url' && kind === 'smtp') label = 'smtps://主机:端口'
+     if (k === 'url' && ['gotify', 'bark'].includes(kind)) label = 'HTTPS 服务根地址'
+     if (k === 'token' && kind === 'bark') label = '设备码'
+     const secret = ['url', 'password', 'token'].includes(k)
+     return input(
+       k,
+       label,
+       secret && v[k] ? '********' : v[k] || '',
+       secret ? 'password' : 'text',
+       'maxlength="2048"'
+     )
+   })
+   .join('')}</div>${v.enabled ? action('test', '测试已保存的渠道', kind) : ''}</details>`
+}
+const all = (node, s) => [...node.querySelectorAll(s)]
+const field = (node, k) => node.querySelector('[name="' + k + '"]')
+const value = (node, k) => field(node, k).value
+function adapt(node) {
+  const k = value(node, 'metric')
+  for (const [name, show] of Object.entries({
+    direction: ['bytes', 'rate', 'deviation'].includes(k),
+    window: k === 'bytes',
+    threshold: [
+      'bytes',
+      'rate',
+      'deviation',
+      'quality.rtt',
+      'quality.lossPct',
+      'quality.redials',
+      'quality.jitter',
+      'system.storagePct'
+    ].includes(k)
+  })) {
+    const el = field(node, name)
+    el.disabled = !show
+    el.parentElement.hidden = !show
+  }
+}
+function serialize(form) {
+  const rules = all(form, '.al-rule').map((n) => {
+    const conditions = all(n, '.al-condition').map((c) => {
+      const metric = value(c, 'metric')
+      const v = { metric, threshold: field(c, 'threshold').disabled ? 1 : Number(value(c, 'threshold')) }
+      for (const key of ['window', 'direction']) if (!field(c, key).disabled) v[key] = value(c, key)
+      return v
+    })
+    return {
+      id: n.dataset.id,
+      name: value(n, 'name').trim(),
+      target: value(n, 'target').trim(),
+      enabled: value(n, 'enabled') === 'true',
+      level: value(n, 'level'),
+      any: value(n, 'any') === 'true',
+      count: +value(n, 'count'),
+      duration: +value(n, 'duration'),
+      cooldown: +value(n, 'cooldown'),
+      conditions
+    }
+  })
+  const list = all(form, '.al-channel').map((n) => {
+    const kind = n.dataset.id
+    const obj = { kind, enabled: value(n, 'enabled') === 'true' }
+    for (const k of fields[kind]) obj[k] = value(n, k)
+    return obj
+  })
+  return { zone: value(form, 'zone').trim(), quiet: value(form, 'quiet').trim(), rules, channels: list }
+}
+export async function mount(root, ctx) {
+  root.innerHTML =
+    '<section class="al-page"><h2>告警中心</h2><div class="al-status" aria-live="polite">正在读取状态…</div><div class="al-config"></div><div class="al-log"></div></section>'
+  const page = root.firstElementChild
+  const status = page.querySelector('.al-status'),
+    log = page.querySelector('.al-log'),
+    config = page.querySelector('.al-config')
+  let saved,
+    access,
+    revision = 0,
+    busy = false,
+    seq = 0
+  const names = () => new Map((saved?.rules || []).map((q) => [q.id, q.name]))
+  function render(c) {
+    if (!ctx.writable || ctx.privacy) {
+      saved = undefined
+      config.textContent = ctx.privacy ? '隐私模式已隐藏配置。' : '当前为只读模式。'
+      return
+    }
+    saved = c
+    // Keep array positions stable for the platform's masked credentials.
+    const order = [
+      ...new Set([
+        ...(c.channels || []).map((v) => v.kind).filter((k) => Object.hasOwn(channels, k)),
+        ...Object.keys(channels)
+      ])
+    ]
+    config.innerHTML = `<form novalidate><fieldset><h3>规则与免打扰</h3>
+ <div class="al-grid">${input('zone', '时区', c.zone || ctx.zone || 'Local')}${input('quiet', '免打扰时段，如 22:00-07:00', c.quiet || '')}</div>
+ <p>目标可填 wan、d: 加小写 MAC 或 g: 加组名。离线规则需指定设备。新设备与公网 IP 变化使用 wan，单独设为一次、持续 0 秒。累计和历史条件每分钟检查一次，其他条件随采样检查。</p>
+ <div class="al-rules">${(c.rules || []).map(rule).join('')}</div>${action('add', '添加规则')}
+ <h3>通知渠道</h3><p>测试使用上次保存的配置，会立即排队发送。保留星号可沿用原值，清空可删除。通知包含规则名称和目标。</p>
+ ${order
+   .map((k) =>
+     channel(
+       k,
+       c.channels?.find((v) => v.kind === k)
+     )
+   )
+   .join('')}
+ <button class="al-save" type="submit">保存全部设置</button></fieldset></form>`
+    all(config, '.al-condition').forEach(adapt)
+  }
+  async function load() {
+    if (!ctx.writable || ctx.privacy) {
+      render({})
+      return
+    }
+    const ticket = ++revision
+    try {
+      const c = await ctx.config('alerts')
+      if (ticket === revision && !ctx.signal?.aborted) render(c || {})
+    } catch {
+      if (ticket !== revision || ctx.signal?.aborted) return
+      config.innerHTML = '配置读取失败。' + action('reload', '重试')
+    }
+  }
+  async function refresh() {
+    const ticket = ++seq
+    const mode = ctx.privacy ? 'private' : ctx.writable ? 'write' : 'read'
+    if (access !== mode) {
+      access = mode
+      ++revision
+      saved = undefined
+      status.textContent = '正在读取状态…'
+      log.replaceChildren()
+      config.replaceChildren()
+      await load()
+      if (ctx.signal?.aborted || ticket !== seq) return
+    }
+    try {
+      const [s, h] = await Promise.all([ctx.read('alerts.status', {}), ctx.read('alerts.history', {})])
+      if (ctx.signal?.aborted || ticket !== seq) return
+      const n = names(),
+        entries = Object.entries(s.states)
+      status.innerHTML =
+        `<h3>${esc(s.active)} 条活动告警</h3><p>已发送 ${esc(s.sent)} · 失败 ${esc(s.failed)} · 队列丢弃 ${esc(s.dropped)}</p>` +
+        (entries
+          .map(([id, v]) => {
+            const muted = v.mute > ctx.now
+            return `<div class="al-row"><span>${ctx.privacy ? '规则' : esc(n.get(id) || id)} · ${v.active ? (v.ack ? '已确认' : '告警中') : v.hits ? '持续观察' : '未触发'}${muted ? ' · 静默至 ' + stamp(v.mute) : ''}</span>${ctx.writable && !ctx.privacy ? '<div class="al-actions">' + (v.active && !v.ack ? action('ack', '确认', id) : '') + action(muted ? 'unmute' : 'mute', muted ? '解除静默' : '静默 1 小时', id) + '</div>' : ''}</div>`
+          })
+          .join('') || '暂无启用的规则')
+      log.innerHTML =
+        '<h3>最近记录</h3>' +
+        (h.alerts
+          .map(
+            (v) =>
+              `<div class="al-row"><strong>${esc(levels[v.level])} · ${ctx.privacy ? (v.kind === 'recover' ? '恢复' : '触发') : esc(v.message)}</strong><span>${stamp(v.at)} ${ctx.privacy ? '' : esc(v.key)} ${v.dropped ? '· 队列已满，通知已丢弃' : v.suppressed ? '· 已抑制通知' : ''}</span></div>`
+          )
+          .join('') || '暂无告警记录')
+    } catch {
+      if (ticket === seq) {
+        status.innerHTML = '状态读取失败。' + action('refresh', '重试')
+        log.textContent = ''
+      }
+    }
+  }
+  page.onchange = (e) => {
+    if (e.target.name === 'metric') adapt(e.target.closest('.al-condition'))
+  }
+  page.onclick = async (e) => {
+    const b = e.target.closest('button[data-action]')
+    if (!b || busy) return
+    const { action: k, id } = b.dataset
+    if (k === 'refresh') return refresh()
+    if (!ctx.writable || ctx.privacy) return
+    const rules = config.querySelector('.al-rules'),
+      row = b.closest('.al-rule')
+    if (k === 'reload') {
+      await load()
+      return refresh()
+    }
+    if (k === 'add') {
+      if (rules.children.length >= 32) return ctx.toast('最多 32 条规则')
+      rules.insertAdjacentHTML('beforeend', rule({ id: 'r' + Date.now().toString(36) }))
+      adapt(rules.lastElementChild.querySelector('.al-condition'))
+      field(rules.lastElementChild, 'name').focus()
+      return
+    }
+    if (k === 'delete') {
+      row.remove()
+      return
+    }
+    if (k === 'addCondition') {
+      const list = row.querySelector('.al-conditions')
+      if (list.children.length >= 6) return ctx.toast('每条规则最多 6 个条件')
+      list.insertAdjacentHTML('beforeend', condition())
+      adapt(list.lastElementChild)
+      return
+    }
+    if (k === 'removeCondition') {
+      if (all(row, '.al-condition').length === 1) return ctx.toast('请至少保留一个条件')
+      b.closest('.al-condition').remove()
+      return
+    }
+    busy = true
+    try {
+      await ctx.write(
+        'alerts.' + (k === 'unmute' ? 'mute' : k),
+        k === 'test' ? { kind: id } : k === 'ack' ? { id } : { id, seconds: k === 'mute' ? 3600 : 0 }
+      )
+      ctx.toast(k === 'test' ? '测试已排队，请查看发送统计' : '状态已更新')
+      await refresh()
+    } catch {
+      ctx.toast('操作失败，请检查规则或渠道状态')
+    } finally {
+      busy = false
+    }
+  }
+  page.onsubmit = async (e) => {
+    e.preventDefault()
+    if (!ctx.writable || ctx.privacy || busy) return
+    const form = e.target,
+      invalid = form.querySelector('input:invalid')
+    if (invalid) {
+      const details = invalid.closest('details')
+      if (details) details.open = true
+      invalid.reportValidity()
+      return
+    }
+    const data = serialize(form)
+    for (const [i, q] of data.rules.entries()) {
+      let problem = ''
+      if (!q.name || new TextEncoder().encode(q.name).length > 96) problem = '名称需填写且不能超过 96 字节'
+      const mac = /^d:([a-f0-9]{2}:){5}[a-f0-9]{2}$/.test(q.target)
+      if (!mac && q.target !== 'wan' && !/^g:.+/.test(q.target)) problem = '请填写有效目标'
+      for (const c of q.conditions) {
+        if (
+          ['device.new', 'wan.ip'].includes(c.metric) &&
+          (q.target !== 'wan' || q.count !== 1 || q.duration || q.conditions.length !== 1)
+        )
+          problem = '事件需单独设置，目标为 wan，连续 1 次，持续 0 秒'
+        if (c.metric === 'offline' && !mac) problem = '离线条件需要指定设备'
+        if (['quality.lossPct', 'system.storagePct'].includes(c.metric) && c.threshold > 100)
+          problem = '百分比不能超过 100'
+      }
+      if (problem) {
+        const row = all(form, '.al-rule')[i]
+        row.open = true
+        row.scrollIntoView({ block: 'nearest' })
+        return ctx.toast('规则 ' + (i + 1) + ' · ' + problem)
+      }
+    }
+    busy = true
+    form.firstElementChild.disabled = true
+    try {
+      const ticket = ++revision
+      const next = await ctx.save('alerts', data)
+      if (ticket !== revision || ctx.signal?.aborted) return
+      render(next)
+      ctx.toast('设置已保存')
+      await refresh()
+    } catch {
+      ctx.toast('保存失败，请检查目标、阈值、时区及渠道字段')
+    } finally {
+      busy = false
+      form.firstElementChild.disabled = false
+    }
+  }
+  ctx.refresh(refresh)
+  await refresh()
+}

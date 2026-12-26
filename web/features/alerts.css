@@ -1,0 +1,92 @@
+.al-page {
+  display: grid;
+  gap: var(--space-4);
+  min-width: 0;
+  grid-template-columns: minmax(0, 1fr);
+  overflow-wrap: anywhere;
+  color: var(--label);
+}
+.al-page > div {
+  background: var(--bg-cell);
+  border-radius: var(--radius-lg);
+  padding: var(--space-4);
+  box-shadow: 0 2px 12px #00000008;
+}
+.al-page fieldset {
+  padding: 0;
+  margin: 0;
+  min-width: 0;
+  border: none;
+}
+.al-page p,
+.al-row span,
+.al-page label {
+  color: var(--label-2);
+  font-size: var(--text-subhead);
+  line-height: 1.55;
+}
+.al-page label:not([hidden]) {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+}
+.al-page :is(input, select, button) {
+  box-sizing: border-box;
+  min-height: 44px;
+  min-width: 44px;
+  max-width: 100%;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: var(--fill-2);
+  font: inherit;
+  font-size: 1rem;
+  color: var(--label);
+  padding: 8px 12px;
+}
+.al-page :is(input, select) {
+  width: 100%;
+}
+.al-page button {
+  cursor: pointer;
+  color: var(--accent-text);
+}
+.al-page button.al-save {
+  background: var(--accent-fill);
+  color: white;
+  margin-top: 16px;
+}
+.al-page details,
+.al-row {
+  border-top: 1px solid var(--fill);
+  padding: 8px 0;
+}
+.al-page summary {
+  cursor: pointer;
+  line-height: 1.4;
+  min-height: 44px;
+  padding: 12px 0;
+  box-sizing: border-box;
+  font-weight: 600;
+}
+.al-actions,
+.al-row {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+.al-row {
+  justify-content: space-between;
+}
+.al-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 168px), 1fr));
+  align-items: end;
+  gap: 12px;
+  margin: 12px 0;
+}
+.al-condition {
+  background: var(--bg-elevated);
+  border-radius: var(--radius-md);
+  padding: 12px;
+}
