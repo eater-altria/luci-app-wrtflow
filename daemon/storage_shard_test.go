@@ -48,3 +48,35 @@ func TestShardSyncAtEveryBoundary(t *testing.T) {
 		}
 	}
 }
+
+func TestDailySyncProtectsShards(t *testing.T) {
+	for _, age := range []int64{3, 91, 366} {
+		h, s := newHistory(3000), tmpStore(t)
+		checkedF01(t, s.check())
+		raw03(h, t0, 10)
+		raw03(h, t0+shardWidth, 40)
+		checkedF01(t, s.saveShards(h, t0, h.last()))
+		s.syncDir = func(string) error { return os.ErrInvalid }
+		for attempt := 0; attempt < 2; attempt++ {
+			if err := s.maintain(h.checkpoint(), t0+age*day); err == nil {
+				t.Fatalf("age %d attempt %d succeeded", age, attempt)
+			}
+			files, err := s.files()
+			checkedF01(t, err)
+			if len(files) != 3 {
+				t.Fatal(files)
+			}
+		}
+		s.syncDir = nil
+		checkedF01(t, s.maintain(h.checkpoint(), t0+age*day))
+		files, err := s.files()
+		checkedF01(t, err)
+		if len(files) != 1 || files[0].width != day {
+			t.Fatal(files)
+		}
+		b := coldF(t, s, t0+age*day)
+		if r := mustQuery(t, b, Query{t0, t0 + hour, "wan"}, t0+age*day); r.Total.Down != 50 || r.Covered != 10 {
+			t.Fatal(r)
+		}
+	}
+}

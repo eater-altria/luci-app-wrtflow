@@ -119,7 +119,9 @@ func (s *Store) compactDay(files []segment, d, now int64) error {
 			return err
 		}
 		if f.width == day {
-			return nil
+			// The rename may be visible after an unsuccessful directory sync.
+			// Never unlink the source segments until the verified replacement is durable.
+			return s.syncHistory()
 		}
 		for k, e := range a.Entities {
 			h.entities[k] = e
@@ -154,7 +156,7 @@ func (s *Store) repack(f segment, now int64) error {
 		h.insert(0, r, a.Peaks[r.Start])
 	}
 	if len(h.tiers[0]) >= len(a.Frames) {
-		return nil
+		return s.syncHistory()
 	}
 	return s.write(h, f.start, day)
 }
