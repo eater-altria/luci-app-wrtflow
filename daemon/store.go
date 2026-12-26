@@ -189,6 +189,8 @@ func (s *Store) load(h *History, now int64) error {
 		return err
 	}
 	s.saved = 0
+	h.sampleDuration = 0
+	h.latestTiming = sampleTiming{}
 	s.retry = nil
 	h.uncertain.Store(0)
 	// A completed daily snapshot supersedes the hours even if power failed

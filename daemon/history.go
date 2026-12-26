@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"maps"
+	"math"
 	"runtime/debug"
 	"slices"
 	"sort"
@@ -171,7 +172,14 @@ func clip(f Frame, a, z int64) Frame {
 	return Frame{a, z, f.Clients, values}
 }
 
+type sampleTiming struct {
+	start, end int64
+	seconds    float64
+}
+
 type History struct {
+	sampleDuration                     float64 // one-shot monotonic input from the sampler
+	latestTiming                       sampleTiming
 	durable                            *atomic.Int64
 	pending, uncertain                 *atomic.Int64
 	reserve                            []Frame
@@ -370,13 +378,19 @@ func (h *History) dropReserve() {
 }
 
 func (h *History) add(f Frame) bool {
+	duration := h.sampleDuration
+	h.sampleDuration = 0
 	if f.Start < h.last() || f.Start >= f.End || f.End-f.Start > sampleSeconds*3 {
 		return false
 	}
 	h.live = true
 	f.Values = slices.Clone(f.Values)
 	sort.Slice(f.Values, func(i, j int) bool { return f.Values[i].Key < f.Values[j].Key })
-	h.insert(len(h.tiers)-1, f, sampleRates(f))
+	if !(duration > 0) || math.IsInf(duration, 1) {
+		duration = float64(f.End - f.Start)
+	}
+	h.latestTiming = sampleTiming{f.Start, f.End, duration}
+	h.insert(len(h.tiers)-1, f, sampleRates(f, duration))
 	h.age(f.End)
 	return true
 }
@@ -431,7 +445,7 @@ type Result struct {
 	Resolution     int64      `json:"resolution"`
 	Covered        int64      `json:"covered"`
 	ClientSeconds  int64      `json:"clientSeconds"`
-	CurrentSeconds int64      `json:"currentSeconds"`
+	CurrentSeconds float64    `json:"currentSeconds"`
 	Total          Bytes      `json:"total"`
 	Recent         Bytes      `json:"recent"`
 	Series         [][5]int64 `json:"series"` // start, end, down, up, observed seconds
@@ -506,9 +520,14 @@ func (h *History) query(q Query, status Status, now int64) (Result, error) {
 			r.ClientSeconds += z - a
 		}
 		var selected, selectedRecent Bytes
-		recent := f.End == last && q.To >= last && now-last <= sampleSeconds*3 && f.End-f.Start <= sampleSeconds*3
+		recent := f.End == last && q.To >= last && now >= last && now-last <= sampleSeconds*3 && f.End-f.Start <= sampleSeconds*3
 		if recent {
-			r.CurrentSeconds = f.End - f.Start
+			r.CurrentSeconds = float64(f.End - f.Start)
+			// A short rollup can end at the live sample's timestamp but
+			// contains more bytes than that sample alone.
+			if t := h.latestTiming; t.start == f.Start && t.end == f.End && t.seconds > 0 {
+				r.CurrentSeconds = t.seconds
+			}
 		}
 		for _, v := range f.Values {
 			// Clip per entity first, including integer rounding, so that the
