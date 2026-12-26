@@ -166,3 +166,57 @@ func TestQualityRedialAlertAcrossUnknown(t *testing.T) {
 		}
 	}
 }
+
+func TestQualityOutletSelection(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		before, after []string
+		count         int64
+	}{
+		{"remove only online outlet", []string{"primary", "backup"}, []string{"backup"}, 0},
+		{"replace all outlets", []string{"primary"}, []string{"backup"}, 0},
+		{"retained outlet fails", []string{"primary", "backup"}, []string{"primary", "backup"}, 1},
+		{"reorder and fail", []string{"primary", "backup"}, []string{"backup", "primary"}, 1},
+		{"add offline outlet while primary fails", []string{"primary"}, []string{"primary", "backup"}, 1},
+		{"remove offline outlet while primary fails", []string{"primary", "backup"}, []string{"primary"}, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			app, _ := isolatedService(t)
+			r := app.r
+			s := Sampler{lanName: "lan", networks: map[string]Network{"lan": relayLAN(), "backup": {Up: false}}}
+			for i := 0; i < 3; i++ {
+				now := t0 + int64(i)*5
+				r.now = func() time.Time { return time.Unix(now, 0) }
+				names := tc.after
+				if i == 0 {
+					names = tc.before
+				}
+				s.networks["primary"] = Network{Up: i == 0, L3: "eth1"}
+				o := Observation{Frame: Frame{Start: now - 5, End: now}, Entities: map[string]Entity{}}
+				lans, wans := s.selectNetworks(&o, trafficConfig{WANs: names})
+				s.interfaces(&o, lans, wans, map[string]Link{"eth1": {Index: "2", Up: i == 0, Role: "wan"}, "br-lan": {Index: "1", Up: true, Role: "lan"}})
+				app.server.publish(r, o, 5, true)
+				if !r.Latest().Valid {
+					t.Fatal("invalid sample")
+				}
+			}
+			var v struct {
+				Days    []qualityDay
+				Changes []qualityChange
+			}
+			if err := r.Read(context.Background(), "quality.summary", map[string]int64{"from": t0, "to": t0 + 10}, &v); err != nil {
+				t.Fatal(err)
+			}
+			if len(v.Days) != 1 {
+				t.Fatal(v)
+			}
+			d := v.Days[0]
+			if d.Count != tc.count || d.Covered != 10 || d.Offline != 5 || d.Longest != 5 || r.Signals()["quality.wanDown"] != 1 || r.Signals()["quality.redials"] != 0 {
+				t.Errorf("summary=%+v signals=%v", v, r.Signals())
+			}
+			if len(v.Changes) != int(tc.count) || tc.count == 1 && v.Changes[0] != (qualityChange{At: t0 + 5, Name: "primary", Kind: "wan.down"}) {
+				t.Errorf("unexpected changes: %+v", v.Changes)
+			}
+		})
+	}
+}

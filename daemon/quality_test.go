@@ -316,3 +316,41 @@ func TestQualityStaggeredOutage(t *testing.T) {
 		t.Fatalf("one outage split by a second coverage gap: %+v", spans)
 	}
 }
+
+func TestQualityRemainingOutletEvidence(t *testing.T) {
+	up := WANState{Name: "primary", Known: true, Up: true}
+	down := WANState{Name: "primary", Known: true}
+	backup := WANState{Name: "backup", Known: true, Up: true}
+	unknown := WANState{Name: "backup"}
+	for _, tc := range []struct {
+		name   string
+		frames [][]WANState
+		step   int64
+		want   bool
+	}{
+		{"backup removed after primary failed", [][]WANState{{up, backup}, {down, backup}, {down}}, 5, false},
+		{"pending failure removed with outlet", [][]WANState{{up, unknown}, {down, unknown}, {{Name: "backup", Known: true}}}, 5, false},
+		{"backup restored before removal", [][]WANState{{up, unknown}, {down, unknown}, {{Name: "primary"}, backup}, {down}}, 5, false},
+		{"pending failure retained", [][]WANState{{up, unknown}, {down, unknown}, {down}}, 5, true},
+		{"continuous beyond unknown TTL", [][]WANState{{up}, {down}}, 300, true},
+		{"gap breaks continuity", [][]WANState{{up}, {down}}, 301, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := newQuality()
+			r := newRuntime(nil, nil)
+			for i, ws := range append(tc.frames, tc.frames[len(tc.frames)-1]) {
+				s := Sample{Valid: true, Telemetry: Telemetry{WANs: ws}}
+				s.End = 1000 + int64(i)*tc.step
+				if i == len(tc.frames) {
+					s.End = 1000 + int64(i-1)*tc.step + 5 // Close the final coverage span.
+				}
+				r.now = func() time.Time { return time.Unix(s.End, 0) }
+				m.Sample(r, s)
+			}
+			spans := m.Snapshot().(qualityHistory).Spans
+			if len(spans) == 0 || !spans[len(spans)-1].Down || spans[len(spans)-1].Incident != tc.want {
+				t.Fatalf("spans=%+v", spans)
+			}
+		})
+	}
+}

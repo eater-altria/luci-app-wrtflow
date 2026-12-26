@@ -121,7 +121,7 @@ const qualityTransitionTTL = 60
 type qualityWANBaseline struct {
 	WANState
 	at       int64
-	onlineAt int64 // Last up observation since the last confirmed aggregate outage.
+	onlineAt int64 // Up evidence pending aggregate confirmation.
 }
 
 type qualityState struct {
@@ -322,7 +322,7 @@ func (q *qualityState) sample(r *Runtime, s Sample) {
 	}
 	next := map[string]qualityWANBaseline{}
 	unknown := len(s.Telemetry.WANs) == 0
-	up, recentlyOnline := false, false
+	up, outageEvidence := false, false
 	for i, w := range s.Telemetry.WANs {
 		if !s.Valid || i >= 64 {
 			unknown = true
@@ -398,20 +398,26 @@ func (q *qualityState) sample(r *Runtime, s Sample) {
 		// Keep evidence only for the same selected interface, without
 		// extending the deadline or creating coverage during the gap.
 		var onlineAt int64
-		if ok && old.onlineAt > 0 && now-old.onlineAt <= qualityTransitionTTL {
-			onlineAt = old.onlineAt
-			recentlyOnline = true
-		}
 		if w.Up {
 			onlineAt = now
+		} else if ok && old.onlineAt > 0 && (old.onlineAt == q.at || now-old.onlineAt <= qualityTransitionTTL) {
+			// Adjacent known samples use the normal continuity limit. Only
+			// evidence carried over unknown samples has the shorter TTL.
+			onlineAt = old.onlineAt
+			outageEvidence = true
 		}
 		next[w.Name] = qualityWANBaseline{WANState: w, at: now, onlineAt: onlineAt}
 	}
-	q.incident = continuous && !up && !unknown && (q.wan == "up" || recentlyOnline)
-	if !up && !unknown {
+	// The previous aggregate may have been up only through a removed WAN.
+	q.incident = !up && !unknown && outageEvidence
+	if up || !unknown {
+		// A confirmed failure while another outlet is up cannot become
+		// a new outage later just because the other outlet is deselected.
 		for name, baseline := range next {
-			baseline.onlineAt = 0
-			next[name] = baseline
+			if !baseline.Up && baseline.onlineAt != 0 {
+				baseline.onlineAt = 0
+				next[name] = baseline
+			}
 		}
 	}
 	q.prev = next
