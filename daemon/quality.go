@@ -122,8 +122,10 @@ const qualityTransitionTTL = 60
 
 type qualityWANBaseline struct {
 	WANState
-	at       int64
-	onlineAt int64 // Up evidence pending aggregate confirmation.
+	// Separate from the current telemetry: an outage may omit the protocol.
+	sessionProtocol string
+	at              int64
+	onlineAt        int64 // Up evidence pending aggregate confirmation.
 }
 
 type qualityState struct {
@@ -359,7 +361,8 @@ func (q *qualityState) sample(r *Runtime, s Sample) {
 			if ok && now-old.at <= qualityTransitionTTL {
 				// Preserve only the transition evidence. An old uptime must
 				// not turn an unknown -> up observation into another redial.
-				next[w.Name] = qualityWANBaseline{WANState: WANState{Up: old.Up}, at: old.at, onlineAt: old.onlineAt}
+				old.WANState = WANState{Up: old.Up}
+				next[w.Name] = old
 			}
 			continue
 		}
@@ -382,15 +385,14 @@ func (q *qualityState) sample(r *Runtime, s Sample) {
 		if ok && w.Up && (!old.Up || w.Uptime > 0 && w.Uptime < old.Uptime) {
 			q.addRedial(now)
 			emit("wan.redial", "")
-			switch w.Protocol {
-			case "pppoe":
+			switch {
+			case w.Protocol == "pppoe" && old.sessionProtocol == "pppoe":
 				q.Redials[len(q.Redials)-1].PPPoE++
 				q.Changes[len(q.Changes)-1].RedialType = "pppoe"
-			case "":
-			default:
-				if validNetwork.MatchString(w.Protocol) {
-					q.Changes[len(q.Changes)-1].RedialType = "other"
-				}
+			case w.Protocol == "pppoe" && old.sessionProtocol == "":
+				// No earlier protocol evidence. Keep this interface event unclassified.
+			case validNetwork.MatchString(w.Protocol):
+				q.Changes[len(q.Changes)-1].RedialType = "other"
 			}
 		}
 		for j, p := range []*string{&w.IPv4, &w.IPv6} {
@@ -436,7 +438,15 @@ func (q *qualityState) sample(r *Runtime, s Sample) {
 			onlineAt = old.onlineAt
 			outageEvidence = true
 		}
-		next[w.Name] = qualityWANBaseline{WANState: w, at: now, onlineAt: onlineAt}
+		// Only an online sample establishes a replacement session. A first
+		// known down sample can still identify the disconnected protocol.
+		// While down, missing data cannot erase evidence and a configured
+		// switch to PPPoE cannot turn the first dial into a redial.
+		protocol := w.Protocol
+		if ok && !w.Up && old.sessionProtocol != "" && (protocol == "" || protocol == "pppoe") {
+			protocol = old.sessionProtocol
+		}
+		next[w.Name] = qualityWANBaseline{WANState: w, at: now, onlineAt: onlineAt, sessionProtocol: protocol}
 	}
 	// The previous aggregate may have been up only through a removed WAN.
 	q.incident = !up && !unknown && outageEvidence
