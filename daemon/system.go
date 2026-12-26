@@ -57,6 +57,7 @@ func (sys *systemService) module() Module {
 		c := v.(systemConfig)
 		sys.options.Store(&c)
 		r.mu.Lock()
+		r.interval = int64(c.Interval)
 		r.bandwidth = [2]float64{c.DownMbps, c.UpMbps}
 		r.mu.Unlock()
 	}, Read: sys.read}

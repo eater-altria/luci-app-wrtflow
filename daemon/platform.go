@@ -126,6 +126,7 @@ type Runtime struct {
 	changed    chan struct{}
 	modules    map[string]Module
 	order      []string
+	interval   int64
 	bandwidth  [2]float64
 	now        func() time.Time
 	state      *stateStore
@@ -207,6 +208,14 @@ func queryLock(ctx context.Context, lock interface{ TryLock() bool }) error {
 	}
 }
 func (r *Runtime) Latest() Sample { r.mu.RLock(); defer r.mu.RUnlock(); return r.latest }
+func (r *Runtime) SampleInterval() int64 {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if r.interval < 1 {
+		return sampleSeconds
+	}
+	return r.interval
+}
 func (r *Runtime) Bandwidth() (downMbps, upMbps float64) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
