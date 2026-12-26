@@ -78,7 +78,11 @@ func recordBoot(r *Runtime, path string) {
 	}
 	if !known && err == nil {
 		var p pendingReboot
-		if decodeArgs(raw, &p) == nil && len(p.Digest) == len(digest) && p.After < 1<<53-1<<20 {
+		// Ignore missing and implausibly high receipts. Production boot
+		// cursors are in Unix microseconds. The date ceiling leaves room
+		// for repeated restarts and subsequent events below JS precision.
+		const maxBootCursor = 7258118400 * 1000000 // 2200-01-01 UTC
+		if decodeArgs(raw, &p) == nil && len(p.Digest) == len(digest) && p.After > 0 && p.After <= maxBootCursor {
 			// A clock correction can put the fresh wall-based cursor
 			// behind an interrupted start. Reserve the old cursor before
 			// replay so another interruption cannot duplicate the event.

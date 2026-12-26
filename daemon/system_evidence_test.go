@@ -193,3 +193,39 @@ func TestRebootJournalRollbackAfterSecondInterruption(t *testing.T) {
 		t.Fatal("unsafe cursor in receipt was trusted")
 	}
 }
+
+func TestInvalidRebootJournalPreservesEventHistory(t *testing.T) {
+	const id = "920763cd-6956-46ff-bddc-a8eb93af459b"
+	digest := sha256.Sum256([]byte(id))
+	for _, value := range []any{map[string]any{"digest": digest[:]}, pendingReboot{Digest: digest[:]}, pendingReboot{digest[:], 1<<53 - 1<<20 - 1}, pendingReboot{digest[:], 1<<53 - 1<<20 - 2}, pendingReboot{digest[:], ^uint64(0)}} {
+		dir := t.TempDir()
+		path := filepath.Join(dir, "id")
+		if err := os.WriteFile(path, []byte(id), 0600); err != nil {
+			t.Fatal(err)
+		}
+		s := &stateStore{dir: dir}
+		original := Event{ID: 11, At: t0, Kind: "wan.up", Level: "info"}
+		if err := s.write("events", []Event{original}); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.write("boot", value); err != nil {
+			t.Fatal(err)
+		}
+		for i := 0; i < 4; i++ {
+			r := isolatedRuntime()
+			r.state = &stateStore{dir: dir}
+			r.state.load(r)
+			r.seq += 1 << 16
+			r.bootCursor = r.seq
+			recordBoot(r, path)
+			r.Emit("system.start", "", "start", "info")
+			if err := r.state.save(r, ""); err != nil {
+				t.Fatal(err)
+			}
+			got := r.Events()
+			if len(got) != 2+i || got[0] != original || !validEvents(got) {
+				t.Fatalf("invalid journal %+v contaminated earlier history: %+v", value, got)
+			}
+		}
+	}
+}
