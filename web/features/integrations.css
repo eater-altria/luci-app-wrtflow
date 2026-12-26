@@ -93,3 +93,10 @@
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 190px), 1fr));
 }
+.wi-panel button:not(:disabled):hover {
+  color: white;
+}
+.wi-panel :is(button, input):focus-visible {
+  outline: 2px solid var(--accent-text);
+  outline-offset: 2px;
+}
