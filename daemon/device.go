@@ -60,6 +60,7 @@ type deviceView struct {
 }
 type deviceBook struct {
 	sync.Mutex
+	vendors map[string]string
 	records map[string]*deviceRecord
 	prev    int64
 	hints   deviceHintsCache
@@ -261,6 +262,9 @@ func (b *deviceBook) inventory(now int64, rich, compact bool) []deviceView {
 		}
 		if rich {
 			v.Vendor = deviceVendor(k)
+			if vendor := b.vendors[k[2:10]]; vendor != "" {
+				v.Vendor = vendor
+			}
 			if compact {
 				v.Timeline = nil
 			} else {

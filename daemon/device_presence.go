@@ -159,7 +159,9 @@ func (b *deviceBook) run(ctx context.Context, r *Runtime) {
 	}
 	ticker := time.NewTicker(20 * time.Second)
 	defer ticker.Stop()
+	var oui deviceOUICache
 	for {
+		b.refreshOUI(&oui, deviceOUIPath, 0)
 		sample := r.Latest()
 		lans := slices.Clone(sample.Telemetry.LANs)
 		if sample.LAN != "" && !slices.Contains(lans, sample.LAN) {

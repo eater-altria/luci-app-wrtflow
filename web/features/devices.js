@@ -67,6 +67,25 @@ function stats({ device: d, periods: p, series, connections }, ctx) {
   const s = p.selected
   const pct = (n) => (Number.isFinite(n) ? n.toFixed(1) + '%' : '—')
   const rate = (n) => format(n, true, ctx.bits)
+  const peak = (label, point) =>
+    point?.at > 0 && Number.isFinite(point.rate)
+      ? line(
+          label,
+          rate(point.rate) +
+            ' · ' +
+            when(point.at) +
+            (point.seconds ? ' · ' + duration(point.seconds) + '一帧' : '')
+        )
+      : ''
+  const measured = d.members.length === 1
+  const peaks = [
+    ['下载', s.measuredDown, s.frameDown],
+    ['上传', s.measuredUp, s.frameUp]
+  ]
+    .map(([name, sample, frame]) =>
+      measured && sample?.at ? peak(name + '实测峰值', sample) : peak(name + '最高帧均速', frame)
+    )
+    .join('')
   return `<h3>${glyph(d)} ${esc(ctx.privacy ? '设备详情' : d.name)} · ${states[d.state]}</h3>
 ${ctx.privacy ? '' : line('设备地址', d.members.map((k) => k.slice(2)).join(' / ')) + line('类型 · 厂商', (kinds[type(d)] || '其他') + ' · ' + (d.vendor || '未识别')) + line('分组 · 标签', [d.group, ...(d.profile.tags || [])].filter(Boolean).join(' · ') || '—') + line('备注', d.profile.note || '—')}
 ${line('首次发现', when(d.first)) + line('最后发现', when(d.last)) + line('连续在线', duration(d.continuous)) + line('累计在线', duration(d.online)) + line('已判定时段在线率', d.known ? pct((100 * d.online) / d.known) : '—')}
@@ -89,7 +108,7 @@ ${Object.entries({
     )
   })
   .join('')}
-${line('双向峰值', s.seconds ? rate(s.peak || 0) : '—') + line('峰值时间', when(s.peakAt)) + line('终端占比 · 排名', pct(s.sharePct) + ' · ' + (s.rank || '—'))}
+${peaks + line('双向最高帧均速', s.seconds ? rate(s.peak || 0) : '—') + line('对应帧起点', when(s.peakAt)) + line('终端占比 · 排名', pct(s.sharePct) + ' · ' + (s.rank || '—'))}
 ${d.members.length > 1 ? curve(series, ctx.bits) : ''}
 ${section(
   '在线时间线',

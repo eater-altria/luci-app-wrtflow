@@ -8,7 +8,30 @@ import (
 	"time"
 )
 
+// Implemented by histories with the F01 peak index. Legacy histories still
+// provide frame means, but cannot reconstruct missing sample peaks.
+type devicePeakIndex interface {
+	peak(from, to int64, key string) (float64, float64, int64, int64)
+}
+
+type devicePeak struct {
+	Rate    float64 `json:"rate"`
+	At      int64   `json:"at"`
+	Seconds int64   `json:"seconds,omitempty"`
+}
+
+func deviceFrameMax(best *devicePeak, rate float64, at, seconds int64) *devicePeak {
+	if best == nil || rate > best.Rate {
+		return &devicePeak{rate, at, seconds}
+	}
+	return best
+}
+
 type devicePeriod struct {
+	FrameDown    *devicePeak `json:"frameDown,omitempty"`
+	FrameUp      *devicePeak `json:"frameUp,omitempty"`
+	MeasuredDown *devicePeak `json:"measuredDown,omitempty"`
+	MeasuredUp   *devicePeak `json:"measuredUp,omitempty"`
 	Bytes
 	Seconds int64    `json:"seconds"`
 	Peak    float64  `json:"peak,omitempty"`
@@ -132,8 +155,12 @@ func (b *deviceBook) read(ctx context.Context, r *Runtime, op string, raw json.R
 		}
 		sel.add(part)
 		sel.Seconds += hi - lo
-		rate := (float64(part.Down) + float64(part.Up)) / float64(hi-lo)
-		if rate > sel.Peak {
+		// Use the original duration, avoiding integer rounding at query edges.
+		down, up := float64(sum.Down)/float64(n), float64(sum.Up)/float64(n)
+		sel.FrameDown = deviceFrameMax(sel.FrameDown, down, lo, n)
+		sel.FrameUp = deviceFrameMax(sel.FrameUp, up, lo, n)
+		rate := down + up
+		if rate > sel.Peak || sel.PeakAt == 0 {
 			sel.Peak = rate
 			sel.PeakAt = lo
 		}
@@ -146,6 +173,15 @@ func (b *deviceBook) read(ctx context.Context, r *Runtime, op string, raw json.R
 	})
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
+	}
+	if index, ok := any(h).(devicePeakIndex); ok && len(v.Members) == 1 && sel.Seconds > 0 {
+		down, up, dt, ut := index.peak(a.From, a.To, v.Key)
+		if dt > 0 {
+			sel.MeasuredDown = &devicePeak{Rate: down, At: dt}
+		}
+		if ut > 0 {
+			sel.MeasuredUp = &devicePeak{Rate: up, At: ut}
+		}
 	}
 	var total float64
 	for _, n := range totals {
