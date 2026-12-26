@@ -219,6 +219,7 @@ try {
   }
   await rangeAndPrivacy(regressions)
   await historyChanges(regressions)
+  await pausedNavigation(regressions)
   await compactOverview(regressions)
   assert.deepEqual(regressions, [])
   assert.deepEqual(errors, [])
@@ -519,4 +520,58 @@ async function compactOverview(regressions) {
   await page.touchscreen.tap(3, 5)
   assert.ok(await page.isHidden('#tooltip'))
   await page.close()
+}
+
+async function pausedNavigation(regressions) {
+  const p = await browser.newPage({ timezoneId: 'UTC' })
+  p.setDefaultTimeout(4000)
+  p.on('pageerror', (e) => errors.push(e.message))
+  const clock = 1788481197
+  const original = [clock - 600, clock]
+  let reads = 0
+  await p.route('**/session', (r) =>
+    r.fulfill({ json: { version: 1, data: { writable: true, token: 'fixture' } } })
+  )
+  await p.route('**/api', (r) => r.fulfill({ json: { version: 1, data: { downMbps: 500, upMbps: 100 } } }))
+  await p.route('**/data?*', async (r) => {
+    const n = reads++
+    const result = fixture(new URL(r.request().url()).searchParams, clock + n * 5)
+    if (n) {
+      for (const item of [result, ...result.rows]) item.currentSeconds = 0
+    }
+    await r.fulfill({ json: result })
+  })
+  const ready = async () => p.waitForSelector('#dashboard[aria-busy=false]')
+  const bounds = () => p.evaluate(() => [window.deviceCtx.from, window.deviceCtx.to])
+  await p.goto(origin + '/#devices')
+  await ready()
+  await p.click('#pause')
+  async function follow(selector) {
+    await Promise.all([p.waitForResponse((r) => r.url().includes('/data?')), p.click(selector)])
+    await ready()
+  }
+  await follow('#rows tr:first-child button.entry')
+  if (String(await bounds()) !== String(original)) regressions.push('P2 detail drift')
+  await follow('.back')
+  if (String(await bounds()) !== String(original)) regressions.push('P2 list drift')
+  assert.equal(await p.getAttribute('#pause', 'aria-label'), '恢复刷新')
+  await follow('[data-range=hour]')
+  const hour = await bounds()
+  assert.equal(hour[1] - hour[0], 3600)
+  assert.ok(hour[1] > clock)
+  assert.equal(await p.getAttribute('#pause', 'aria-label'), '恢复刷新')
+  await follow('#rows tr:first-child button.entry')
+  if (String(await bounds()) !== String(hour)) regressions.push('P2 new preset drift')
+  await follow('#pause')
+  assert.ok((await bounds())[1] > hour[1])
+  assert.equal(await p.getAttribute('#pause', 'aria-label'), '暂停刷新')
+  await follow('#navigation [data-view=overview]')
+  for (const id of ['live', 'usage']) {
+    assert.equal(await p.innerText('[data-card=' + id + '] strong'), '↓ —')
+    assert.equal(await p.innerText('[data-card=' + id + '] small'), '↑ —')
+  }
+  assert.match(await p.innerText('#stats .down .sub'), /^均速 /)
+  assert.doesNotMatch(await p.innerText('#rows'), /\/s/)
+  assert.notEqual(await p.innerText('#stats .down strong'), '—')
+  await p.close()
 }

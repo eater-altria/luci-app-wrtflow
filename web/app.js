@@ -31,7 +31,6 @@ const s = {
   paused: false
 }
 let data = null,
-  displayedRange,
   controller,
   timer,
   received = 0,
@@ -114,7 +113,7 @@ const host = featureHost($('feature'), connect, featureError)
 const extension = featureHost($('device-extension'), connect, featureError)
 function ctx() {
   const now = currentTime()
-  const [start, end] = datesFor(s.range, now, s.custom)
+  const [start, end] = (s.paused && s.bounds) || datesFor(s.range, now, s.custom)
   const page = s.page
   const history = s.view === 'devices' && data?.target === s.target ? data : null
   return {
@@ -137,8 +136,7 @@ function ctx() {
       $('download').close()
       exportData = exportSvg = null
       // Never join the extension refresh queue from one of its own callbacks.
-      const frozen = s.paused && displayedRange === s.range && data ? [data.from, data.to] : null
-      void load(true, false, frozen)
+      void load()
     },
     updateDevices({ names, visible, pinned }) {
       if (page !== s.page || s.view !== 'devices') return
@@ -206,7 +204,7 @@ function schedule() {
   timer = setTimeout(() => load(false), period)
 }
 
-async function load(interactive = true, rangeChanged = false, frozen = null) {
+async function load(interactive = true, rangeChanged = false) {
   if (failure === 'session') return
   clearTimeout(timer)
   controller?.abort()
@@ -215,6 +213,7 @@ async function load(interactive = true, rangeChanged = false, frozen = null) {
   if (s.external) {
     failure = false
     const context = ctx()
+    s.bounds = [context.from, context.to]
     $('period').textContent = stamp(context.from) + ' – ' + stamp(context.to)
     await host.update(
       modules[s.view],
@@ -237,7 +236,7 @@ async function load(interactive = true, rangeChanged = false, frozen = null) {
         })
       : null
   const timeout = setTimeout(() => request.abort(), 9000)
-  const [from, to] = frozen ?? datesFor(s.range, currentTime(), s.custom)
+  const [from, to] = (s.paused && s.bounds) || datesFor(s.range, currentTime(), s.custom)
   const params = new URLSearchParams({ from, to, target: s.target })
   const path = location.pathname.replace(/\/+$/, '') + '/data?' + params.toString()
   if (interactive) {
@@ -264,7 +263,8 @@ async function load(interactive = true, rangeChanged = false, frozen = null) {
       throw new Error('network')
     if (request !== controller) return
     data = next
-    displayedRange = s.range
+    // Relative presets resolve against the last collected frame, not wall time.
+    s.bounds = [next.from, next.to]
     received = Date.now()
     failure = false
     container.hidden = false
@@ -368,6 +368,7 @@ function go(view, target) {
 }
 window.addEventListener('hashchange', route)
 function range(preset, custom) {
+  s.bounds = null
   s.range = preset
   s.custom = custom || null
   if (preset === 'custom') s.paused = false
@@ -381,7 +382,7 @@ function fillDates(a, b) {
 }
 function dateDialog() {
   const now = currentTime()
-  const [a, b] = datesFor(s.range, now, s.custom)
+  const [a, b] = (s.paused && s.bounds) || datesFor(s.range, now, s.custom)
   fillDates(a < 0 ? now + a : a, b || Math.ceil(now / 60) * 60)
   $('date-note').textContent =
     '按浏览器本地时间查询，最长 ' +
@@ -679,7 +680,7 @@ const actions = {
     s.paused = !s.paused
     if (s.paused) {
       clearTimeout(timer)
-      if (controller) {
+      if (controller && s.bounds) {
         controller.abort()
         controller = null
         $('skeleton').hidden = true
