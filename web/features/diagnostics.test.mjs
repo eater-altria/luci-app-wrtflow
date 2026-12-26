@@ -1,0 +1,172 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { build } from 'esbuild'
+import { chromium } from 'playwright-core'
+import { readFile } from 'node:fs/promises'
+import { fileURLToPath } from 'node:url'
+
+test('traffic trend, gaps, paging, services and accessible mobile layout', async (t) => {
+  const dir = fileURLToPath(new URL('.', import.meta.url))
+  const { outputFiles } = await build({
+    stdin: {
+      contents:
+        "export {mount as diag} from './diagnostics.js';export {mount as services} from './services.js'",
+      resolveDir: dir
+    },
+    bundle: true,
+    write: false,
+    globalName: 'features'
+  })
+  const css = (
+    await Promise.all(
+      ['../style.css', 'diagnostics.css', 'services.css'].map((f) => readFile(dir + f, 'utf8'))
+    )
+  ).join('\n')
+  const browser = await chromium.launch({
+    channel: process.env.CHROME_CHANNEL || 'chrome',
+    headless: true,
+    args: ['--disable-background-networking']
+  })
+  t.after(() => browser.close())
+  for (const [width, colorScheme] of [
+    [320, 'light'],
+    [320, 'dark'],
+    [1024, 'light']
+  ]) {
+    const page = await browser.newPage({
+      offline: true,
+      colorScheme,
+      hasTouch: true,
+      viewport: { width, height: 840 },
+      timezoneId: 'UTC'
+    })
+    page.setDefaultTimeout(2500)
+    await page.setContent(
+      '<!doctype html><html lang="zh"><title>Traffic</title><main style="padding:16px"></main></html>'
+    )
+    await page.addStyleTag({ content: css })
+    await page.addScriptTag({ content: outputFiles[0].text })
+    await page.addScriptTag({ path: fileURLToPath(import.meta.resolve('axe-core/axe.min.js')) })
+    await page.evaluate(async () => {
+      const from = 1700000000
+      const history = Array.from({ length: 96 }, (_, i) => ({
+        from: from + i * 60,
+        to: from + (i + 1) * 60,
+        seconds: i === 1 ? 0 : i === 2 ? 15 : 60,
+        down: i === 1 ? 0 : (i - 45) * 1000,
+        up: i === 1 ? 0 : (10 - i) * 500
+      }))
+      const services = ['udp', 'tcp'].map((proto, i) => ({
+        proto,
+        name: 'private-' + proto,
+        ip: '192.168.0.5',
+        external: 443,
+        port: 8443,
+        down: 10,
+        up: 15,
+        seconds: 60,
+        hairpinSeconds: i ? 0 : 60,
+        hairpinDown: 2,
+        hairpinUp: 4
+      }))
+      window.payload = { history, telemetry: {}, issues: [], meters: {}, services }
+      window.ctx = {
+        from,
+        to: from + 5760,
+        read: async () => payload,
+        writable: true,
+        signal: new AbortController().signal,
+        refresh: (f) => (window.reloadTraffic = f),
+        config: async () => ({}),
+        go: (v) => (window.dest = v)
+      }
+      window.root = document.querySelector('main')
+      await features.diag(root, ctx)
+    })
+    const audit = async () => {
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true)
+      await page.evaluate(() =>
+        Promise.all(
+          document
+            .getAnimations()
+            .filter((a) => a instanceof CSSTransition)
+            .map((a) => a.finished.catch(() => {}))
+        )
+      )
+      assert.ok(
+        await page.evaluate(() =>
+          [...document.querySelectorAll('button,summary,input,select,textarea,[role=slider]')]
+            .filter((e) => e.offsetWidth)
+            .every((e) => Math.min(e.offsetWidth, e.offsetHeight) >= 44)
+        )
+      )
+      const errors = await page.evaluate(async () =>
+        (
+          await axe.run(document.querySelector('main'), {
+            runOnly: { type: 'tag', values: ['wcag2a', 'wcag2aa', 'wcag21aa'] }
+          })
+        ).violations.map((v) => [v.id, v.nodes.map((n) => [n.target, n.failureSummary])])
+      )
+      assert.deepEqual(errors, [])
+    }
+    const chart = page.getByRole('slider')
+    assert.equal(await chart.count(), 1)
+    assert.equal(await page.locator('[data-zero]').count(), 1)
+    await page.getByRole('button', { name: '查看转发服务' }).click()
+    assert.equal(await page.evaluate(() => dest), 'services')
+    await page.locator('[data-editor] summary').click()
+    await page.locator('input[name=wans]').fill('unsaved')
+    await page.locator('[data-explain] summary').click()
+    await audit()
+    assert.equal(await page.locator('[data-bin]').count(), 6)
+    assert.equal(
+      await page
+        .locator('path[data-series="down"]')
+        .getAttribute('d')
+        .then((x) => x.match(/M/g).length),
+      2
+    )
+    await chart.press('Home')
+    assert.match(await chart.getAttribute('aria-valuetext'), /−45 KB/)
+    await chart.press('ArrowRight')
+    assert.match(await chart.getAttribute('aria-valuetext'), /无共同覆盖/)
+    await chart.press('ArrowRight')
+    assert.match(await chart.getAttribute('aria-valuetext'), /15 秒/)
+    await page.evaluate(() => reloadTraffic())
+    assert.equal(await chart.getAttribute('aria-valuenow'), '3')
+    assert.equal(await page.locator('input[name=wans]').inputValue(), 'unsaved')
+    assert.equal(await page.locator('[data-explain]').evaluate((e) => e.open), true)
+    assert.equal(await chart.evaluate((e) => document.activeElement === e), true)
+    await chart.press('End')
+    await chart.hover({ position: { x: 10, y: 50 } })
+    assert.ok(Number(await chart.getAttribute('aria-valuenow')) < 10)
+    await chart.tap({ position: { x: 100, y: 50 } })
+    assert.ok(Number(await chart.getAttribute('aria-valuenow')) > 10)
+    await page.getByRole('button', { name: '下一页' }).click()
+    assert.equal(await page.locator('[data-bin]').first().getAttribute('data-bin'), '89')
+    await audit()
+    await page.locator('[data-bin]').first().click()
+    assert.equal(await chart.getAttribute('aria-valuenow'), '90')
+    await page.evaluate(async () => {
+      payload.history.forEach((b) => (b.seconds = 0))
+      await reloadTraffic()
+    })
+    assert.equal(await chart.count(), 0)
+    assert.match(await page.locator('main').innerText(), /没有共同覆盖/)
+    await page.evaluate(() => features.services(root, ctx))
+    assert.equal(await page.locator('[data-protocol]').count(), 2)
+    await page.getByRole('button', { name: 'UDP', exact: true }).click()
+    await page.evaluate(() => reloadTraffic())
+    assert.equal(await page.locator('[data-protocol]:visible').count(), 1)
+    assert.equal(await page.locator('[data-protocol]:visible').getAttribute('data-protocol'), 'udp')
+    assert.match(await page.locator('[data-protocol]:visible').innerText(), /外网入站[\s\S]*内网回流/)
+    await page.locator('summary').click()
+    await page.locator('[data-add]').click()
+    await page.getByRole('button', { name: '查看计量诊断' }).click()
+    assert.equal(await page.evaluate(() => dest), 'diagnostics')
+    await audit()
+    await page.evaluate(() => features.services(root, { ...ctx, privacy: true }))
+    assert.doesNotMatch(await page.locator('main').innerHTML(), /private-|192\.168|8443/)
+    await page.close()
+  }
+})

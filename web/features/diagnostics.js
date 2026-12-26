@@ -29,7 +29,7 @@ function saveExclusive(task, signal) {
   pending = next.catch(() => {})
   return next
 }
-export function connect(root, ctx, method, render, editor, parse) {
+export function connect(root, ctx, method, render, editor, parse, bind) {
   const view = root.querySelector('[data-live]')
   const config = root.querySelector('[data-editor]')
   let seq = 0
@@ -39,7 +39,14 @@ export function connect(root, ctx, method, render, editor, parse) {
     try {
       const data = await ctx.read(method, { from: ctx.from, to: ctx.to })
       if (!ctx.signal.aborted && seq === current) {
+        const expanded = view.querySelector('[data-explain]')?.open
+        const focus = view.contains(document.activeElement) ? document.activeElement.dataset.keep : null
         view.innerHTML = render(data, ctx)
+        if (expanded && view.querySelector('[data-explain]'))
+          view.querySelector('[data-explain]').open = true
+        bind?.(view, data, ctx)
+        if (focus)
+          view.querySelector('[data-keep="' + CSS.escape(focus) + '"]')?.focus({ preventScroll: true })
         if (
           method === 'traffic.diagnostics' &&
           typeof data.defaultLAN === 'string' &&
@@ -198,6 +205,164 @@ function parse(form, defaultLAN) {
   }
   return c
 }
+const pageSize = 6
+const signed = (n) => (n > 0 ? '+' : '') + measured(n)
+function binCoverage(b) {
+  const span = b.to - b.from
+  return b.seconds === span
+    ? '完整覆盖 ' + duration(span)
+    : '部分覆盖 ' + b.seconds + ' 秒 / ' + span + ' 秒'
+}
+function period(b) {
+  const start = stamp(b.from, 'export'),
+    end = stamp(b.to, 'export')
+  return start + ' – ' + (start.slice(0, 10) === end.slice(0, 10) ? end.slice(11) : end)
+}
+function trend(history, ctx) {
+  let last = ctx.from
+  const parts = { down: [], up: [] }
+  let max = 0
+  for (const b of history) {
+    if (
+      !Number.isSafeInteger(b.from) ||
+      !Number.isSafeInteger(b.to) ||
+      b.from < last ||
+      b.to > ctx.to ||
+      b.from >= b.to ||
+      !Number.isSafeInteger(b.seconds) ||
+      b.seconds < 0 ||
+      b.seconds > b.to - b.from
+    )
+      throw Error()
+    last = b.to
+    if (!b.seconds) continue
+    if (![b.down, b.up].every((v) => Number.isInteger(v) && Math.abs(v) <= 2 ** 63)) throw Error()
+    max = Math.max(max, Math.abs(b.down), Math.abs(b.up))
+  }
+  const hasData = history.some((b) => b.seconds)
+  if (!hasData) return '<p>所选时段没有共同覆盖。请检查外网、终端和路由器自身的覆盖时长。</p>'
+  const step = 10 ** Math.floor(Math.log10(max || 1))
+  const scale = Math.ceil((max || 1) / step) * step
+  const x = (t) => (1000 * (t - ctx.from)) / (ctx.to - ctx.from)
+  let gaps = ''
+  last = ctx.from
+  for (const b of history) {
+    const start = x(b.from),
+      end = x(b.to)
+    if (!b.seconds || last < b.from)
+      gaps +=
+        '<rect x="' + x(last) + '" width="' + ((b.seconds ? start : end) - x(last)) + '" height="200" />'
+    if (b.seconds) {
+      for (const key of ['down', 'up']) {
+        const y = 100 - (94 * b[key]) / scale
+        // A short capped segment keeps a single covered bucket visible between gaps.
+        const op = last === b.from && parts[key].length && parts[key].at(-1) !== '' ? 'L' : 'M'
+        parts[key].push(op + (start + end) / 2 + ' ' + y + 'h0.01')
+      }
+    } else {
+      parts.down.push('')
+      parts.up.push('')
+    }
+    last = b.to
+  }
+  if (last < ctx.to) gaps += '<rect x="' + x(last) + '" width="' + (1000 - x(last)) + '" height="200" />'
+  const time = (t) => stamp(t, ctx.to - ctx.from >= 86400 ? 'full' : 'hms')
+  return `<div class="wf-diag-legend"><strong>下载差异</strong><strong>上传差异</strong></div>
+ <div class="wf-diag-chart">
+ <div class="wf-diag-axis" aria-hidden="true"><span>${signed(scale)}</span><span>0 B</span><span>${signed(-scale)}</span></div>
+ <div class="wf-diag-plot" role="slider" tabindex="0" aria-label="外网差异点读" aria-valuemin="1" aria-valuemax="${history.length}" data-keep="plot">
+ <svg aria-hidden="true" viewBox="0 0 1000 200" preserveAspectRatio="none">
+ <g fill="var(--track)">${gaps}</g>
+ <path d="M0 6H1000M0 53H1000M0 147H1000M0 194H1000" stroke="var(--line)"/>
+ <path d="M0 100H1000" stroke="var(--muted)" data-zero=""/>
+ ${['down', 'up'].map((k) => `<path data-series="${k}" d="${parts[k].join(' ')}"/>`).join('')}
+ </svg><div class="wf-diag-cursor"><i></i><i></i></div></div>
+ <div class="wf-diag-times"><span>${time(ctx.from)}</span><span>${time(ctx.to)}</span></div></div>
+ <div class="wf-diag-reading" data-scale="${scale}"></div>
+ <small>移动鼠标、触摸或用方向键点读，Home 和 End 可跳到首尾。灰色断点表示缺少共同覆盖，部分覆盖只计实测流量。</small>
+ <div class="wf-diag-pages"><button type="button" data-keep="prev">上一页</button><span role="status"></span><button type="button" data-keep="next">下一页</button></div>
+ <div class="wf-diag-list"></div>`
+}
+
+function bindTrend(view, { history }, ctx, state) {
+  const plot = view.querySelector('.wf-diag-plot')
+  if (!plot) return
+  const reading = view.querySelector('.wf-diag-reading'),
+    cursor = plot.querySelector('.wf-diag-cursor')
+  const count = history.length
+  const select = (index) => {
+    state.index = Math.min(count - 1, Math.max(0, index))
+    const b = history[state.index]
+    const label = period(b)
+    const info = b.seconds
+      ? '下载 ' + signed(b.down) + '，上传 ' + signed(b.up) + '，' + binCoverage(b)
+      : '无共同覆盖'
+    plot.setAttribute('aria-valuenow', state.index + 1)
+    plot.setAttribute('aria-valuetext', label + '，' + info)
+    cursor.style.left = (100 * ((b.from + b.to) / 2 - ctx.from)) / (ctx.to - ctx.from) + '%'
+    ;['down', 'up'].forEach((k, i) => {
+      const dot = cursor.children[i]
+      dot.hidden = !b.seconds
+      if (b.seconds) dot.style.top = 50 - (47 * b[k]) / Number(reading.dataset.scale) + '%'
+    })
+    reading.innerHTML = `<small>${label}</small>${b.seconds ? `<strong>↓ ${signed(b.down)}</strong> <strong>↑ ${signed(b.up)}</strong><small>${binCoverage(b)}</small>` : '无共同覆盖'}`
+  }
+  const pointer = (e) => {
+    const rect = plot.getBoundingClientRect()
+    const time = ctx.from + ((e.clientX - rect.left) / rect.width) * (ctx.to - ctx.from)
+    const i = history.findIndex((b) => b.to > time)
+    select(i < 0 ? count - 1 : i)
+  }
+  plot.onpointerdown = pointer
+  plot.onpointermove = (e) => {
+    if (e.pointerType === 'mouse' || e.buttons) pointer(e)
+  }
+  plot.onkeydown = (e) => {
+    const jump = {
+      ArrowLeft: state.index - 1,
+      ArrowDown: state.index - 1,
+      ArrowRight: state.index + 1,
+      ArrowUp: state.index + 1,
+      Home: 0,
+      End: count - 1,
+      PageUp: state.index + pageSize,
+      PageDown: state.index - pageSize
+    }
+    if (!Object.hasOwn(jump, e.key)) return
+    e.preventDefault()
+    select(jump[e.key])
+  }
+  const pages = view.querySelector('.wf-diag-pages'),
+    list = view.querySelector('.wf-diag-list')
+  const show = (page) => {
+    const total = Math.ceil(count / pageSize)
+    state.page = Math.max(0, Math.min(page, total - 1))
+    pages.querySelector('span').textContent = state.page + 1 + ' / ' + total + ' 页'
+    pages.firstElementChild.disabled = !state.page
+    pages.lastElementChild.disabled = state.page === total - 1
+    const end = count - state.page * pageSize
+    list.innerHTML = history
+      .slice(Math.max(0, end - pageSize), end)
+      .reverse()
+      .map(
+        (b, i) =>
+          `<button type="button" data-bin="${end - 1 - i}" data-keep="bin${i}"><span>${period(b)}</span>${b.seconds ? `<strong>↓ ${signed(b.down)}</strong><strong>↑ ${signed(b.up)}</strong><small>${binCoverage(b)}</small>` : '<small>无共同覆盖</small>'}</button>`
+      )
+      .join('')
+  }
+  pages.firstElementChild.onclick = () => show(state.page - 1)
+  pages.lastElementChild.onclick = () => show(state.page + 1)
+  list.onclick = (e) => {
+    const row = e.target.closest('[data-bin]')
+    if (row) {
+      select(Number(row.dataset.bin))
+      plot.focus()
+    }
+  }
+  select(state.index ?? count - 1)
+  show(state.page ?? 0)
+}
+
 function report({ telemetry: t, issues, meters, history, difference, hardwareOffload }, ctx) {
   if (!Array.isArray(issues) || !Array.isArray(history) || history.length > 96 || !meters || !t)
     throw Error()
@@ -214,41 +379,21 @@ function report({ telemetry: t, issues, meters, history, difference, hardwareOff
       return `<article><strong>${label}</strong><div>↓ ${measured(m.down)}　↑ ${measured(m.up)}</div><small>${coverage(m.seconds, ctx)}</small></article>`
     })
     .join('')
-  const bins = history.filter((b) => b.seconds > 0)
-  const max = Math.max(1, ...bins.flatMap((b) => [Math.abs(b.down), Math.abs(b.up)]))
-  const line = (value) =>
-    `<div class="wf-diag-bar" data-sign="${value < 0 ? 'minus' : 'plus'}"><i style="width:${(Math.abs(value) * 50) / max}%"></i></div>`
   return `<section><h3>当前采集状态</h3><ul>${links || '<li>没有外网状态</li>'}</ul>
  <p>内网 ${ctx.privacy ? (t.lans || []).length + ' 个' : (t.lans || []).map(esc).join('、') || '未获取'} · 终端规则${t.rules ? '已加载' : '未就绪'} · 软件卸载${t.softwareOffload ? '已开启' : '未报告开启'} · 硬件卸载${hardwareOffload ? '已开启' : '未报告开启'}</p>
  ${issues.map((i) => `<div class="wf-diag-note"><strong>${esc(i.message)}</strong><div>${esc(i.advice)}</div></div>`).join('') || '<p>当前未报告采集异常。</p>'}</section>
  <section><h3>流量与覆盖</h3><div class="wf-diag-grid">${rows || '<p>所选时段暂无计量数据。</p>'}</div></section>
- <section><h3>外网差异</h3><p>外网减去终端和路由器自身流量，仅比较共同覆盖时段。负值向左，正值向右。部分内核的出口计数每包包含额外 14 字节以太网头。封装和代理都会影响差异，不能据此判断未归属流量。</p>
+ <section><h3>外网差异</h3><p>外网减去终端和路由器自身流量，仅比较共同覆盖时段。零轴上方为正，下方为负。</p>
  ${difference?.seconds ? `<p><strong>↓ ${measured(difference.down)}　↑ ${measured(difference.up)}</strong> · 共同覆盖 ${coverage(difference.seconds, ctx)}</p>` : ''}
- ${
-   bins.length
-     ? `<div class="wf-diag-list" tabindex="0" role="region" aria-label="差异历史">${history
-         .slice()
-         .reverse()
-         .map((b) => {
-           if (
-             !Number.isSafeInteger(b.from) ||
-             !Number.isSafeInteger(b.to) ||
-             !Number.isSafeInteger(b.seconds) ||
-             b.seconds < 0 ||
-             b.seconds > b.to - b.from ||
-             b.from >= b.to ||
-             b.from < ctx.from ||
-             b.to > ctx.to
-           )
-             throw Error()
-           return `<article><small>${stamp(b.from)} – ${stamp(b.to, 'hms')} · ${b.seconds ? duration(b.seconds) : '无共同覆盖'}</small>${b.seconds ? `<div>↓ ${measured(b.down)}${line(b.down)}</div><div>↑ ${measured(b.up)}${line(b.up)}</div>` : ''}</article>`
-         })
-         .join('')}</div>`
-     : '<p>所选时段没有共同覆盖。</p>'
- }</section>`
+ ${trend(history, ctx)}
+ <details data-explain><summary data-keep="explain">为什么会有差异？</summary><p>部分内核的出口计数每包包含额外 14 字节以太网头。封装和代理都会影响差异，不能据此判断未归属流量。</p></details></section>`
 }
 export async function mount(root, ctx) {
   root.innerHTML =
-    '<div class="wf-diag"><h2>计量诊断</h2><div data-live>正在读取…</div><section data-editor></section></div>'
-  await connect(root, ctx, 'traffic.diagnostics', report, editor, parse)
+    '<div class="wf-diag"><div class="wf-diag-head"><h2>计量诊断</h2><button type="button" data-services>查看转发服务</button></div><div data-live>正在读取…</div><section data-editor></section></div>'
+  root.querySelector('[data-services]').onclick = () => ctx.go('services')
+  const state = {}
+  await connect(root, ctx, 'traffic.diagnostics', report, editor, parse, (view, data, context) =>
+    bindTrend(view, data, context, state)
+  )
 }
