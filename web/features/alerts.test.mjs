@@ -103,3 +103,90 @@ test('alerts preserves edits and masks, revokes access immediately and uses rout
     await browser.close()
   }
 })
+
+// A standalone feature worktree may not include the shell yet. In that
+// case point ALERT_HOST at the host.js from an archived integration tree.
+const hostPath = process.env.ALERT_HOST || './web/host.js'
+test(
+  'host revokes alert access while an older status request is blocked',
+  { skip: !require('node:fs').existsSync(hostPath) },
+  async () => {
+    const bundle = buildSync({
+      stdin: {
+        contents: `export {featureHost} from ${JSON.stringify(hostPath)};export {mount} from './web/features/alerts.js'`,
+        resolveDir: process.cwd()
+      },
+      bundle: true,
+      write: false,
+      globalName: 'bundle'
+    })
+    const browser = await chromium.launch({
+      channel: process.env.CHROME_CHANNEL || 'chrome',
+      args: ['--disable-background-networking']
+    })
+    try {
+      const page = await browser.newPage({ offline: true, viewport: { width: 320, height: 900 } })
+      await page.setContent('<main></main>')
+      await page.addScriptTag({ content: bundle.outputFiles[0].text })
+      const result = await page.evaluate(async () => {
+        let writes = 0,
+          blocked,
+          release,
+          started
+        const ready = new Promise((resolve) => (started = resolve))
+        const ctx = { privacy: false, now: 100, toast() {} }
+        const host = bundle.featureHost(
+          document.querySelector('main'),
+          async () => ({
+            writable: true,
+            config: async () => ({
+              channels: [{ kind: 'smtp', enabled: true, from: 'private@example.invalid' }]
+            }),
+            read: async (k) => {
+              if (blocked) {
+                started()
+                await blocked
+              }
+              return k.endsWith('status') ? { states: { r: { mute: 200 } } } : { alerts: [] }
+            },
+            write: async () => {
+              writes++
+            },
+            save: async () => {
+              writes++
+              return {}
+            }
+          }),
+          (e) => {
+            throw e
+          }
+        )
+        await host.update(bundle.mount, ctx)
+        await new Promise((resolve) => setTimeout(resolve, 0))
+        const button = document.querySelector('[data-action=test]'),
+          form = document.querySelector('form')
+        if (!button || !form) throw Error('expected writable fixture')
+        blocked = new Promise((resolve) => (release = resolve))
+        const pending = host.update(bundle.mount, { ...ctx, now: 105 })
+        await ready
+        const privacy = host.update(bundle.mount, { ...ctx, privacy: true })
+        await new Promise((resolve) => setTimeout(resolve, 0))
+        const visible = !!document.querySelector('[name=from]')
+        button.click()
+        form.requestSubmit()
+        release()
+        await pending
+        await privacy
+        await new Promise((resolve) => setTimeout(resolve, 0))
+        return {
+          visible,
+          writes,
+          hiddenAfter: !document.querySelector('[name=from],.al-save,[data-action=test]')
+        }
+      })
+      assert.deepEqual(result, { visible: false, writes: 0, hiddenAfter: true })
+    } finally {
+      await browser.close()
+    }
+  }
+)

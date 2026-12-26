@@ -2,7 +2,10 @@ package main
 
 import (
 	"context"
+	"math"
 	"math/big"
+	"slices"
+	"strings"
 	"time"
 )
 
@@ -18,7 +21,28 @@ func alertStart(t time.Time, w string) int64 {
 	case "30d":
 		return t.Unix() - 30*86400
 	}
-	return time.Date(y, m, d, 0, 0, 0, 0, t.Location()).Unix()
+	// Normalize a week crossing a month in UTC before resolving local time.
+	// A zone may skip or repeat midnight. Find the first second of the date.
+	date := time.Date(y, m, d, 0, 0, 0, 0, time.UTC)
+	y, m, d = date.Date()
+	start := time.Date(y, m, d, 0, 0, 0, 0, t.Location())
+	atOrAfter := func(at int64) bool {
+		yy, mm, dd := time.Unix(at, 0).In(t.Location()).Date()
+		return yy > y || yy == y && (mm > m || mm == m && dd >= d)
+	}
+	if atOrAfter(start.Unix()) && !atOrAfter(start.Unix()-1) {
+		return start.Unix()
+	}
+	lo, hi := date.Unix()-36*3600, date.Unix()+36*3600
+	for lo < hi {
+		mid := lo + (hi-lo)/2
+		if atOrAfter(mid) {
+			hi = mid
+		} else {
+			lo = mid + 1
+		}
+	}
+	return lo
 }
 
 type alertMeter struct {
@@ -33,8 +57,18 @@ func alertMembers(target string, devices []DeviceInfo) alertMeter {
 		m.keys["wan"] = true
 		return m
 	}
+	// A stored MAC stays the rule and history key. Resolve its current
+	// logical device for this evaluation only, so splits take effect too.
+	group, grouped := strings.CutPrefix(target, "g:")
 	for _, d := range devices {
-		if d.Archived || d.Key != target && "g:"+d.Group != target {
+		if d.Archived {
+			continue
+		}
+		if grouped {
+			if group == "" || d.Group != group {
+				continue
+			}
+		} else if d.Key != target && !slices.Contains(d.Members, target) {
 			continue
 		}
 		m.keys[d.Key] = true
@@ -46,6 +80,9 @@ func alertMembers(target string, devices []DeviceInfo) alertMeter {
 			m.offline = 1
 		case "online":
 			m.offline = 0
+		}
+		if !grouped {
+			break
 		}
 	}
 	return m
@@ -229,22 +266,63 @@ func (e *alertEval) value(key string, c alertCondition) (float64, bool) {
 		return pct, true
 	default:
 		v, ok := e.signals[c.Metric]
-		return v, ok
+		return v, ok && !math.IsNaN(v) && !math.IsInf(v, 0)
 	}
 }
 func (e *alertEval) match(q alertRule) (bool, bool) {
-	known := true
+	yes, known, _ := e.matchEvidence(q)
+	return yes, known
+}
+func (e *alertEval) matchEvidence(q alertRule) (bool, bool, string) {
+	if q.Target != "wan" {
+		m, ok := e.meters[q.Target]
+		if !ok {
+			m = alertMembers(q.Target, e.devices)
+			e.meters[q.Target] = m
+		}
+		if len(m.keys) == 0 {
+			return false, false, ""
+		}
+	}
+	known, yes := true, false
+	var local, global, mixed bool
 	for _, c := range q.Conditions {
+		isGlobal := c.global()
+		mixed = mixed || isGlobal
 		v, ok := e.value(q.Target, c)
 		if !ok {
 			known = false
 			continue
 		}
-		if (v >= c.Threshold) == q.Any {
-			return q.Any, true
+		if v < c.Threshold {
+			if !q.Any {
+				return false, true, ""
+			}
+			continue
+		}
+		yes = true
+		global = global || isGlobal
+		local = local || !isGlobal
+	}
+	if !known && (!q.Any || !yes) {
+		return false, false, ""
+	}
+	evidence := ""
+	if q.Target != "wan" && mixed && yes {
+		scope := "设备"
+		if strings.HasPrefix(q.Target, "g:") {
+			scope = "组"
+		}
+		switch {
+		case global && local:
+			evidence = "全局和" + scope + "条件满足"
+		case global:
+			evidence = "仅全局条件满足"
+		default:
+			evidence = "仅" + scope + "条件满足"
 		}
 	}
-	return !q.Any, known
+	return yes, true, evidence
 }
 func (a *alertEngine) step(r *Runtime, q alertRule, t int64, yes, known bool) {
 	s := a.States[q.ID]
@@ -323,7 +401,8 @@ func (a *alertEngine) evaluate(ctx context.Context, r *Runtime, s Sample, slow b
 		e.aggregate(rules)
 	}
 	for _, q := range rules {
-		yes, known := e.match(q)
+		yes, known, evidence := e.matchEvidence(q)
+		q.evidence = evidence
 		a.Lock()
 		if gen != a.generation || ctx.Err() != nil {
 			a.Unlock()

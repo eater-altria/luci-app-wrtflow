@@ -2,9 +2,12 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"reflect"
 	"regexp"
 	"slices"
@@ -33,6 +36,8 @@ type alertRule struct {
 	Conditions []alertCondition `json:"conditions"`
 	slow       bool
 	pulse      bool
+	evidence   string
+	eventID    uint64
 }
 type alertCondition struct {
 	Metric    string  `json:"metric"`
@@ -74,6 +79,9 @@ func validateAlerts(raw json.RawMessage) (any, error) {
 			return nil, errInvalid
 		}
 		ids[q.ID] = true
+		if q.Target != "wan" && !slices.ContainsFunc(q.Conditions, func(c alertCondition) bool { return !c.global() }) {
+			return nil, errInvalid
+		}
 		for _, v := range q.Conditions {
 			if v.Threshold <= 0 || v.Threshold > 1e18 || v.Metric != "bytes" && v.Window != "" {
 				return nil, errInvalid
@@ -123,6 +131,9 @@ func validateAlerts(raw json.RawMessage) (any, error) {
 	}
 	return c, nil
 }
+func (c alertCondition) global() bool {
+	return strings.HasPrefix(c.Metric, "quality.") || strings.HasPrefix(c.Metric, "system.")
+}
 func alertLevel(v string) bool { return v == "warning" || v == "info" || v == "critical" }
 
 type alertState struct {
@@ -145,14 +156,17 @@ type alertEntry struct {
 	Message    string `json:"message"`
 	Suppressed bool   `json:"suppressed"`
 	Dropped    bool   `json:"dropped,omitempty"`
+	EventID    uint64 `json:"eventId,omitempty"`
 }
 type alertSnapshot struct {
-	States  map[string]alertState `json:"states"`
-	Alerts  []alertEntry          `json:"alerts,omitempty"`
-	Active  int                   `json:"active"`
-	Failed  uint64                `json:"failed"`
-	Dropped uint64                `json:"dropped"`
-	Sent    uint64                `json:"sent"`
+	Rules        map[string]string     `json:"ruleVersions,omitempty"`
+	Destinations string                `json:"deliveryVersion,omitempty"`
+	States       map[string]alertState `json:"states"`
+	Alerts       []alertEntry          `json:"alerts,omitempty"`
+	Active       int                   `json:"active"`
+	Failed       uint64                `json:"failed"`
+	Dropped      uint64                `json:"dropped"`
+	Sent         uint64                `json:"sent"`
 }
 type alertEngine struct {
 	sync.Mutex
@@ -165,6 +179,8 @@ type alertEngine struct {
 	next       int64
 	work       chan struct{}
 	queue      chan alertJob
+	recent     [256]uint64
+	cursor     int
 }
 
 func init() {
@@ -190,6 +206,44 @@ func sameAlertDestinations(a, b []alertChannel) bool {
 	}
 	return true
 }
+
+// Versions never leave private state. Canonical channel order keeps a
+// harmless editor reorder from invalidating a pending recovery.
+func alertVersion(value any) string {
+	data, _ := json.Marshal(value)
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}
+func (v *alertSnapshot) bind(c alertConfig) {
+	enabled := map[string]alertChannel{}
+	for _, ch := range c.Channels {
+		if ch.Enabled {
+			enabled[ch.Kind] = ch
+		}
+	}
+	destination := alertVersion(enabled)
+	states := map[string]alertState{}
+	rules := map[string]string{}
+	for _, q := range c.Rules {
+		if !q.Enabled {
+			continue
+		}
+		version := alertVersion([]any{c.Zone, q.Target, q.Any, q.Count, q.Duration, q.Conditions})
+		rules[q.ID] = version
+		state := v.States[q.ID]
+		if v.Rules[q.ID] != version {
+			state = alertState{}
+		}
+		if v.Destinations != destination {
+			state.Opened = false
+			state.Last = 0
+		}
+		states[q.ID] = state
+	}
+	v.Rules = rules
+	v.Destinations = destination
+	v.States = states
+}
 func (a *alertEngine) apply(r *Runtime, v any) {
 	a.Lock()
 	defer a.Unlock()
@@ -214,29 +268,11 @@ func (a *alertEngine) apply(r *Runtime, v any) {
 			}
 		}
 	}
-	states := map[string]alertState{}
-	for _, q := range c.Rules {
-		if !q.Enabled {
-			continue
-		}
-		if a.generation == 0 || slices.ContainsFunc(a.cfg.Rules, func(old alertRule) bool {
-			return old.ID == q.ID && old.Target == q.Target && old.Any == q.Any && old.Count == q.Count && old.Duration == q.Duration && slices.Equal(old.Conditions, q.Conditions)
-		}) {
-			state := a.States[q.ID]
-			if !sameChannels && a.generation != 0 {
-				state.Opened = false
-				state.Last = 0
-			}
-			states[q.ID] = state
-		} else {
-			states[q.ID] = alertState{}
-		}
-	}
+	a.bind(c)
 	a.runtime = r
 	a.cfg = c
 	a.generation++
 	a.next = 0
-	a.States = states
 	a.publish(r)
 }
 func (a *alertEngine) publish(r *Runtime) {
@@ -257,14 +293,33 @@ func (a *alertEngine) copyState(history bool) alertSnapshot {
 	v.Alerts = nil
 	if history {
 		v.Alerts = slices.Clone(a.Alerts)
+		v.Rules = maps.Clone(a.Rules)
+	} else {
+		v.Rules = nil
+		v.Destinations = ""
 	}
 	return v
 }
 func (a *alertEngine) snapshot() any { a.Lock(); defer a.Unlock(); return a.copyState(true) }
+func validAlertVersion(v string) bool {
+	if len(v) != sha256.Size*2 {
+		return false
+	}
+	_, err := hex.DecodeString(v)
+	return err == nil
+}
 func (a *alertEngine) restore(raw json.RawMessage) error {
 	var v alertSnapshot
 	if len(raw) > 1<<20 || decodeArgs(raw, &v) != nil || len(v.States) > 32 || len(v.Alerts) > 256 {
 		return errInvalid
+	}
+	if len(v.Rules) > 32 || v.Destinations != "" && !validAlertVersion(v.Destinations) {
+		return errInvalid
+	}
+	for id, version := range v.Rules {
+		if !alertID.MatchString(id) || !validAlertVersion(version) {
+			return errInvalid
+		}
 	}
 	v.Active = 0
 	for id, s := range v.States {
@@ -283,19 +338,7 @@ func (a *alertEngine) restore(raw json.RawMessage) error {
 	a.Lock()
 	defer a.Unlock()
 	if a.generation != 0 {
-		for k := range v.States {
-			if _, ok := a.States[k]; !ok {
-				delete(v.States, k)
-			}
-		}
-		for k := range a.States {
-			if v.States == nil {
-				v.States = map[string]alertState{}
-			}
-			if _, ok := v.States[k]; !ok {
-				v.States[k] = alertState{}
-			}
-		}
+		v.bind(a.cfg)
 	}
 	a.alertSnapshot = v
 	if a.runtime != nil {
@@ -395,7 +438,10 @@ func (a *alertEngine) record(r *Runtime, q alertRule, key string, t int64, s *al
 	}
 	s.Opened = false
 	msg := fmt.Sprintf("%s · %s", q.Name, label)
-	e := alertEntry{At: t, ID: q.ID, Key: key, Level: q.Level, Kind: kind, Message: msg, Suppressed: muted}
+	if q.evidence != "" {
+		msg += " · " + q.evidence
+	}
+	e := alertEntry{EventID: q.eventID, At: t, ID: q.ID, Key: key, Level: q.Level, Kind: kind, Message: msg, Suppressed: muted}
 	if !muted {
 		if !a.enqueue("", q.Level+" · "+msg+" · "+key) {
 			e.Dropped = true
@@ -424,14 +470,24 @@ func (a *alertEngine) event(r *Runtime, e Event) {
 		}
 		key = e.Key
 	}
+	// IDs are unique only for the current Runtime. Do not deduplicate
+	// against a previous process whose event sequence also started at 1.
+	if e.ID != 0 {
+		if slices.Contains(a.recent[:], e.ID) {
+			return
+		}
+		a.recent[a.cursor] = e.ID
+		a.cursor = (a.cursor + 1) % len(a.recent)
+	}
 	for _, q := range a.cfg.Rules {
 		if !q.Enabled || !q.pulse || q.Conditions[0].Metric != e.Kind {
 			continue
 		}
-		if slices.ContainsFunc(a.Alerts, func(v alertEntry) bool { return v.At == e.At && v.Key == key && v.ID == q.ID }) {
+		if e.ID == 0 && slices.ContainsFunc(a.Alerts, func(v alertEntry) bool { return v.EventID == 0 && v.At == e.At && v.Key == key && v.ID == q.ID }) {
 			continue
 		}
 		s := a.States[q.ID]
+		q.eventID = e.ID
 		a.record(r, q, key, e.At, &s, false)
 		a.States[q.ID] = s
 	}
