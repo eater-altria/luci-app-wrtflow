@@ -370,6 +370,40 @@ test('traffic trend, gaps, paging, services and accessible mobile layout', async
     })
     assert.match(await paths.first().innerText(), /当前.*未知/)
     assert.doesNotMatch(await paths.first().innerText(), /123 B|456 B/)
+    assert.doesNotMatch(await live.innerText(), /所选时段暂无/)
+    await page.evaluate(async () => {
+      payload.meters = {}
+      payload.history = []
+      payload.issues = []
+      delete payload.difference
+      delete payload.commonWAN
+      const path = payload.pppoe[1]
+      path.session = { down: 123, up: 0, seconds: 5 }
+      path.underlay = { down: 400000, up: 12, seconds: 5 }
+      await reloadTraffic()
+    })
+    const aggregate = live.locator('section').filter({ hasText: '流量与覆盖' })
+    assert.match(await paths.nth(1).innerText(), /123 B[\s\S]*400 KB[\s\S]*共同覆盖 5 秒/)
+    assert.match(await aggregate.innerText(), /所选时段暂无汇总计量数据/)
+    assert.doesNotMatch(await live.innerText(), /所选时段暂无计量数据|private/)
+    assert.match(await paths.last().innerText(), /网桥成员.*方向.*无法确认.*不可比较/)
+    assert.match(await live.locator('[data-meter="wan"]').innerText(), /未知/)
+    await audit()
+    await page.evaluate(async () => {
+      const idle = { down: 0, up: 0, seconds: 5 }
+      Object.assign(payload.pppoe[1], { session: idle, underlay: idle })
+      await reloadTraffic()
+    })
+    assert.match(await aggregate.innerText(), /所选时段暂无汇总计量数据/)
+    assert.match(await paths.nth(1).innerText(), /0 B/)
+    for (const underlay of [undefined, { seconds: 5, down: 0 }, { seconds: 0, down: 0, up: 0 }]) {
+      await page.evaluate(async (m) => {
+        payload.pppoe[1].underlay = m
+        await reloadTraffic()
+      }, underlay)
+      assert.match(await aggregate.innerText(), /所选时段暂无计量数据/)
+      assert.doesNotMatch(await paths.nth(1).innerText(), /0 B/)
+    }
     await page.evaluate(() => {
       ctx.to = ctx.from + 86400
       Object.assign(payload.services[0], { seconds: 86399, hairpinSeconds: 1 })

@@ -445,7 +445,7 @@ function differences(diff, common, ctx) {
 }
 
 function pppoeComparison(paths, wans, stale, ctx) {
-  if (!Array.isArray(paths) || !paths.length) return ''
+  if (!Array.isArray(paths) || !paths.length) return { html: '', hasReadings: false }
   if (paths.length > 8) throw Error()
   const sources = new Map([
     ['logical', '会话接口'],
@@ -457,12 +457,14 @@ function pppoeComparison(paths, wans, stale, ctx) {
     m.seconds > 0 &&
     m.seconds <= ctx.to - ctx.from &&
     [m.down, m.up].every((n) => Number.isInteger(n) && n >= 0)
+  let hasReadings = false
   const rows = paths
     .map(({ name, logical, carrier, source, session, underlay }, i) => {
       const index = wans.findIndex((w) => w.name === name)
       const title = ctx.privacy ? (index < 0 ? '线路 ' + (i + 1) : '外网 ' + (index + 1)) : esc(name)
       const selected = stale ? '未知' : (sources.get(source) ?? '未知')
       const paired = valid(session) && valid(underlay) && session.seconds === underlay.seconds
+      if (paired) hasReadings = true
       const layer = (label, device, meter) => {
         const suffix = ctx.privacy || !device ? '' : ' · ' + esc(device)
         const value = paired ? '↓ ' + measured(meter.down) + '　↑ ' + measured(meter.up) : '未知'
@@ -470,13 +472,14 @@ function pppoeComparison(paths, wans, stale, ctx) {
       }
       return `<article data-pppoe><header><h4>${title}</h4><span>当前计量来源 · ${selected}</span></header>
     ${layer('会话', logical, session)}${layer('承载', carrier, underlay)}
-    <small>${paired ? '共同覆盖 ' + coverage(session.seconds, ctx) : '无共同覆盖或读数不完整'}</small></article>`
+    <small>${paired ? '共同覆盖 ' + coverage(session.seconds, ctx) : '无共同覆盖或读数不完整。网桥成员的流量方向无法确认时，两层读数不可比较。'}</small></article>`
     })
     .join('')
-  return `<section><h3>PPPoE 双层对照</h3>
+  const html = `<section><h3>PPPoE 双层对照</h3>
     <p>按当前接口映射查询所选时段，只比较两层都有读数的区间。历史拓扑和拨号会话可能已变更。</p>
     <div class="wf-diag-grid">${rows}</div>
     <p>每条外网只取一层计入汇总，两层不可相加。承载可能共享，也可能包含封装开销。流量卸载会影响读数，差值不能证明发生了卸载或由代理引起。</p></section>`
+  return { html, hasReadings }
 }
 
 function issueText(issue, privacy) {
@@ -505,7 +508,9 @@ function report(
         `<li>${ctx.privacy ? '外网 ' + (i + 1) : esc(w.name) + ' · ' + esc(w.device)}　${stale || !w.known ? '未知' : w.up ? '已连接' : '未连接'}</li>`
     )
     .join('')
+  const comparison = pppoeComparison(pppoe, t.wans || [], stale, ctx)
   const hasData = Object.keys(labels).some((k) => meters[k]?.seconds > 0)
+  const empty = comparison.hasReadings ? '所选时段暂无汇总计量数据' : '所选时段暂无计量数据'
   const address =
     stale || !t.wans?.length
       ? '未知'
@@ -536,8 +541,8 @@ function report(
      )
      .join('') || '<p>当前未报告采集异常。</p>'
  }</section>
- ${pppoeComparison(pppoe, t.wans || [], stale, ctx)}
- <section><h3>流量与覆盖</h3>${hasData ? '' : '<p>所选时段暂无计量数据。请调整时间范围或检查采集状态。</p>'}<div class="wf-diag-grid">${rows}</div></section>
+ ${comparison.html}
+ <section><h3>流量与覆盖</h3>${hasData ? '' : `<p>${empty}。请调整时间范围或检查采集状态。</p>`}<div class="wf-diag-grid">${rows}</div></section>
  <section><h3>外网差异</h3><p>外网减去终端和路由器自身流量，仅比较共同覆盖时段。零轴上方为正，下方为负。</p>
  <p>路由器自身的入站与出站（input/output）包含代理对外连接，终端另计客户端到代理的连接。同一业务可能在两处计量，使差额为负。不能将终端和本机流量相加作为外网总量。DIRECT 表示代理选择直连出口，不代表客户端绕过代理。</p>
  ${differences(difference, commonWAN, ctx)}
