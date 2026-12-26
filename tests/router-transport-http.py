@@ -60,7 +60,9 @@ def probe(g):
     # network can have a listen backlog of one, even for a static GET.
     peer = copy.copy(g)
     peer.port = getattr(g, 'other_port', g.port)
-    emit(hostForwards=len({g.port, peer.port}))
+    dual = isinstance(g, DualGuest)
+    mode = 'dual-forward' if dual else 'single-forward'
+    emit(mode=mode, hostForwards=len({g.port, peer.port}), strictSingle=not dual)
     queue_limits((g.port, peer.port))
 
     def static(client):
@@ -73,14 +75,17 @@ def probe(g):
             conn.close()
 
     def status(client):
-        assert 'last' in client.api('system.status')
+        last = client.api('system.status')['last']
+        assert type(last) is int and last >= 0
 
     def dashboard(client):
-        assert 'covered' in client.api('history.dashboard', {'from': now-300, 'to': now, 'target': 'wan'})
+        data = client.api('history.dashboard', {'from': now-300, 'to': now, 'target': 'wan'})
+        assert type(data['covered']) is int and data['covered'] >= 0
 
     def read(gate, method, client):
-        gate.wait(5)
         try:
+            if gate is not None:
+                gate.wait(5)
             method(client)
         except (OSError, http.client.HTTPException, KeyError, AssertionError, ValueError, RuntimeError) as exc:
             return type(exc).__name__
@@ -94,15 +99,23 @@ def probe(g):
                 jobs = [pool.submit(read, gate, method, client) for method, client in zip(pair, (g, peer))]
                 results = [job.result() for job in jobs]
                 failures += sum(result != 'ok' for result in results)
-                emit(iteration=iteration, methods=[m.__name__ for m in pair], results=results)
+                emit(mode=mode, iteration=iteration, methods=[m.__name__ for m in pair], results=results)
             time.sleep(1)
-    for method in (static, dashboard, status):
-        method(g)
-    if isinstance(g, DualGuest):
-        result = g.shell('/root/http-client', timeout=195)
-        assert result == 'guest-loopback 16/16', result
-        emit(guestLoopback=result)
-    emit(serial=True, samePID=g.running() == pid, errors=failures,
+    serial = [read(None, method, g) for method in (static, dashboard, status)]
+    emit(mode=mode, concurrentErrors=failures, serialResults=serial)
+    failures += sum(result != 'ok' for result in serial)
+    if dual:
+        # Login + four concurrent API/static pairs and pauses + console margin.
+        timeout = 22 + 4 * (22 + 5 + 1) + 30
+        try:
+            result = g.shell('/root/http-client', timeout=timeout)
+        except (RuntimeError, OSError, subprocess.SubprocessError):
+            emit(mode='guest-loopback', passed=False)
+            raise RuntimeError('guest loopback control failed') from None
+        passed = result == 'guest-loopback 16/16'
+        emit(mode='guest-loopback', passed=passed, guestLoopback='guest-loopback 16/16' if passed else 'failed')
+        failures += int(not passed)
+    emit(mode=mode, serial=all(x == 'ok' for x in serial), samePID=g.running() == pid, errors=failures,
          diagnostics=g.shell('dmesg | grep -Ei "oom|killed process" | tail -6; free'))
     if failures or g.running() != pid:
         raise RuntimeError('concurrent HTTP control failed')

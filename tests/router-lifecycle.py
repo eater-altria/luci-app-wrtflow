@@ -162,8 +162,17 @@ class Guest:
                 data = urllib.parse.urlencode(fields)
             conn.request('GET' if fields is None else 'POST', LUCI+suffix, data, headers)
             resp = conn.getresponse()
-            body = resp.read(4 << 20)
-            return resp.status, dict((k.lower(),v) for k,v in resp.getheaders()), body
+            limit = 4 << 20
+            body = resp.read(limit + 1)
+            if len(body) > limit or getattr(resp, 'length', None) not in (0, None):
+                raise RuntimeError('LuCI response size invalid')
+        except (OSError, http.client.HTTPException, ValueError):
+            raise OSError('LuCI HTTP transport failed') from None
+        else:
+            headers = resp.getheaders()
+            if sum(k.lower() == 'content-type' for k, _ in headers) > 1:
+                raise RuntimeError('duplicate HTTP media type')
+            return resp.status, dict((k.lower(),v) for k,v in headers), body
         finally:
             conn.close()
 
@@ -273,18 +282,31 @@ class Guest:
 
     def json(self, suffix, fields=None):
         code, headers, body = self.request(suffix, fields)
-        if code != 200 or 'application/json' not in headers.get('content-type',''):
-            raise RuntimeError('LuCI HTTP %s on %s, %s' % (code,suffix,body[:400]))
-        doc = json.loads(body)
-        if doc.get('error'):
-            raise RuntimeError('LuCI request failed ' + str(doc['error']))
+        media = headers.get('content-type', '').partition(';')[0].strip().lower()
+        if code != 200 or media != 'application/json' or len(body) > 4 << 20:
+            raise RuntimeError(f'LuCI HTTP response invalid ({code})')
+        try:
+            doc = json.loads(body.decode('utf-8'))
+        except (ValueError, RecursionError):
+            raise RuntimeError('LuCI JSON invalid') from None
+        if not isinstance(doc, dict) or 'error' in doc:
+            raise RuntimeError('LuCI application response invalid')
+        # Legacy /data is the unwrapped dashboard, also exercised on downgrade.
+        if suffix.partition('?')[0] != '/data':
+            if type(doc.get('version')) is not int or doc['version'] != 1 or 'data' not in doc:
+                raise RuntimeError('LuCI envelope invalid')
         return doc
 
     def api(self, method, args=None, write=False):
         fields = {'request': json.dumps({'version':1,'method':method,'args':args or {}},separators=(',',':'))}
         if write:
             fields['token'] = self.token
-        return self.json('/manage' if write else '/api',fields)['data']
+        data = self.json('/manage' if write else '/api', fields)['data']
+        key = {'system.status': 'last', 'history.dashboard': 'covered'}.get(method)
+        if key and (not isinstance(data, dict) or type(data.get(key)) is not int
+                    or not 0 <= data[key] < 1 << 63):
+            raise RuntimeError('LuCI invalid ' + key)
+        return data
 
     def rpc(self, obj, method, args):
         """Use the current LuCI session over the guest's authenticated HTTP bridge."""
@@ -381,7 +403,7 @@ class Guest:
         assert key not in json.dumps(safe) and safe['config']['webhook']['token']=='********'
         assert key not in self.shell('logread -e wrtflow')
         code,_,body=self.request('/metrics')
-        assert code==200 and b'wrtflow_' in body, ('metrics',code,body[:50])
+        assert code==200 and b'wrtflow_' in body, ('metrics',code)
         code,_,body=self.request('/events')
         assert code==200 and b'data:' in body, ('events',code)
         for _ in range(20):

@@ -5,9 +5,11 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
+	"mime"
 	"net/http"
 	"net/url"
 	"os"
@@ -28,9 +30,15 @@ var client = http.Client{
 
 func request(method string, cookies []*http.Cookie, now int64) error {
 	if method == "static" {
-		r, err := client.Get(base + "/j14-probe.txt")
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		req, err := http.NewRequestWithContext(ctx, "GET", base+"/j14-probe.txt", nil)
 		if err != nil {
-			return err
+			return fmt.Errorf("static request setup")
+		}
+		r, err := client.Do(req)
+		if err != nil {
+			return fmt.Errorf("HTTP request failed")
 		}
 		defer r.Body.Close()
 		b, err := io.ReadAll(io.LimitReader(r.Body, 32))
@@ -47,12 +55,12 @@ func request(method string, cookies []*http.Cookie, now int64) error {
 	}
 	b, err := json.Marshal(map[string]any{"version": 1, "method": method, "args": args})
 	if err != nil {
-		return err
+		return fmt.Errorf("HTTP request failed")
 	}
 	form := url.Values{"request": {string(b)}}
 	req, err := http.NewRequest("POST", luci+"/api", strings.NewReader(form.Encode()))
 	if err != nil {
-		return err
+		return fmt.Errorf("HTTP request failed")
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	for _, c := range cookies {
@@ -60,17 +68,19 @@ func request(method string, cookies []*http.Cookie, now int64) error {
 	}
 	r, err := client.Do(req)
 	if err != nil {
-		return err
+		return fmt.Errorf("HTTP request failed")
 	}
 	defer r.Body.Close()
-	var doc struct {
-		Data  map[string]json.RawMessage
-		Error any
-	}
-	body, err := io.ReadAll(io.LimitReader(r.Body, 4<<20))
-	if err != nil || r.StatusCode != 200 ||
-		!strings.Contains(r.Header.Get("Content-Type"), "application/json") ||
-		json.Unmarshal(body, &doc) != nil || doc.Error != nil || doc.Data[key] == nil {
+	const limit = 4 << 20
+	body, err := io.ReadAll(io.LimitReader(r.Body, limit+1))
+	media, _, mediaErr := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	var doc, data map[string]json.RawMessage
+	var value int64
+	if err != nil || len(body) > limit || r.StatusCode != 200 ||
+		len(r.Header.Values("Content-Type")) != 1 || mediaErr != nil || media != "application/json" ||
+		json.Unmarshal(body, &doc) != nil || string(doc["version"]) != "1" || doc["error"] != nil ||
+		json.Unmarshal(doc["data"], &data) != nil || string(data[key]) == "null" ||
+		json.Unmarshal(data[key], &value) != nil || value < 0 {
 		return fmt.Errorf("invalid %s response (%d)", method, r.StatusCode)
 	}
 	return nil
@@ -82,7 +92,7 @@ func main() {
 	}
 	r, err := client.PostForm(luci, url.Values{"luci_username": {"root"}, "luci_password": {""}})
 	if err != nil {
-		panic(err)
+		panic("guest login transport failed")
 	}
 	r.Body.Close()
 	cookies := r.Cookies()

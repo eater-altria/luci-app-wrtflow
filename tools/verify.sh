@@ -30,6 +30,8 @@ PY
     python3 tests/router-network-checks.py
     python3 tests/router-transport-checks.py
     python3 tests/router-transport-fixed.py
+    python3 tests/router-transport-http-checks.py
+    go test -race tests/router-http-client.go tests/router-http-client_test.go
 }
 
 browser() {

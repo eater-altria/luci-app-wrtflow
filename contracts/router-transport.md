@@ -2,12 +2,14 @@
 
 ## 复现
 
-在 `9cfd05d` 的独立归档中加入 J27 改动。宿主单元检查使用 Python 3，固定时间回归还需要本机 Go 工具链。三个客机入口共用 `tests/router-lifecycle.py` 的镜像校验与启动方式。将已校验的 ImmortalWrt 25.12.2 armsr/armv8 generic 内核和 ext4 根镜像压缩包按原名放进本地 `.work/vm/`，备好 QEMU 和本机 Go 工具链。没有远程目标和下载选项。禁止使用 Python 优化模式。
+在 `6e25e5a` 的独立归档中加入 J28 改动。宿主回归使用 Python 3 和本机 Go 工具链。三个客机入口共用 `tests/router-lifecycle.py` 的镜像校验与启动方式。将已校验的 ImmortalWrt 25.12.2 armsr/armv8 generic 内核和 ext4 根镜像压缩包按原名放进本地 `.work/vm/`，备好 QEMU 和本机 Go 工具链。没有远程目标和下载选项。禁止使用 Python 优化模式。
 
 ```sh
 export GOMAXPROCS=2 GOCACHE="$PWD/.work/go-cache"
 python3 tests/router-transport-checks.py
 python3 tests/router-transport-fixed.py
+python3 tests/router-transport-http-checks.py
+go test -race tests/router-http-client.go tests/router-http-client_test.go
 ```
 
 三个入口默认各启动一台 256 MiB 客机，使用仓库根目录的 `dist/luci-app-wrtflow-2.0.0-r1.aarch64_generic.apk`。均支持 `--current FILE` 指定其他位置的同版本 ARM64 包和 `--ram 256`。每次运行使用临时系统盘和只读输入盘，两个用户态网络均设置 `restrict=on`，仅通过动态分配的宿主回环端口访问客机 HTTP。退出时关闭客机并删除临时盘。以下客机命令应分别运行。
@@ -16,11 +18,28 @@ python3 tests/router-transport-fixed.py
 python3 tests/router-transport.py
 python3 tests/router-transport-sessions.py
 python3 tests/router-transport-http.py --ram 256
+python3 tests/router-transport-http.py --ram 256 --single-forward
 ```
 
 默认保留安装包的守护程序和 LuCI 控制器。仅显式指定 `--inject` 时才从当前源码编译替换程序、复制控制器并重启客机 rpcd 和 uhttpd。启动日志记录内存、APK 的 SHA-256 和注入状态。三条路径均检查 read 与 cursor 签名及缺少 socket 扩展的回退环境。
 
-主测试先核实 procd 服务及真实采样、保存与重启，再停止服务，确认进程与套接字已清理，接入 `TestTransportSnapshot` 和定长夹具。`--count 500` 可只运行一组业务数据。会话测试只另编定长夹具，在客机内暂时包装 rpcd 入口，将调用转交给原包的入口脚本，比对会话摘要后恢复入口。HTTP 对照默认不编译任何程序。
+主测试先核实 procd 服务及真实采样、保存与重启，再停止服务，确认进程与套接字已清理，接入 `TestTransportSnapshot` 和定长夹具。`--count 500` 可只运行一组业务数据。会话测试只另编定长夹具，在客机内暂时包装 rpcd 入口，将调用转交给原包的入口脚本，比对会话摘要后恢复入口。HTTP 对照默认交叉编译 Linux ARM64 客机回环客户端。严格单端口模式不编译该客户端。
+
+## J28 HTTP 并发对照
+
+两条 HTTP 命令使用相同的安装、授权和守护进程检查。每条命令各运行四轮，每轮并发请求仪表盘和系统状态，再并发读取两份静态文件。宿主最后串行复查静态文件、仪表盘和系统状态，共 19 次请求。任一请求失败或守护进程 PID 改变，命令均失败。
+
+| 输出模式 | 连接路径 | 验证范围 |
+|---|---|---|
+| `dual-forward` | 默认，两个宿主回环监听端口转发至同一客机 uhttpd | 每个监听端口同时只接入一个请求 |
+| `guest-loopback` | 默认命令另用独立 LuCI 会话，从客机回环执行 16 次并发请求 | 绕过宿主转发，单独检查客机 HTTP 服务 |
+| `single-forward` | 显式指定 `--single-forward`，两个并发请求共用同一监听端口 | 保留原严格条件，不运行客机客户端 |
+
+请分别记录三种结果。默认命令成功不足以判定严格单端口通过。macOS 上 QEMU 用户网络监听队列上限可能只有 1。可用时记录 `netstat -Lan -p tcp` 对应监听器的队列读数。队列容量仅作为诊断证据，无法单独证明某次请求丢失的原因。未运行严格模式或严格模式失败时，单端口问题仍未关闭。
+
+两端要求 HTTP 200、媒体类型 `application/json`、版本整数 1、无 error 字段，且 `last` 或 `covered` 为非负整数，允许零值。正文最多 4 MiB，额外读取一个字节检测超限。旧版 `/data` 保留无版本外层的响应结构。HTTP 失败诊断不回显响应正文、Cookie 或原始传输异常。
+
+静态请求超时为 5 秒，LuCI 请求为 22 秒。客机外层命令允许 164 秒，包含登录 22 秒、四轮各 22 秒业务请求和 5 秒静态请求、四次各 1 秒等待，以及 30 秒控制台余量。每组两个请求并行执行。
 
 ## J27 传输测试的冻结历史
 
@@ -113,7 +132,7 @@ python3 tests/router-transport-sessions.py --current .work/vm/upgrade4.apk --inj
 
 ### 双 HTTP 连接对照未通过
 
-J14 当时使用中间包，注入 `202e230` 程序与控制器，在 128 MiB 客机运行 HTTP 对照。当前脚本默认使用安装包本身与 256 MiB 客机。通过同一宿主回环转发端口进行四轮并发读取，每轮先同时请求仪表盘和系统状态，再同时请求两份客机内的静态文件，最后串行复查。若任一并发请求失败，脚本以非零状态退出。
+J14 当时使用中间包，注入 `202e230` 程序与控制器，在 128 MiB 客机运行 HTTP 对照。当前脚本默认使用安装包本身与 256 MiB 客机。以下历史结果对应当前的 `--single-forward` 条件。当时通过同一宿主回环转发端口进行四轮并发读取，每轮先同时请求仪表盘和系统状态，再同时请求两份客机内的静态文件，最后串行复查。若任一并发请求失败，脚本以非零状态退出。
 
 本次 LuCI 和静态文件各 8 次请求，各失败 4 次。LuCI 发生两次连接重置和两次断管，静态文件发生四次连接重置。随后三次串行读取均成功，守护程序 PID 不变，未见 OOM。静态路径不经过 WRTFlow，仍可复现该故障，现有证据不能区分转发、客机网络栈与 HTTP 服务等因素。前述命令行与 LuCI 混合读取、双命令行读取的成功不代表双 HTTP 连接通过。
 
