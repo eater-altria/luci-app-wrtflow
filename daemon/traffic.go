@@ -192,6 +192,20 @@ func serviceFromKey(k, name string) (serviceSpec, bool) {
 	s.Name = name
 	return s, err == nil && n == 4 && s.valid() && s.key() == k
 }
+
+// Both paths identify the same service, but can stop reporting independently.
+// Prefer the latest valid label; on a tie use the public path.
+func latestServiceSpec(h *History, key string) (serviceSpec, bool) {
+	first, second := h.entities["s:"+key], h.entities["hairpin:"+key]
+	if second.Seen > first.Seen {
+		first, second = second, first
+	}
+	if spec, ok := serviceFromKey(key, first.Name); ok {
+		return spec, true
+	}
+	return serviceFromKey(key, second.Name)
+}
+
 func (cfg *trafficSettings) readTraffic(ctx context.Context, r *Runtime, op string, raw json.RawMessage) (any, error) {
 	if op != "services" && op != "diagnostics" {
 		return nil, errMethod
@@ -230,7 +244,7 @@ func (cfg *trafficSettings) readTraffic(ctx context.Context, r *Runtime, op stri
 				}
 				row := rows[k]
 				if row == nil {
-					spec, ok := serviceFromKey(k, h.entities[v.Key].Name)
+					spec, ok := latestServiceSpec(h, k)
 					if !ok {
 						continue
 					}

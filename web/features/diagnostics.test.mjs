@@ -78,6 +78,7 @@ test('traffic trend, gaps, paging, services and accessible mobile layout', async
         signal: new AbortController().signal,
         refresh: (f) => (window.reloadTraffic = f),
         config: async () => ({}),
+        revision: (_, original) => (original ? 'original' : 'unrelated'),
         go: (v) => (window.dest = v)
       }
       window.root = document.querySelector('main')
@@ -155,12 +156,30 @@ test('traffic trend, gaps, paging, services and accessible mobile layout', async
       payload.issues = [{ code: 'offload_unknown', message: '卸载配置未知', advice: '检查配置' }]
       payload.hardwareOffload = true
       payload.telemetry.softwareOffload = false
-      ctx.save = async (_, config) => config
+      ctx.save = async (_, config, revision) => {
+        window.savedRevision = revision
+        return config
+      }
     })
     await page.getByRole('button', { name: '保存范围' }).click()
     await page.locator('output').filter({ hasText: '配置已保存' }).waitFor()
     assert.match(await page.locator('output').innerText(), /连续两次有效采样/)
     assert.match(await page.locator('[data-live]').innerText(), /软件卸载配置未知.*硬件卸载配置已开启/)
+    for (const flag of [false, true]) {
+      await page.evaluate(async (value) => {
+        payload.issues = [{ code: 'stale', message: '当前采样缺失', advice: '等待采样' }]
+        payload.hardwareOffload = payload.telemetry.softwareOffload = value
+        await reloadTraffic()
+      }, flag)
+      assert.match(await page.locator('[data-live]').innerText(), /软件卸载配置未知.*硬件卸载配置未知/)
+    }
+    await page.evaluate(async () => {
+      payload.issues = []
+      payload.hardwareOffload = payload.telemetry.softwareOffload = false
+      await reloadTraffic()
+    })
+    assert.match(await page.locator('[data-live]').innerText(), /软件卸载配置已关闭.*硬件卸载配置已关闭/)
+    assert.equal(await page.evaluate(() => savedRevision), 'original')
     assert.equal(await chart.count(), 0)
     assert.match(await page.locator('main').innerText(), /没有共同覆盖/)
     await page.evaluate(() => {

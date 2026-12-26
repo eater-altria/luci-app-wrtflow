@@ -264,6 +264,17 @@ func (s *Sampler) refresh(ctx context.Context, c trafficConfig, now time.Time) {
 	}
 }
 
+func trafficUCIFlag(value string) (enabled, valid bool) {
+	switch strings.ToLower(strings.TrimSpace(value)) {
+	case "1", "true", "on", "yes":
+		return true, true
+	case "0", "false", "off", "no":
+		return false, true
+	default:
+		return false, false
+	}
+}
+
 // Missing options use fw4 defaults. Unrecognised values are not evidence
 // that either acceleration path is disabled.
 func offloadFlags(flags string) (software, hardware, unknown bool) {
@@ -289,12 +300,9 @@ func offloadFlags(flags string) (software, hardware, unknown bool) {
 		if len(val) >= 2 && (val[0] == '\'' || val[0] == '"') && val[0] == val[len(val)-1] {
 			val = val[1 : len(val)-1]
 		}
-		switch strings.ToLower(val) {
-		case "1", "true", "on", "yes":
-			*dest = true
-		case "0", "false", "off", "no":
-			*dest = false
-		default:
+		if enabled, valid := trafficUCIFlag(val); valid {
+			*dest = enabled
+		} else {
 			unknown = true
 		}
 	}

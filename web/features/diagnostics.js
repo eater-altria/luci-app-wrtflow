@@ -106,7 +106,8 @@ export function connect(root, ctx, method, render, editor, parse, bind) {
             if (ctx.signal.aborted || !ctx.writable || ctx.privacy) return
             const revision = (latest.revision ?? 0) + 1
             if (!Number.isSafeInteger(revision) || revision < 1) throw Error()
-            const result = await ctx.save('traffic', { ...latest, ...patch, revision })
+            const expected = ctx.revision?.('traffic', latest)
+            const result = await ctx.save('traffic', { ...latest, ...patch, revision }, expected)
             if (ctx.signal.aborted) return
             for (const k of Object.keys(patch)) initial[k] = result[k]
             status.textContent = '配置已保存。规则加载后需连续两次有效采样，请在计量诊断中确认覆盖情况。'
@@ -371,8 +372,12 @@ function bindTrend(view, { history }, ctx, state) {
 function report({ telemetry: t, issues, meters, history, difference, hardwareOffload }, ctx) {
   if (!Array.isArray(issues) || !Array.isArray(history) || history.length > 96 || !meters || !t)
     throw Error()
+  const stale = issues.some((i) => i.code === 'stale')
   const unknown = issues.some((i) => i.code === 'offload_unknown')
-  const setting = (value) => (value ? '已开启' : unknown || value !== false ? '未知' : '已关闭')
+  const setting = (value) => {
+    if (stale || typeof value !== 'boolean') return '未知'
+    return value ? '已开启' : unknown ? '未知' : '已关闭'
+  }
   const links = (t.wans || [])
     .map(
       (w, i) =>

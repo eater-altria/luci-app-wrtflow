@@ -38,11 +38,12 @@ func discoverServices(data []byte) ([]serviceSpec, int, error) {
 func (counts *serviceCounts) discover(data []byte) ([]serviceSpec, error) {
 	var doc struct {
 		Values map[string]struct {
-			Name, Target, Enabled string
-			IP                    string `json:"dest_ip"`
-			Port                  string `json:"dest_port"`
-			External              string `json:"src_dport"`
-			Proto                 any
+			Name, Target string
+			Enabled      json.RawMessage
+			IP           string `json:"dest_ip"`
+			Port         string `json:"dest_port"`
+			External     string `json:"src_dport"`
+			Proto        any
 		}
 	}
 	if json.Unmarshal(data, &doc) != nil || doc.Values == nil {
@@ -58,8 +59,26 @@ func (counts *serviceCounts) discover(data []byte) ([]serviceSpec, error) {
 
 	for _, k := range keys {
 		v := doc.Values[k]
-		if v.Enabled == "0" || v.Enabled == "false" || v.Enabled == "off" || v.Target != "" && !strings.EqualFold(v.Target, "DNAT") {
+		if v.Target != "" && !strings.EqualFold(v.Target, "DNAT") {
 			continue
+		}
+		// An omitted UCI option defaults to enabled. Reject malformed values
+		// per redirect before they can reserve a name or a candidate slot.
+		if len(v.Enabled) > 0 {
+			flag := string(v.Enabled)
+			if v.Enabled[0] == '"' {
+				if err := json.Unmarshal(v.Enabled, &flag); err != nil {
+					counts.invalid++
+					continue
+				}
+			}
+			enabled, valid := trafficUCIFlag(flag)
+			if !valid {
+				counts.invalid++
+			}
+			if !enabled {
+				continue
+			}
 		}
 		// Bound endpoint validation and name sanitisation independently of
 		// repeated protocol tokens in a single UCI redirect.

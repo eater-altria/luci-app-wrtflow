@@ -2,13 +2,15 @@
 
 配置由 config.get/set 管理。空对象沿用启动参数中的 WAN、LAN 和旧 relay。wans、lans 各接受最多 8 个 UCI 逻辑网络名，可选 VLAN、访客网络。excludeInterfaces 接受最多 16 个实际接口名，excludeCIDRs 接受最多 32 个规范网段，作用于终端与服务筛选，不改变接口原始字节。localCIDRs 以逻辑 LAN 名为键，每个值为附加本地网段数组，合计最多 32 条，支持无接口地址的下游路由前缀。lanTotal 开启可观测 LAN 互传计量。仅在 forward 统计选定 LAN 之间、双方均属于本地前缀且未发生 DNAT 的连接，每包计一次，原向记下载、回复记上传。桥内直通及未跟踪流量不可见。autoServices 开启每 30 秒读取本机 firewall redirect。以上两个开关默认关闭。services 最多 32 个手动服务，每项含 name、ip、proto（tcp 或 udp）、port（后端端口）、external（原始目的端口），端口为 1 至 65535。自动发现先去重，最多保留 64 个不同候选。手动优先，相同端点与外部端口去重，合计最多 32 项。诊断区分重复、无效、超限及范围外的规则。仅支持单播地址和单端口。配置不发起网络请求。
 
+自动发现按 UCI 的 `enabled` 判断转发规则是否启用。缺省时启用，接受 1、true、on、yes 和 0、false、off、no，忽略大小写。停用的规则不参与名称选择、去重和名额分配。空值或无法识别的值计入无效规则，不影响其他规则。
+
 counterLimits 按实际接口名设置已知计数器位宽与单方向物理速率上限，例如 `{"eth0":{"bits":32,"maxMbps":1000}}`。最多 32 项，bits 仅支持 32 或 64，maxMbps 为 1 至 1000000 的整数。用单调时间计算两次读数之间的字节上限。仅在区间内最多回绕一次且差额合理时接受回绕。位宽未知时计数器回退留空。nft 计数器按 64 位处理，单方向上限 1000000 Mbps。接口拓扑按 iflink、lower 设备、网桥成员和 netifd 关系去重，缺少拓扑时对标准 VLAN 名保守去重并提示。
 
-两个页面读取并提交 revision。缺省版本为 0，每次编辑提交当前版本加 1。平台串行执行校验、保存、应用，过期提交返回 config_conflict。历史无版本配置仍可加载，原样重验允许幂等提交。附加网段只接受已选 LAN，使用非标准启动名称时可显式填写该名称。整轮采样的外部命令共用 4 秒预算。traffic.failed 和 traffic.partial 信号报告采样失败与不完整状态。记录历史时调用 h.recordTraffic(o) 可取得已过滤的 Observation 及入库结果，原始采样保持不变。
+两个页面读取并提交计量配置内的数字 revision。缺省版本为 0，每次编辑提交当前版本加 1。平台串行执行校验、保存、应用，过期提交返回 config_conflict。历史无版本配置仍可加载，原样重验允许幂等提交。合并表单修改时，页面还会向 ctx.save 显式传入合并所依据的配置对象对应的平台版本。平台版本过期时返回 config_changed。附加网段只接受已选 LAN，使用非标准启动名称时可显式填写该名称。整轮采样的外部命令共用 4 秒预算。traffic.failed 和 traffic.partial 信号报告采样失败与不完整状态。记录历史时调用 h.recordTraffic(o) 可取得已过滤的 Observation 及入库结果，原始采样保持不变。
 
 只读方法均接收 Unix 秒 {from,to}，左闭右开，最长 93 天。未知操作返回 unknown_method，参数错误返回 invalid_arguments。
 
-- traffic.services 返回 {services:[{key,name,ip,proto,port,external,down,up,seconds,hairpinDown,hairpinUp,hairpinSeconds}]}。仅返回有历史记录的服务，seconds 为 WAN 入站覆盖，hairpinSeconds 为 LAN 回流覆盖。零覆盖时忽略对应字节。s: 键按协议、后端地址与两端端口生成，回流使用独立的 hairpin: 键。历史名称取最新标签。
+- traffic.services 返回 {services:[{key,name,ip,proto,port,external,down,up,seconds,hairpinDown,hairpinUp,hairpinSeconds}]}。仅返回有历史记录的服务，seconds 为 WAN 入站覆盖，hairpinSeconds 为 LAN 回流覆盖。零覆盖时忽略对应字节。s: 键按协议、后端地址与两端端口生成，回流使用独立的 hairpin: 键。历史名称取外网与回流两条路径中 Seen 时间最新的有效标签。时间相同时优先使用外网标签，名称选择不改变各路径的覆盖秒数和字节数。
 - traffic.diagnostics 返回 {defaultLAN,telemetry,hardwareOffload,meters,history,difference,issues}，defaultLAN 为启动指定的内网逻辑名称。meters 按 wan、lan、router、ipv4、ipv6、devices 等键提供 {down,up,seconds}，无覆盖则省略。hardwareOffload 为最近采样的硬件卸载开关。difference 按共同覆盖时段汇总差值和秒数，零覆盖时忽略字节。history 最多 96 桶，每桶含 from、to、seconds，仅同时覆盖 WAN、终端和本机时计算有符号 down、up 差值，公式为 WAN 减终端减本机。差值包含封装、代理、卸载和统计边界差异，不能当作未归属流量。无独立来源时省略 unattributed。issues 含 level、code、message、advice，描述当前影响和处理建议。
 
 WAN 状态未知、接口缺失或拓扑冲突时保留网卡原始记录，暂停 WAN 汇总与共同对账。已确认离线的 WAN 不影响其他在线 WAN。排除 LAN 接口仍保留其已知网段作为本地对端。终端外网统计还排除选定 WAN 已知的本机单播地址，仅按 IPv4 /32、IPv6 /128 匹配。独立回流服务继续计量。入口与出口可见的封装层级可能不同，例如某些内核出口每包多计 14 字节以太网头，差值不做固定扣减。LAN 汇总和终端计量分别检查 64 个本地前缀的上限，终端计量额外支持 192 个排除对端前缀，超限时整项留空。
@@ -23,6 +25,6 @@ WAN 状态未知、接口缺失或拓扑冲突时保留网卡原始记录，暂�
 
 netifd 的 `up` 缺失或为 null 时，WAN 状态为未知。载波丢失或状态未知时清除该 WAN 的缓存 uptime。恢复后在下一次有效的 netifd 刷新前，uptime 为 0，表示尚无新基线。诊断与系统页均在样本无效、样本来自未来或样本年龄超过两倍采样周期加 2 秒时报告过期。
 
-软硬件卸载开关取自 UCI，无法据此确认实际加速路径。读取失败或配置值无法识别时报告 `offload_unknown`。同一接口代次及相同规则的 nft 失败重试间隔为 30 秒。规则内容或接口代次改变后，下一轮采样可立即尝试。保存配置后，需等待规则加载和连续有效采样，再核对覆盖。
+软硬件卸载开关取自 UCI，无法据此确认实际加速路径。读取失败或配置值无法识别时报告 `offload_unknown`。诊断结果包含 `stale` 时，页面将两项卸载配置都显示为未知，避免把缺失或过期样本当作当前配置。同一接口代次及相同规则的 nft 失败重试间隔为 30 秒。规则内容或接口代次改变后，下一轮采样可立即尝试。保存配置后，需等待规则加载和连续有效采样，再核对覆盖。
 
 诊断页和服务页显示实际覆盖秒数。仅完整覆盖显示 100.0%，零覆盖显示“无覆盖”。不足 0.1% 或超过 99.9% 的部分覆盖分别显示 `<0.1%` 或 `>99.9%`。
