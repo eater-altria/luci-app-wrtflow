@@ -219,6 +219,7 @@ try {
   }
   await rangeAndPrivacy(regressions)
   await historyChanges(regressions)
+  await compactOverview(regressions)
   assert.deepEqual(regressions, [])
   assert.deepEqual(errors, [])
   console.log('feature lifecycle, device filters, chart interaction and exports passed')
@@ -409,5 +410,79 @@ async function historyChanges(regressions) {
   assert.deepEqual((await ctx()).slice(0, 2), custom)
   assert.equal(await page.inputValue('#search'), 'Alias')
   assert.ok(await page.isHidden('#pause'))
+  await page.close()
+}
+
+async function compactOverview(regressions) {
+  const page = await browser.newPage({
+    viewport: { width: 320, height: 720 },
+    isMobile: true,
+    hasTouch: true,
+    locale: 'zh-CN'
+  })
+  page.setDefaultTimeout(3500)
+  page.on('pageerror', (e) => errors.push(e.message))
+  const clock = 1788481197
+  const events = [
+    ['device.online', 'online', '设备上线'],
+    ['wan.up', 'wan.up', '外网已连接'],
+    ['speed.complete', 'complete', '测速完成'],
+    ['speed.complete', 'incomplete', '测速未完成'],
+    ['quality.change', 'down', '探测失败'],
+    ['device.offline', 'offline', '设备离线'],
+    ['nikki.up', 'Mihomo controller recovered', '控制器已恢复']
+  ]
+  await page.route('**/data?*', (r) =>
+    r.fulfill({ json: fixture(new URL(r.request().url()).searchParams, clock) })
+  )
+  await page.route('**/api', (r) =>
+    r.fulfill({
+      json: {
+        version: 1,
+        data: {
+          signals: { 'quality.rtt': 123.45678901234 },
+          issues: [],
+          events: events.map(([kind, message], i) => ({ kind, message, at: clock - 1 - 20 * i }))
+        }
+      }
+    })
+  )
+  await page.goto(origin)
+  await page.waitForSelector('#dashboard[aria-busy=false]')
+  await page.click('#pause')
+  await page.addScriptTag({ path: 'node_modules/axe-core/axe.min.js' })
+  for (const colorScheme of ['light', 'dark']) {
+    await page.emulateMedia({ colorScheme })
+    await page.screenshot({ path: 'compact-' + colorScheme + '.png' })
+    const violations = await page.evaluate(async () => {
+      const r = await window.axe.run({
+        runOnly: { type: 'tag', values: ['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa'] }
+      })
+      return r.violations.map((v) => [v.id, v.nodes[0].target, v.nodes[0].failureSummary])
+    })
+    if (violations.length) regressions.push([colorScheme, violations])
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 320)
+  }
+  if (await page.locator('[data-card=health] small').evaluate((e) => e.scrollWidth > e.clientWidth))
+    regressions.push('RTT clipped')
+  if (!/设备上线/.test(await page.innerText('[data-card=events]'))) regressions.push('raw card')
+  await page.click('[data-card=events]')
+  const list = await page.innerText('#event-list')
+  const titles = await page.locator('.event-marker title').allTextContents()
+  for (const [, , label] of events)
+    if (!list.includes(label) || !titles.some((t) => t.includes(label)))
+      regressions.push('raw event ' + label)
+  await page.keyboard.press('Escape')
+  const area = page.locator('#plot-area')
+  await area.scrollIntoViewIfNeeded()
+  await area.focus()
+  await page.keyboard.press('Home')
+  assert.equal(await area.getAttribute('aria-valuenow'), '0')
+  await page.keyboard.press('ArrowRight')
+  assert.equal(await area.getAttribute('aria-valuenow'), '1')
+  await page.keyboard.press('End')
+  if (!/设备上线/.test(await area.getAttribute('aria-valuetext'))) regressions.push('raw accessible event')
+  await page.keyboard.press('Escape')
+  assert.ok(await page.isHidden('#tooltip'))
   await page.close()
 }

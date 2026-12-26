@@ -1,4 +1,4 @@
-import { $, esc, format, icon, percent, stamp, duration } from './lib.js'
+import { $, esc, format, icon, numeric, percent, stamp, duration } from './lib.js'
 
 export const cards = {
   live: ['实时速率', 'activity'],
@@ -10,6 +10,26 @@ export const cards = {
   events: ['最近事件', 'clock-3'],
   alerts: ['当前告警', 'bell']
 }
+const eventLabels = new Map([
+  ['device.online:online', '设备上线'],
+  ['device.offline:offline', '设备离线'],
+  ['wan.up:wan.up', '外网已连接'],
+  ['wan.down:wan.down', '外网已断开'],
+  ['wan.redial:wan.redial', '外网重新拨号'],
+  ['wan.ip:wan.ip', '接口地址变化'],
+  ['speed.complete:complete', '测速完成'],
+  ['speed.complete:incomplete', '测速未完成'],
+  ['quality.change:up', '探测恢复正常'],
+  ['quality.change:down', '探测失败'],
+  ['nikki.up:Mihomo controller recovered', 'Mihomo 控制器已恢复'],
+  ['nikki.down:Mihomo controller unavailable', 'Mihomo 控制器不可用']
+])
+
+export function overviewEvent(event) {
+  const { kind, message } = event
+  return { ...event, message: eventLabels.get(kind + ':' + message) ?? (message || kind) }
+}
+
 const missing = '—'
 export function cardValues(d, info, bits, privacy) {
   const current = (dir) =>
@@ -42,7 +62,7 @@ export function cardValues(d, info, bits, privacy) {
           ? '问题详情已隐藏'
           : issues[0].message
         : Number.isFinite(rtt)
-          ? '往返延迟 ' + rtt + ' ms'
+          ? '往返延迟 ' + numeric(rtt, 1) + ' ms'
           : '暂无延迟记录'
     ],
     events: events?.length

@@ -1,5 +1,5 @@
 import { columns, preferences, displayData, privateExport } from './display.js'
-import { cards, overview } from './overview.js'
+import { cards, overview, overviewEvent } from './overview.js'
 import * as modules from 'wrtflow:features'
 import { connect, request as readAPI } from './api.js'
 import { views, resolveRoute } from './views.js'
@@ -274,6 +274,7 @@ async function load(interactive = true, rangeChanged = false, frozen = null) {
     if (info) {
       const nextInfo = await info
       if (request !== controller) return
+      if (nextInfo?.events) nextInfo.events = nextInfo.events.map(overviewEvent)
       s.info = nextInfo
       s.events = s.privacy ? [] : nextInfo?.events || []
       overview(s, data)
