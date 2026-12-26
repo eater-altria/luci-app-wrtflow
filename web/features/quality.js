@@ -451,13 +451,13 @@ export async function mount(root, ctx) {
     }
   }
   let mode,
-    revision = 0,
+    generation = 0,
     seq = 0,
     running = null,
     updateButton = () => {}
   const access = () => (ctx.privacy ? 'private' : ctx.writable ? 'write' : 'read')
   async function configure(ticket) {
-    const valid = () => !ctx.signal.aborted && ticket === revision && access() === 'write'
+    const valid = () => !ctx.signal.aborted && ticket === generation && access() === 'write'
     let c
     try {
       c = await ctx.config('quality')
@@ -481,21 +481,37 @@ export async function mount(root, ctx) {
       void refresh()
     }
     let busy = false
+    // The session may have read another version since this form was rendered.
+    const versionOf = (config) => ctx.revision?.('quality', config)
+    let version = versionOf(c)
+    const conflict = () => {
+      reload.hidden = false
+      note.textContent =
+        '配置版本缺失、已在其他会话更新或服务已重启。草稿仍保留，请重新读取设置后再保存或测速。'
+      ctx.toast(note.textContent)
+    }
     const sync = () => {
+      form.querySelector('[type=submit]').disabled = busy || !reload.hidden || !valid()
       run.disabled =
         !valid() || busy || form.inert || !reload.hidden || running !== false || c.speed?.enabled !== true
     }
     updateButton = sync
     editor(form, c)
+    if (typeof version !== 'string' || !version) conflict()
     sync()
     form.onsubmit = async (e) => {
       e.preventDefault()
-      if (!valid() || form.inert || busy) return
+      if (!valid() || form.inert || busy || !reload.hidden) return
       form.inert = true
       sync()
       try {
-        const next = await ctx.save('quality', payload(form))
+        const next = await ctx.save('quality', payload(form), version)
         if (!valid()) return
+        version = versionOf(next)
+        if (typeof version !== 'string' || !version) {
+          conflict()
+          return
+        }
         c = next
         editor(form, c)
         sync()
@@ -506,11 +522,7 @@ export async function mount(root, ctx) {
       } catch (err) {
         if (valid()) {
           const code = err?.code || err?.message
-          const conflict = code === 'config_changed'
-          if (conflict) {
-            reload.hidden = false
-            run.disabled = true
-          }
+          if (code === 'config_changed') return conflict()
           const hints = new Map([
             ['need_target', '请先添加探测目标。'],
             ['duplicate_id', '每个目标的标识必须唯一。'],
@@ -519,11 +531,9 @@ export async function mount(root, ctx) {
           ])
           note.textContent =
             hints.get(code) ||
-            (conflict
-              ? '配置已在其他会话更新或服务已重启。草稿仍保留，请先核对并重新读取设置。'
-              : code === 'missing_secret'
-                ? '地址或代理路径已变化，请重新填写相关地址。'
-                : '保存失败，草稿已保留。请检查目标、代理路径和间隔。')
+            (code === 'missing_secret'
+              ? '地址或代理路径已变化，请重新填写相关地址。'
+              : '保存失败，草稿已保留。请检查目标、代理路径和间隔。')
           ctx.toast(note.textContent)
         }
       } finally {
@@ -537,15 +547,16 @@ export async function mount(root, ctx) {
       busy = true
       sync()
       try {
-        await ctx.write('quality.speed', {})
+        await ctx.write('quality.speed', { revision: version })
         if (valid()) {
           budget = 18
           manual = true
           note.textContent = '测速已开始，请稍候。'
           ctx.toast('测速已开始')
         }
-      } catch {
+      } catch (err) {
         if (valid()) {
+          if ((err?.code || err?.message) === 'config_changed') return conflict()
           note.textContent = '无法开始测速，请确认已启用测速，且距上次启动满 5 分钟。'
           ctx.toast(note.textContent)
         }
@@ -566,12 +577,12 @@ export async function mount(root, ctx) {
       state.key = null
       state.ids = []
       mode = access()
-      revision++
+      generation++
       admin.replaceChildren()
       output.replaceChildren()
       updateButton = () => {}
       running = null
-      if (mode === 'write') setup = configure(revision)
+      if (mode === 'write') setup = configure(generation)
     }
     try {
       const d = await ctx.read('quality.summary', { from: ctx.from, to: ctx.to, zone: ctx.zone })

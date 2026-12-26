@@ -238,12 +238,12 @@ func round(n, losses int, state string) {
 		check((n == 1 && !ok) || (n > 1 && ok && ((state == "down" && value == 1) || (state == "up" && value == 0))), "wrong %s at %d: %v", k, n, status.Signals)
 	}
 }
-func manual() {
-	call("manage", "quality.speed", nil, "", nil)
+func manual(revision string) {
+	call("manage", "quality.speed", object{"revision": revision}, "", nil)
 	s := waitFor(35*time.Second, func(s summary) bool { return !s.Running && len(s.Speeds) > 0 })
 	v := s.Speeds[0]
 	check(len(s.Speeds) == 1 && v.OK && v.DownBytes == size && v.UpBytes == size && downloaded.Load() == size && uploaded.Load() == size && v.Up != nil && v.Down != nil && *v.Up > 0 && *v.Down > 0 && valid(v.Idle) && valid(v.Loaded), "invalid speed result %+v", v)
-	call("manage", "quality.speed", nil, "speed_busy", nil)
+	call("manage", "quality.speed", object{"revision": revision}, "speed_busy", nil)
 	fmt.Printf("speed down=%s up=%s Mbps idle=%s loaded=%s ms payload=%d/%d B cooldown=ok\n", show(v.Down), show(v.Up), show(v.Idle), show(v.Loaded), v.DownBytes, v.UpBytes)
 }
 func main() {
@@ -261,9 +261,13 @@ func main() {
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
+	var initial struct{ Revision string }
+	call("api", "config.get", object{"module": "quality"}, "", &initial)
+	check(initial.Revision != "", "missing initial quality revision")
+	revision := initial.Revision
 	original := read()
 	check(len(original.Probes) == 0 && !original.Running && len(original.Speeds) == 0, "default traffic")
-	call("manage", "quality.speed", nil, "speed_disabled", nil)
+	call("manage", "quality.speed", object{"revision": revision}, "speed_disabled", nil)
 	ln := tcp()
 	defer func() { ln.Close() }()
 	resolver := dns()
@@ -282,9 +286,13 @@ func main() {
 		{"id": "web", "kind": "http", "url": base + "/ping"},
 	}, "speed": object{"enabled": speedEnabled, "minutes": 0, "download": object{"url": base + "/download"}, "upload": object{"url": base + "/upload"}}}
 	var saved struct {
-		Config struct{ Targets []struct{ URL string } }
+		Revision string
+		Config   struct{ Targets []struct{ URL string } }
 	}
-	call("manage", "config.set", object{"module": "quality", "config": config}, "", &saved)
+	call("manage", "config.set", object{"module": "quality", "config": config, "revision": revision}, "", &saved)
+	check(saved.Revision != "" && saved.Revision != revision, "quality revision did not advance")
+	call("manage", "quality.speed", object{"revision": revision}, "config_changed", nil)
+	revision = saved.Revision
 	check(len(saved.Config.Targets) == 5, "save failed")
 	for _, p := range saved.Config.Targets {
 		check(p.URL == "********", "unmasked target")
@@ -312,7 +320,7 @@ func main() {
 	round(5, 2, "down")
 	round(6, 2, "up")
 	if speedEnabled {
-		manual()
+		manual(revision)
 	} else {
 		check(downloaded.Load() == 0 && uploaded.Load() == 0, "unexpected transfer")
 	}
@@ -335,7 +343,7 @@ func main() {
 	}
 	check(speedEnabled && completed == 1 || !speedEnabled && completed == 0, "unexpected speed events: %d", completed)
 	fmt.Printf("events=%v speed.complete=%d\n", changes, completed)
-	call("manage", "config.set", object{"module": "quality", "config": object{}}, "", nil)
+	call("manage", "config.set", object{"module": "quality", "config": object{}, "revision": revision}, "", nil)
 	check(len(read().Probes) == 0, "probes retained after disable")
 	fmt.Println("J07 PASS")
 }

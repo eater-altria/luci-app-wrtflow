@@ -33,6 +33,7 @@ try {
       reads = 0
     const api = {
       writable: true,
+      revision: () => 'fixture',
       toast() {},
       read: async () => ({
         days: [],
@@ -105,6 +106,7 @@ try {
           refresh
         const ctx = {
           writable: true,
+          revision: () => 'fixture',
           signal: new AbortController().signal,
           refresh(fn) {
             refresh = fn
@@ -185,6 +187,7 @@ try {
           signal: {},
           zone: 'UTC',
           writable: true,
+          revision: () => 'fixture',
           config: async () => config,
           read: async () => report,
           refresh: (f) => (refresh = f),
@@ -268,6 +271,80 @@ try {
       console.log(width, colorScheme, 'pass')
     }
   await page.setViewportSize({ width: 320, height: 800 })
+  const versioned = await page.evaluate(async () => {
+    const root = document.querySelector('main')
+    const revisions = new WeakMap(),
+      writes = [],
+      saves = []
+    let current = 'initial'
+    const record = (v) => {
+      revisions.set(v, current)
+      return v
+    }
+    const hostPage = host.featureHost(
+      root,
+      async () => ({
+        writable: true,
+        revision: (module, original) => (original ? revisions.get(original) : current),
+        config: async () =>
+          record({
+            interval: 60,
+            speed: { enabled: true, download: { url: '********' }, upload: { url: '********' } }
+          }),
+        read: async () => ({ days: [], issues: [], changes: [], probes: [], speeds: [] }),
+        save: async (_, value, version) => {
+          saves.push(version)
+          current = 'saved'
+          return record(value)
+        },
+        write: async (method, args) => {
+          writes.push([method, args.revision])
+          throw Error('config_changed')
+        },
+        toast() {}
+      }),
+      console.error
+    )
+    await hostPage.update(quality.mount, { privacy: false, from: 1, to: 1000, zone: 'UTC' })
+    current = 'other-read'
+    root.querySelector('form').requestSubmit()
+    await new Promise((resolve) => setTimeout(resolve, 10))
+    current = 'changed'
+    root.querySelector('[name=interval]').value = '120'
+    const button = root.querySelector('.wq-admin>button')
+    button.click()
+    await new Promise((resolve) => setTimeout(resolve, 10))
+    button.click()
+    root.querySelector('form').requestSubmit()
+    const result = {
+      writes,
+      saves,
+      locked: button.disabled && root.querySelector('[type=submit]').disabled,
+      draft: root.querySelector('[name=interval]').value,
+      conflict: root.innerText.includes('其他会话'),
+      reload: !root.querySelector('.wq-admin').lastElementChild.hidden
+    }
+    hostPage.dispose()
+    current = ''
+    await hostPage.update(quality.mount, { privacy: false, from: 1, to: 1000, zone: 'UTC' })
+    root.querySelector('.wq-admin>button').click()
+    root.querySelector('form').requestSubmit()
+    result.missingBlocked =
+      root.querySelector('.wq-admin>button').disabled &&
+      root.querySelector('[type=submit]').disabled &&
+      !root.querySelector('.wq-admin').lastElementChild.hidden
+    hostPage.dispose()
+    return result
+  })
+  assert.deepEqual(versioned, {
+    writes: [['quality.speed', 'saved']],
+    saves: ['initial'],
+    missingBlocked: true,
+    locked: true,
+    draft: '120',
+    conflict: true,
+    reload: true
+  })
   await page.clock.install()
   await page.evaluate(async () => {
     const root = document.querySelector('main')
@@ -278,6 +355,7 @@ try {
       root,
       async () => ({
         writable: true,
+        revision: () => 'fixture',
         config: async () => ({
           interval: 60,
           speed: { enabled: true, download: { url: '********' }, upload: { url: '********' } }
