@@ -8,7 +8,7 @@ const metrics = {
   'device.new': '发现新设备',
   'quality.wanDown': 'WAN 断线',
   'quality.redials': '每小时重拨次数',
-  'wan.ip': '公网 IP 变化',
+  'wan.ip': '接口地址变化',
   'quality.ipv6Down': 'IPv6 不可用',
   'quality.rtt': '延迟 · ms',
   'quality.jitter': '抖动 · ms',
@@ -155,6 +155,8 @@ export async function mount(root, ctx) {
     access,
     revision = 0,
     busy = false,
+    reading = false,
+    pending = false,
     seq = 0
   const names = () => new Map((saved?.rules || []).map((q) => [q.id, q.name]))
   function render(c) {
@@ -173,7 +175,7 @@ export async function mount(root, ctx) {
     ]
     config.innerHTML = `<form novalidate><fieldset><h3>规则与免打扰</h3>
  <div class="al-grid">${input('zone', '时区', c.zone || ctx.zone || 'Local')}${input('quiet', '免打扰时段，如 22:00-07:00', c.quiet || '')}</div>
- <p>目标可填 wan、d: 加小写 MAC 或 g: 加组名。离线规则需指定设备。新设备与公网 IP 变化使用 wan，单独设为一次、持续 0 秒。累计和历史条件每分钟检查一次，其他条件随采样检查。</p>
+ <p>目标可填 wan、d: 加小写 MAC 或 g: 加组名。合并后，成员规则统计整台逻辑设备，拆分后跟随原 MAC。离线规则需指定设备。纯网络质量或系统规则使用 wan。新设备与接口地址变化使用 wan，单独设为一次、持续 0 秒。累计和历史条件每分钟检查一次，其他条件随采样检查。</p>
  <div class="al-rules">${(c.rules || []).map(rule).join('')}</div>${action('add', '添加规则')}
  <h3>通知渠道</h3><p>测试使用上次保存的配置，会立即排队发送。保留星号可沿用原值，清空可删除。通知包含规则名称和目标。</p>
  ${order
@@ -202,8 +204,12 @@ export async function mount(root, ctx) {
     }
   }
   async function refresh() {
-    const ticket = ++seq
     const mode = ctx.privacy ? 'private' : ctx.writable ? 'write' : 'read'
+    if (reading && access === mode) {
+      pending = true
+      return
+    }
+    const ticket = ++seq
     if (access !== mode) {
       access = mode
       ++revision
@@ -214,6 +220,9 @@ export async function mount(root, ctx) {
       await load()
       if (ctx.signal?.aborted || ticket !== seq) return
     }
+    if (reading) return
+    reading = true
+    pending = false
     try {
       const [s, h] = await Promise.all([ctx.read('alerts.status', {}), ctx.read('alerts.history', {})])
       if (ctx.signal?.aborted || ticket !== seq) return
@@ -240,6 +249,9 @@ export async function mount(root, ctx) {
         status.innerHTML = '状态读取失败。' + action('refresh', '重试')
         log.textContent = ''
       }
+    } finally {
+      reading = false
+      if ((pending || ticket !== seq) && !ctx.signal?.aborted) void refresh()
     }
   }
   page.onchange = (e) => {
@@ -247,7 +259,7 @@ export async function mount(root, ctx) {
   }
   page.onclick = async (e) => {
     const b = e.target.closest('button[data-action]')
-    if (!b || busy) return
+    if (!b || busy || ctx.signal?.aborted || !page.contains(b)) return
     const { action: k, id } = b.dataset
     if (k === 'refresh') return refresh()
     if (!ctx.writable || ctx.privacy) return
@@ -296,7 +308,7 @@ export async function mount(root, ctx) {
   }
   page.onsubmit = async (e) => {
     e.preventDefault()
-    if (!ctx.writable || ctx.privacy || busy) return
+    if (!ctx.writable || ctx.privacy || busy || ctx.signal?.aborted || !config.contains(e.target)) return
     const form = e.target,
       invalid = form.querySelector('input:invalid')
     if (invalid) {
@@ -311,6 +323,8 @@ export async function mount(root, ctx) {
       if (!q.name || new TextEncoder().encode(q.name).length > 96) problem = '名称需填写且不能超过 96 字节'
       const mac = /^d:([a-f0-9]{2}:){5}[a-f0-9]{2}$/.test(q.target)
       if (!mac && q.target !== 'wan' && !/^g:.+/.test(q.target)) problem = '请填写有效目标'
+      if (q.target !== 'wan' && q.conditions.every((c) => /^(quality|system)\./.test(c.metric)))
+        problem = '仅使用网络质量或系统指标时，目标须填 wan'
       for (const c of q.conditions) {
         if (
           ['device.new', 'wan.ip'].includes(c.metric) &&
@@ -344,6 +358,10 @@ export async function mount(root, ctx) {
       form.firstElementChild.disabled = false
     }
   }
-  ctx.refresh(refresh)
-  await refresh()
+  // The shell serializes returned promises. Never keep an access-mode
+  // change waiting for an earlier request. Coalesce reads inside this page.
+  ctx.refresh(async () => {
+    void refresh()
+  })
+  void refresh()
 }

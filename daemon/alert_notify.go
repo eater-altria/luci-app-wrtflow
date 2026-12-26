@@ -225,7 +225,24 @@ func alertRequest(ctx context.Context, c alertChannel, msg string) *http.Request
 	return req
 }
 func alertHTTP(ctx context.Context, c alertChannel, msg string) (bool, bool) {
-	tr := &http.Transport{DisableKeepAlives: true, DisableCompression: true, MaxResponseHeaderBytes: 8192, TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12}}
+	// Transport can keep dialing or handshaking after RoundTrip returns.
+	// Bind the socket itself to the notification's deadline and cancellation.
+	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	deadline, _ := ctx.Deadline()
+	tr := &http.Transport{DisableKeepAlives: true, DisableCompression: true, MaxResponseHeaderBytes: 8192, TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12}, TLSHandshakeTimeout: 8 * time.Second}
+	tr.DialContext = func(_ context.Context, network, addr string) (net.Conn, error) {
+		conn, err := (&net.Dialer{Deadline: deadline}).DialContext(ctx, network, addr)
+		if err != nil {
+			return nil, err
+		}
+		if err = conn.SetDeadline(deadline); err != nil {
+			conn.Close()
+			return nil, err
+		}
+		context.AfterFunc(ctx, func() { conn.Close() })
+		return conn, nil
+	}
 	return alertPost(tr, alertRequest(ctx, c, msg), c.Kind)
 }
 func alertPost(tr http.RoundTripper, req *http.Request, kind string) (bool, bool) {
