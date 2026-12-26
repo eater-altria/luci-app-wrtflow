@@ -194,6 +194,9 @@ type Sampler struct {
 	autoFailed                         bool
 	offload, software, unknownDefaults bool
 	lastWAN                            string
+	lastCounter                        []carrierBinding
+	selectedCarriers                   map[string]string
+	carrierAliases                     []carrierAlias
 	linksAt                            time.Time
 	linkLimits                         map[string]counterLimit
 }
@@ -224,7 +227,7 @@ func needsTopologyRefresh(issues []Issue) bool {
 	for _, issue := range issues {
 		switch issue.Code {
 		case "wan_unknown", "wan_down", "lan_down", "no_prefix", "no_wan", "no_lan",
-			"link_down", "wan_overlap", "wan_conflict", "lan_link", "counter_reset":
+			"link_down", "wan_overlap", "wan_conflict", "pppoe_conflict", "lan_link", "counter_reset":
 			return true
 		}
 	}
@@ -237,14 +240,10 @@ func (s *Sampler) refresh(ctx context.Context, c trafficConfig, now time.Time) {
 		Interfaces []Network `json:"interface"`
 	}
 	data, err := trafficCommand(ctx, "", "ubus", "call", "network.interface", "dump")
-	s.networks = map[string]Network{}
-	if err == nil && json.Unmarshal(data, &doc) == nil {
-		for _, n := range doc.Interfaces {
-			if validNetwork.MatchString(n.Name) {
-				s.networks[n.Name] = n
-			}
-		}
+	if err != nil || json.Unmarshal(data, &doc) != nil {
+		doc.Interfaces = nil
 	}
+	s.indexNetworks(doc.Interfaces, c.Carriers)
 	s.auto = nil
 	s.autoCounts = serviceCounts{}
 	s.autoFailed = false
@@ -312,6 +311,7 @@ func offloadFlags(flags string) (software, hardware, unknown bool) {
 }
 
 func (s *Sampler) selectNetworks(o *Observation, c trafficConfig) (lans, wans []Network) {
+	s.selectedCarriers = c.Carriers
 	if len(c.LANs) == 0 {
 		c.LANs = []string{s.lanName}
 	}
@@ -341,6 +341,9 @@ func (s *Sampler) selectNetworks(o *Observation, c trafficConfig) (lans, wans []
 		}
 		if validInterface.MatchString(n.L3) {
 			state.Device = n.L3
+			if n.Protocol == "pppoe" && n.L3 != "lo" && n.Device != "lo" && n.Device != n.L3 && validInterface.MatchString(n.Device) {
+				state.Carrier = n.Device
+			}
 		}
 		o.Telemetry.WANs = append(o.Telemetry.WANs, state)
 		if !known || n.Up && state.Device == "" {
@@ -455,7 +458,8 @@ func (s *Sampler) interfaces(o *Observation, lans, wans []Network, links map[str
 		o.LAN = lan[0]
 	}
 	var total Bytes
-	valid := complete && len(wan) > 0
+	counters, basis, bound := s.wanCounters(o, wan, links)
+	valid := complete && bound && len(wan) > 0
 	signature := ""
 	for _, n := range wan {
 		signature += n + "#" + links[n].Index + ";"
@@ -479,7 +483,7 @@ func (s *Sampler) interfaces(o *Observation, lans, wans []Network, links map[str
 			o.issue("counter_reset", "接口重建、计数器重置或增量超限", "受影响接口本段留空，下一轮重新计算。")
 			ok = false
 		}
-		if slices.Contains(wan, name) {
+		if slices.Contains(counters, name) {
 			valid = valid && ok
 			total.add(delta)
 		}
@@ -490,9 +494,10 @@ func (s *Sampler) interfaces(o *Observation, lans, wans []Network, links map[str
 		o.Entities[key] = Entity{Key: key, Role: l.Role, Name: name, Seen: o.End, Present: l.Up}
 		o.Values = append(o.Values, Value{key, delta})
 	}
-	if valid && signature == s.lastWAN {
+	if valid && signature == s.lastWAN && slices.Equal(basis, s.lastCounter) {
 		o.Values = append(o.Values, Value{"wan", total})
 	}
+	s.lastCounter = basis
 	if complete {
 		s.lastWAN = signature
 	} else {
