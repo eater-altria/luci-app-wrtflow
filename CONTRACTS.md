@@ -1,0 +1,26 @@
+# WRTFlow 2 接口契约
+
+## 时间序列和身份
+
+- 保留 `Query{From,To,Target}`、`Entity`、`Frame{Start,End,Clients,Values}`、`Value{Key,Bytes}`、`Bytes{Down,Up}` 的既有字段和位置。时间戳为 Unix 秒，区间为 [from,to)。速率为 B/s，延迟为 ms，占比字段名带 Pct 时取 0 至 100，覆盖时长为秒。未知为 null、字段缺失或无覆盖，不填零。分段取整数前缀差，禁止重复计量。
+- `wan` 是去重后的 WAN 总量。`i:<ifname>` 为接口，`d:<mac>` 为小写带冒号 MAC，`devices` 为全部终端，`router` 为独立本机计数，`unattributed` 仅用于独立测量，`ipv4`、`ipv6` 为终端分族合计，`lan` 为可选局域网，`s:<id>` 为服务。其他维度不能以 `d:` 开头。除 wan 外每个 Value 有同键 Entity。服务、代理、测速、分族统计都是独立视角。新键不进入旧网卡列表。
+- 保留原有 /data 和 CLI query 的语义，含 93 天单次限制。长周期分析走独立接口。设备合并不改历史键。逻辑设备用主 MAC 的 d: 键，Members 是包括主键在内的全部原始 d: 键。分组采用原始键集去重求和。全局时间区间由浏览器传递，日历接口附 IANA 时区。
+- 采集器扩展点由 B 负责。保持 Sampler.observe(now int64) (Observation,error) 与现有接口。Observation 新增经公共类型传递的 Telemetry 字段。F 保持既有 History.query 和 Store.load/save，提供 h.snapshot() *History 复制帧头和可变索引并共享不可变值，支持并发保存和查询。
+
+## 模块边界
+
+公共类型见 `daemon/platform.go`。每个模块通过 `register(name, func() Module)` 注册每个运行实例独立的闭包。严禁跨模块访问私有状态。
+
+- `Validate(json.RawMessage) (any,error)` 为无副作用的严格解码及范围校验，空对象给出安全默认值。`Apply(*Runtime, any)` 接收已校验类型。配置由平台串行提交，写入成功才生效。凭据字段统一以 `secret`、`password`、`token`、`apiKey` 或 `url` 命名，私有地址若嵌入凭据也须视为秘密。配置读取统一脱敏，返回的掩码表示保留原值，显式空串清除。禁止填入日志、事件、响应和状态快照。
+- `Read` 和 `Write` 各自接收 ctx、runtime、操作名和 JSON 对象。Read 无副作用。写权限由网关检查。错误返回稳定英文下划线代码，未知操作返回 errMethod。模块使用 `decodeArgs(raw,&v)` 严格解码。
+- `Sample(*Runtime, Sample)` 在采集锁外顺序执行，只做有界内存工作，不能发起外部 I/O。顺序为 devices、quality、alerts、integrations，其余按名称。使用 `Run(context.Context,*Runtime)` 处理长时任务。事件回调异步、有界，不持锁互调。持久化通过 `Snapshot() any` 返回只读副本，`Restore(json.RawMessage) error` 先验证再替换。单独状态限额见平台代码。
+- `Runtime.History()` 返回快照，`Status()` 返回状态，`Latest()` 返回最近观测。设备发布 `SetDevices([]DeviceInfo)`。质量、告警、系统、代理发布 `SetSignals(source,map[string]float64)`，读取 `Signals()` 得到带来源前缀的键。删除或未知值直接省略。
+- 信号包括 `quality.wanDown`、`quality.redials`（最近一小时）、`quality.ipv6Down`、`quality.dnsDown`、`quality.rtt`、`quality.lossPct`、`quality.jitter`、`alerts.active`、`system.storagePct`、`system.storeFailed`、`system.collectorFailed`、`nikki.down`。布尔量用 0/1。
+- `Runtime.Emit(kind,key,message,level)` 发布 Event。kind 采用 `device.new`、`device.offline`、`device.online`、`wan.down`、`wan.up`、`wan.redial`、`wan.ip`、`system.start`、`system.gap`、`system.storage`、`quality.change`、`speed.complete`、`nikki.down`、`nikki.up`、`alert.open`、`alert.recover` 等。level 为 info、warning 或 critical。事件键为对象 ID，无秘密。
+
+## 传输
+
+- 版本 1 请求为 `{"version":1,"method":"quality.summary","args":{}}`。返回 `{"version":1,"data":...}` 或 `{"version":1,"error":"code"}`。读写由独立路由决定，不能在请求体自选权限。配置采用 `config.get` 与 `config.set`，参数为 `{module,config?}`。响应含 `config`。管理写经 LuCI 会话、写 ACL 与 CSRF 校验，凭据不进入 URL 和进程参数。
+- 业务前缀为 traffic、devices、analytics、quality、alerts、integrations、storage、system。通用 `events.list` 按序号读取。所有方法先在各自 `contracts/<name>.md` 声明输入、输出、限制、可用性，之后实现。未声明的跨模块依赖通过本文件修订。
+- 领域页面位于 `web/features/<name>.js`，同名 CSS 由构建机打包。导出 `mount(root, ctx)`，可异步，返回可选清理函数。容器由外壳管理，页面切换时取消，自动刷新不应破坏已编辑的表单。ctx 提供 `read(method,args={})`、`write(method,args={})`（解包 data 或抛错误）、`config(module)`、`save(module,config)`、`go(view,target?)`、`toast(text)`、`refresh(fn)`（注册刷新函数）、`signal`、`from,to,now`（已解析的正数）、`zone`、`target`、`privacy`、`bits`、`writable`、`data`（旧 Result）。复用 web/lib.js，所有外部文本转义。使用内置图标，无外部资源。各模块独立 CSS 前缀。
+- 页面名称为 analytics、quality、services、alerts、diagnostics、settings、integrations。devices 在既有列表和详情增加独立容器。settings 为系统/存储与偏好设置，链接到 integrations。保留 overview、devices、interfaces 和 LuCI 转发规则。
