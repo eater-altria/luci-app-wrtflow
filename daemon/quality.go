@@ -244,6 +244,18 @@ func (q *qualityState) sample(r *Runtime, s Sample) {
 				}
 			}
 			prior := []string{old.IPv4, old.IPv6}[j]
+			if prior == "" && w.Up && a.IsGlobalUnicast() {
+				for k := len(q.Changes) - 1; k >= 0; k-- {
+					change := q.Changes[k]
+					if change.Name == w.Name && change.Kind == "wan.ip" {
+						last, e := netip.ParseAddr(change.Address)
+						if e == nil && last.Is4() == (j == 0) {
+							prior = change.Address
+							break
+						}
+					}
+				}
+			}
 			if !w.Up || !a.IsGlobalUnicast() || a.Zone() != "" || a.Is4() != (j == 0) {
 				*p = prior
 				continue
@@ -347,10 +359,16 @@ func (q *qualityState) read(_ context.Context, r *Runtime, op string, raw json.R
 	now := r.now().Unix()
 	_, issues := q.analysis(now)
 	wan := q.wan
-	if now-q.at > 300 {
+	if now < q.at || now-q.at > 300 {
 		wan = ""
 	}
-	return map[string]any{"days": days, "changes": changes, "speeds": speeds, "running": q.running, "wan": wan, "probes": append([]qualityProbe{}, q.probes...), "issues": issues}, nil
+	probes := []qualityProbe{}
+	for _, p := range q.probes {
+		if now >= p.At && now-p.At <= 2*int64(q.cfg.Interval) {
+			probes = append(probes, p)
+		}
+	}
+	return map[string]any{"days": days, "changes": changes, "speeds": speeds, "running": q.running, "wan": wan, "probes": probes, "issues": issues}, nil
 }
 func (q *qualityState) write(ctx context.Context, r *Runtime, op string, raw json.RawMessage) (any, error) {
 	if op != "speed" {

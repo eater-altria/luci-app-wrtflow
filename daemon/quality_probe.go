@@ -64,10 +64,11 @@ func (t qualityTarget) valid() bool {
 }
 
 type qualityProbe struct {
-	ID       string   `json:"id"`
-	Kind     string   `json:"kind"`
-	Path     string   `json:"path"`
-	State    string   `json:"state"`
+	ID       string `json:"id"`
+	Kind     string `json:"kind"`
+	Path     string `json:"path"`
+	State    string `json:"state"`
+	ipv4     bool
 	IPv6     bool     `json:"ipv6"`
 	At       int64    `json:"at"`
 	RTT      *float64 `json:"rtt"`
@@ -118,8 +119,20 @@ func (p *qualityProbe) record(c qualityConfig, v float64) {
 	}
 }
 func qualityMS(t time.Time) float64 { return float64(time.Since(t)) / 1e6 }
-func qualityClient(proxy string) *http.Client {
-	tr := &http.Transport{DisableCompression: true, DisableKeepAlives: true, MaxResponseHeaderBytes: 16384, DialContext: (&net.Dialer{Timeout: 8 * time.Second}).DialContext, TLSHandshakeTimeout: 5 * time.Second, ResponseHeaderTimeout: 8 * time.Second}
+func qualityClient(ctx context.Context, proxy string) *http.Client {
+	tr := &http.Transport{DisableCompression: true, DisableKeepAlives: true, MaxResponseHeaderBytes: 16384, TLSHandshakeTimeout: 5 * time.Second, ResponseHeaderTimeout: 8 * time.Second}
+	// Transport may detach CONNECT and dialing from the request lifetime.
+	tr.DialContext = func(_ context.Context, network, addr string) (net.Conn, error) {
+		conn, e := (&net.Dialer{Timeout: 8 * time.Second}).DialContext(ctx, network, addr)
+		if e != nil {
+			return nil, e
+		}
+		if deadline, ok := ctx.Deadline(); ok {
+			conn.SetDeadline(deadline)
+		}
+		context.AfterFunc(ctx, func() { conn.Close() })
+		return conn, nil
+	}
 	if proxy != "" {
 		u, _ := url.Parse(proxy)
 		tr.Proxy = http.ProxyURL(u)
@@ -154,7 +167,7 @@ func qualityHTTP(ctx context.Context, t qualityTarget, p *qualityProbe) bool {
 	if e != nil {
 		return false
 	}
-	resp, e := qualityClient(t.Proxy.URL).Do(req)
+	resp, e := qualityClient(req.Context(), t.Proxy.URL).Do(req)
 	mu.Lock()
 	p.DNS = d
 	p.Connect = c
@@ -205,11 +218,11 @@ func qualityEcho(ctx context.Context, host string) bool {
 	}
 	buf := make([]byte, 128)
 	for i := 0; i < 32; i++ {
-		n, e := conn.Read(buf)
+		n, peer, e := conn.(*net.IPConn).ReadFromIP(buf)
 		if e != nil {
 			return false
 		}
-		if n == len(packet) && buf[0] == reply && buf[1] == 0 && string(buf[4:n]) == string(packet[4:]) {
+		if peer != nil && peer.IP.Equal(ip) && qualityReply(buf[:n], packet, reply, ip) {
 			return true
 		}
 	}
@@ -227,6 +240,7 @@ func qualityMeasure(ctx context.Context, t qualityTarget, p *qualityProbe) bool 
 		u, _ := url.Parse(t.URL)
 		host = u.Hostname()
 	}
+	p.ipv4 = net.ParseIP(host).To4() != nil
 	p.IPv6 = net.ParseIP(host) != nil && net.ParseIP(host).To4() == nil
 	start := time.Now()
 	switch t.Kind {
@@ -261,15 +275,16 @@ func (q *qualityState) analysis(now int64) (map[string]float64, []string) {
 		m["redials"] = 0
 	}
 	for _, e := range q.Changes {
-		if e.Kind == "wan.redial" && e.At > now-3600 && e.At <= now {
+		if _, known := m["wanDown"]; known && e.Kind == "wan.redial" && e.At > now-3600 && e.At <= now {
 			m["redials"]++
 		}
 	}
 	counts := map[string]int{}
+	var v4, v6 bool
 	failed, good := []string{}, 0
 	classes := map[string][]string{}
 	for _, p := range q.probes {
-		if now-p.At > int64(q.cfg.Interval*2) {
+		if now < p.At || now-p.At > int64(q.cfg.Interval*2) {
 			continue
 		}
 		m["lossPct"] += p.LossPct
@@ -299,6 +314,8 @@ func (q *qualityState) analysis(now int64) (map[string]float64, []string) {
 			continue
 		}
 		if p.State == "down" {
+			v4 = v4 || p.ipv4
+			v6 = v6 || p.IPv6
 			failed = append(failed, p.ID)
 		} else {
 			good++
@@ -326,7 +343,7 @@ func (q *qualityState) analysis(now int64) (map[string]float64, []string) {
 	if len(failed) == 1 && good > 0 {
 		issues = append(issues, "target:"+failed[0])
 	}
-	if len(failed) >= 2 && good == 0 {
+	if v4 && v6 && good == 0 {
 		issues = append(issues, "wan:"+strings.Join(failed, ","))
 	}
 	return m, issues
@@ -355,6 +372,7 @@ func (q *qualityState) tick(ctx context.Context, r *Runtime) {
 	now := r.now().Unix()
 	c := q.cfg
 	gen := q.generation
+	q.publish(r, now)
 	if c.Speed.Enabled && c.Speed.Minutes > 0 && now-q.lastSpeed >= int64(c.Speed.Minutes*60) {
 		q.startSpeed(ctx, r, now)
 	}
@@ -367,7 +385,9 @@ func (q *qualityState) tick(ctx context.Context, r *Runtime) {
 	q.cancel = cancel
 	defer cancel()
 	ps := make([]qualityProbe, len(c.Targets))
-	copy(ps, q.probes)
+	if len(q.probes) > 0 && now-q.probes[0].At <= int64(c.Interval*2) {
+		copy(ps, q.probes)
+	}
 	q.Unlock()
 	var wg sync.WaitGroup
 	for i, target := range c.Targets {
@@ -407,7 +427,7 @@ func (q *qualityState) tick(ctx context.Context, r *Runtime) {
 		}
 	}
 	q.probes = ps
-	q.publish(r, now)
+	q.publish(r, r.now().Unix())
 }
 
 // Send a single A question to the configured endpoint. A system resolver
@@ -439,40 +459,108 @@ func qualityDNS(ctx context.Context, t qualityTarget) bool {
 	if e != nil || n > 512 || n < len(query) || string(b[:2]) != string(query[:2]) || b[2]&0xfa != 0x80 || b[3]&15 != 0 || binary.BigEndian.Uint16(b[4:]) != 1 || string(b[12:len(query)]) != string(query[12:]) {
 		return false
 	}
-	pos := len(query)
-	for i := 0; i < int(binary.BigEndian.Uint16(b[6:])); i++ {
+	return qualityAnswers(b[:n], len(query), t.Domain)
+}
+
+// Only allow compression pointers to previously parsed label boundaries.
+func qualityAnswers(b []byte, pos int, domain string) bool {
+	labels := map[int]string{}
+	name := func(start int) (string, int) {
+		var parts []string
+		var offsets []int
+		tail := ""
 		for {
-			if pos >= n {
-				return false
+			if start >= len(b) {
+				return "", 0
 			}
-			l := int(b[pos])
-			pos++
-			if l == 0 {
-				break
-			}
-			if l >= 192 {
-				if pos >= n || int(l&63)*256+int(b[pos]) >= pos-1 {
-					return false
+			n := int(b[start])
+			if n >= 192 {
+				if start+1 >= len(b) {
+					return "", 0
 				}
-				pos++
+				var ok bool
+				tail, ok = labels[(n&63)*256+int(b[start+1])]
+				if !ok {
+					return "", 0
+				}
+				offsets = append(offsets, start)
+				parts = append(parts, tail)
+				start += 2
 				break
 			}
-			if l > 63 {
+			if n == 0 {
+				start++
+				break
+			}
+			if n > 63 || start+1+n > len(b) {
+				return "", 0
+			}
+			label := string(b[start+1 : start+1+n])
+			if !qualityLabel.MatchString(label) {
+				return "", 0
+			}
+			offsets = append(offsets, start)
+			parts = append(parts, strings.ToLower(label))
+			start += 1 + n
+		}
+		result := strings.Join(parts, ".")
+		if result == "" || len(result) > 253 {
+			return "", 0
+		}
+		for i, off := range offsets {
+			labels[off] = strings.Join(parts[i:], ".")
+		}
+		return result, start
+	}
+	domain = strings.ToLower(domain)
+	if question, end := name(12); question != domain || end+4 != pos {
+		return false
+	}
+	aliases := map[string]string{}
+	addresses := map[string]bool{}
+	for i := 0; i < int(binary.BigEndian.Uint16(b[6:])); i++ {
+		owner, end := name(pos)
+		if end == 0 || end+10 > len(b) {
+			return false
+		}
+		size := int(binary.BigEndian.Uint16(b[end+8:]))
+		pos = end + 10 + size
+		if pos > len(b) {
+			return false
+		}
+		switch binary.BigEndian.Uint32(b[end:]) {
+		case 0x00010001:
+			if size != 4 || aliases[owner] != "" {
 				return false
 			}
-			pos += l
+			addresses[owner] = true
+		case 0x00050001:
+			target, next := name(end + 10)
+			if next != pos || addresses[owner] || aliases[owner] != "" && aliases[owner] != target {
+				return false
+			}
+			aliases[owner] = target
 		}
-		if pos+10 > n {
-			return false
-		}
-		size := int(binary.BigEndian.Uint16(b[pos+8:]))
-		if pos+10+size > n {
-			return false
-		}
-		if binary.BigEndian.Uint32(b[pos:]) == 0x00010001 && size == 4 {
+	}
+	for i := 0; i <= len(aliases); i++ {
+		if addresses[domain] {
 			return true
 		}
-		pos += 10 + size
+		domain = aliases[domain]
+		if domain == "" {
+			break
+		}
 	}
 	return false
+}
+
+func qualityReply(buf, packet []byte, reply byte, ip net.IP) bool {
+	if ip.To4() != nil && len(buf) >= 20 && buf[0]>>4 == 4 {
+		size := int(buf[0]&15) * 4
+		if size < 20 || size > len(buf) || buf[9] != 1 || !net.IP(buf[12:16]).Equal(ip) {
+			return false
+		}
+		buf = buf[size:]
+	}
+	return len(buf) == len(packet) && len(buf) >= 8 && buf[0] == reply && buf[1] == 0 && string(buf[4:]) == string(packet[4:])
 }

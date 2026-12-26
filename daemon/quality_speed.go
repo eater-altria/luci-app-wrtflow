@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"net/http"
+	"net/http/httptrace"
 	"sync/atomic"
 	"time"
 )
@@ -13,6 +14,7 @@ const qualityLimit = 4 << 20
 type qualityUpload struct {
 	sent  atomic.Int64
 	begin chan struct{}
+	start time.Time
 }
 
 func (u *qualityUpload) Read(b []byte) (int, error) {
@@ -22,6 +24,7 @@ func (u *qualityUpload) Read(b []byte) (int, error) {
 	}
 	clear(b[:n])
 	if u.sent.Add(int64(n)) == int64(n) {
+		u.start = time.Now()
 		close(u.begin)
 	}
 	return n, nil
@@ -34,7 +37,7 @@ func qualityHead(ctx context.Context, url string) *float64 {
 	if e != nil {
 		return nil
 	}
-	resp, e := qualityClient("").Do(req)
+	resp, e := qualityClient(ctx, "").Do(req)
 	if e != nil {
 		return nil
 	}
@@ -57,40 +60,63 @@ func qualityTransfer(ctx context.Context, c qualityConfig, s *qualitySpeed, up b
 	if e != nil {
 		return
 	}
+	loadCtx, stopLoad := context.WithCancel(ctx)
+	defer stopLoad()
+	written := make(chan time.Time, 1)
 	if up {
+		req = req.WithContext(httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{WroteRequest: func(info httptrace.WroteRequestInfo) {
+			if info.Err == nil {
+				written <- time.Now()
+				stopLoad()
+			}
+		}}))
 		req.ContentLength = qualityLimit
 		req.Header.Set("Content-Type", "application/octet-stream")
 	} else {
 		req.Header.Set("Range", "bytes=0-4194303")
 	}
-	loaded := make(chan *float64, 1)
+	type measurement struct {
+		value *float64
+		end   time.Time
+	}
+	loaded := make(chan measurement, 1)
 	go func() {
 		select {
-		case <-ctx.Done():
-			loaded <- nil
+		case <-loadCtx.Done():
+			loaded <- measurement{}
 		case <-u.begin:
-			loaded <- qualityHead(ctx, c.Speed.Download.URL)
+			v := qualityHead(loadCtx, c.Speed.Download.URL)
+			loaded <- measurement{v, time.Now()}
 		}
 	}()
-	start := time.Now()
-	resp, e := qualityClient("").Do(req)
+	var start time.Time
+	resp, e := qualityClient(req.Context(), "").Do(req)
 	if e == nil {
 		defer resp.Body.Close()
 		if !up {
+			start = time.Now()
 			close(u.begin)
 			s.DownBytes, e = io.Copy(io.Discard, io.LimitReader(resp.Body, qualityLimit))
 		}
 	}
-	elapsed := time.Since(start).Seconds()
+	end := time.Now()
 	cancel()
-	if v := <-loaded; v != nil && (s.Loaded == nil || *v > *s.Loaded) {
-		s.Loaded = v
-	}
+	result := <-loaded
 	if up {
 		s.UpBytes = u.sent.Load()
+		select {
+		case end = <-written:
+			start = u.start
+		default:
+			return // Early response or aborted body.
+		}
 	}
+	elapsed := end.Sub(start).Seconds()
 	if e != nil || resp.StatusCode/100 != 2 || elapsed <= 0 {
 		return
+	}
+	if v := result.value; v != nil && !result.end.After(end) && (s.Loaded == nil || *v > *s.Loaded) {
+		s.Loaded = v
 	}
 	if up && s.UpBytes == qualityLimit {
 		s.Up = qualityFloat(float64(s.UpBytes) * 8 / elapsed / 1e6)
