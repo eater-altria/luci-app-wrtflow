@@ -129,26 +129,27 @@ type intAttempt struct {
 }
 type intService struct {
 	sync.Mutex
-	cfg        intConfig
-	wake       chan struct{}
-	stop       context.CancelFunc
-	outputs    map[string]*intOutput
-	cleaned    bool
-	reviewRef  string
-	partial    bool
-	unverified bool
-	fresh      bool
-	legacy     []string
-	scope      string
-	revision   uint64
-	archived   map[string]intManifest
-	checkpoint func() error
-	dropped    uint64
-	status     map[string]intAttempt
-	local      *bool
-	view       *intView
-	topics     []string
-	pending    int
+	cfg         intConfig
+	wake        chan struct{}
+	stop        context.CancelFunc
+	outputs     map[string]*intOutput
+	cleaned     bool
+	mqttRunning bool
+	reviewRef   string
+	partial     bool
+	unverified  bool
+	fresh       bool
+	legacy      []string
+	scope       string
+	revision    uint64
+	archived    map[string]intManifest
+	checkpoint  func() error
+	dropped     uint64
+	status      map[string]intAttempt
+	local       *bool
+	view        *intView
+	topics      []string
+	pending     int
 }
 
 func init() {
@@ -203,6 +204,7 @@ func init() {
 			delete(s.status, "nikki")
 			delete(s.status, "influx")
 			s.cleaned = false
+			s.reviewRef = intReviewRef()
 			s.view = nil
 			s.local = nil
 
@@ -251,7 +253,19 @@ func init() {
 				for k, o := range s.outputs {
 					outputs[k] = map[string]any{"queued": len(o.queue), "failed": o.failed, "dropped": o.dropped}
 				}
-				return map[string]any{"outputs": outputs, "cleaned": s.cleaned, "cleanupPartial": s.partial || s.unverified, "reviewRef": s.reviewRefLocked(), "localRunning": s.local, "status": st, "nikki": s.view, "dropped": s.dropped, "pending": s.pending}, nil
+				v := s.stateLocked()
+				scope := intScope(c.MQTT)
+				current, known := v.lookup(scope)
+				if v.Scope == "" {
+					current = v.intManifest
+				}
+				return map[string]any{
+					"outputs": outputs, "cleaned": s.cleaned, "cleanupPartial": current.Partial || current.Unverified,
+					"reviewRef": s.reviewRefLocked(), "offlineReview": s.offlineReviewLocked(),
+					"archiveBlocked": c.MQTT.Enabled && v.blocked(scope), "archived": len(v.Archived), "archiveLimit": intArchiveLimit,
+					"scopeKnown": known, "scopeTopics": len(current.Topics),
+					"localRunning": s.local, "status": st, "nikki": s.view, "dropped": s.dropped, "pending": current.Pending,
+				}, nil
 			}
 			s.Unlock()
 			if op != "metrics" {
@@ -288,6 +302,7 @@ func (s *intService) run(parent context.Context, r *Runtime) {
 		ctx, cancel := context.WithCancel(parent)
 		s.stop = cancel
 		c := s.cfg
+		s.mqttRunning = c.MQTT.Enabled
 		s.Unlock()
 		var w sync.WaitGroup
 		start := func(f func()) { w.Add(1); go func() { defer w.Done(); f() }() }
@@ -295,7 +310,12 @@ func (s *intService) run(parent context.Context, r *Runtime) {
 			start(func() { intEvery(ctx, func() { s.poll(ctx, r, c.Nikki) }) })
 		}
 		if c.MQTT.Enabled {
-			start(func() { s.publish(ctx, r, c) })
+			start(func() {
+				s.publish(ctx, r, c)
+				s.Lock()
+				s.mqttRunning = false
+				s.Unlock()
+			})
 		}
 		if c.Influx.Enabled {
 			start(func() { intEvery(ctx, func() { s.sendMetrics(ctx, r, c) }) })
