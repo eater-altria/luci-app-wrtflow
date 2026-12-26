@@ -1,4 +1,5 @@
 .wq {
+  container-type: inline-size;
   display: grid;
   gap: 16px;
   min-width: 0;
@@ -78,7 +79,7 @@
   border: 0;
   border-radius: var(--radius-sm);
 }
-.wq input[type='checkbox'] {
+.wq input[type="checkbox"] {
   width: 44px;
   accent-color: var(--accent);
 }
@@ -87,7 +88,7 @@
   color: var(--accent-text);
   margin: 8px 0 16px;
 }
-.wq button[type='submit'] {
+.wq button[type="submit"] {
   color: white;
   background: var(--accent-fill);
 }
@@ -95,11 +96,50 @@
   opacity: 0.55;
   cursor: default;
 }
-.wq [role='status']:empty {
+.wq [role="status"]:empty {
   display: none;
 }
 .wq .wq-report {
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 355px), 1fr));
+  align-items: stretch;
+}
+/* Keep the five status panels in reading order as the sidebar changes width. */
+@container (min-width: 724px) {
+  .wq .wq-report {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .wq .wq-report > section:last-child {
+    grid-column: 1 / -1;
+  }
+  .wq .wq-admin form > .wq-fields:first-of-type {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+  .wq .wq-admin form > .wq-fields:last-of-type {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+@container (min-width: 1024px) {
+  .wq .wq-report {
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+  }
+  .wq .wq-report > section {
+    grid-column: span 2;
+  }
+  .wq .wq-report > section:nth-last-child(-n + 2) {
+    grid-column: span 3;
+  }
+}
+.wq .wq-admin > button:first-child {
+  display: block;
+  width: auto;
+  margin: 0 0 12px auto;
+  padding-inline: 20px;
+  background: var(--bg-cell);
+  box-shadow: var(--cell-shadow);
+}
+.wq .wq-admin > button:first-child:disabled {
+  color: var(--label-2);
+  opacity: 1;
 }
 .wq .wq-stats {
   display: grid;
@@ -164,7 +204,7 @@
   margin: 10px 0;
 }
 .wq .wq-legend span:before {
-  content: '';
+  content: "";
   display: inline-block;
   width: 10px;
   height: 10px;
@@ -202,7 +242,7 @@
   width: auto;
   margin: 0;
 }
-.wq .wq-admin [role='status'] {
+.wq .wq-admin [role="status"] {
   color: var(--label);
   margin-bottom: 12px;
 }

@@ -214,7 +214,7 @@ try {
                 id: x.id,
                 impact: x.impact,
                 count: x.nodes.length,
-                nodes: x.nodes.slice(0, 4).map((n) => [n.target, n.failureSummary])
+                nodes: x.nodes.map((n) => [n.target, n.failureSummary])
               }))
             return {
               violations: summarize(result.violations),
