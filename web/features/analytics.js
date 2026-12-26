@@ -3,7 +3,7 @@ import { esc, format, percent, duration, stamp, csv } from '../lib.js'
 
 const maxSpan = 366 * 86400 + 7200
 function comparison(from, to, mode) {
-  function shift(t) {
+  function shift(t, afterDay = false) {
     // Do calendar arithmetic without passing through a local DST transition.
     const d = new Date(t * 1000)
     const y = d.getFullYear(),
@@ -13,6 +13,9 @@ function comparison(from, to, mode) {
       mode === 'month'
         ? new Date(Date.UTC(y, m - 1, Math.min(day, new Date(Date.UTC(y, m, 0)).getUTCDate())))
         : new Date(Date.UTC(y, m, day - (mode === 'day' ? 1 : 7)))
+    // The last wall hour can repeat. End at the next civil day boundary.
+    if (afterDay)
+      return +new Date(target.getUTCFullYear(), target.getUTCMonth(), target.getUTCDate() + 1) / 1000
     const h = d.getHours(),
       minute = d.getMinutes(),
       sec = d.getSeconds()
@@ -41,7 +44,7 @@ function comparison(from, to, mode) {
   const endDate = new Date(to * 1000)
   const midnight = endDate.getHours() === 0 && endDate.getMinutes() === 0 && endDate.getSeconds() === 0
   const start = shift(from),
-    end = midnight ? shift(to - 1) + 1 : shift(to)
+    end = midnight ? shift(to - 1, true) : shift(to)
   if (start > 0 && end > start && end - start <= maxSpan && end <= 4133980800)
     return { from: start, to: end }
   const duration = to - from
@@ -576,7 +579,8 @@ export function mount(root, ctx) {
     stopLayout?.()
     stopLayout = drawHeat(heatRoot, heatData, el('.an-dir').value)
   }
-  async function switchHeat(mode) {
+  async function switchHeat(mode, explicit = true) {
+    const automatic = !explicit && !ctx.paused
     const id = ++heatID
     const keep = mode === span && mode === '30' && heatData
     const ownerFrom = ctx.from,
@@ -602,16 +606,21 @@ export function mount(root, ctx) {
       stopLayout = null
       heatRoot.replaceChildren()
     }
-    el('.an-range').textContent = (keep ? range(heatData.current) + ' · ' : '') + '正在读取热力图…'
+    // Keep the published label and keyboard focus unchanged during background reads.
+    if (!automatic || !keep)
+      el('.an-range').textContent = (keep ? range(heatData.current) + ' · ' : '') + '正在读取热力图…'
+    function stale() {
+      return disposed || ctx.signal.aborted || id !== heatID || (automatic && ctx.paused && keep)
+    }
     try {
       const data = await ctx.read('analytics.report', { from, to, zone, keys: [] })
-      if (disposed || ctx.signal.aborted || id !== heatID) return
+      if (stale()) return
       if (!validReport(data, false) || data.current.from !== from || data.current.to !== to) throw Error()
       const { current, calendar, heat: hours } = data
       heatData = { current, calendar, heat: hours }
       heat()
     } catch (err) {
-      if (disposed || ctx.signal.aborted || id !== heatID) return
+      if (stale()) return
       if (err?.name === 'AbortError' && (ownerFrom !== ctx.from || ownerTo !== ctx.to)) return
       heatData = null
       stopLayout?.()
@@ -621,7 +630,7 @@ export function mount(root, ctx) {
     }
   }
   year.onchange = () => switchHeat('year')
-  function syncHeat() {
+  function syncHeat(explicit) {
     const anchor = new Date((report.current.to - 1) * 1000).getFullYear()
     if (!year.length || anchor > +year.options[0].value) {
       const previous = year.value
@@ -630,8 +639,9 @@ export function mount(root, ctx) {
         year.add(new Option(y + ' 年', y))
       year.value = previous || String(anchor)
     }
+    if (!explicit && ctx.paused && span === '30' && heatData) return
     if (span === 'current' || !heatData || (span === '30' && heatData.current.to !== report.current.to))
-      return switchHeat(span)
+      return switchHeat(span, explicit)
   }
   const exportButtons = root.querySelectorAll('[data-export]')
   function enableExport(enabled) {
@@ -663,15 +673,22 @@ export function mount(root, ctx) {
     status.textContent = ''
     return true
   }
-  function load() {
-    inFlight = readReport()
+  function load(explicit = true) {
+    inFlight = readReport(explicit)
     return inFlight
   }
-  async function readReport() {
+  async function readReport(explicit) {
     const id = ++serial
     const { from, to } = viewRange()
     const paused = !!ctx.paused
     if (!paused || (from === ctx.from && to === ctx.to)) frozen = null
+    if (explicit && report && (report.current.from !== from || report.current.to !== to)) {
+      heatID++
+      if (span === '30' && heatData?.current.to !== to) heatData = null
+      report = null
+      clearIdentities()
+      el('.an-results').hidden = true
+    }
     pending = { from, to }
     enableExport(false)
     status.textContent = '正在读取流量…'
@@ -687,10 +704,9 @@ export function mount(root, ctx) {
         keys: [...chosen]
       })
       if (disposed || ctx.signal.aborted || serial !== id) return
-      if (freezeLateRead(id, paused, from, to)) return
+      if (!explicit && freezeLateRead(id, paused, from, to)) return
       if (!validReport(data) || data.current.from !== from || data.current.to !== to)
         throw new Error('invalid_report')
-      if (!report) span = 'current'
       report = data
       let removed = 0
       for (const key of chosen) {
@@ -706,13 +722,14 @@ export function mount(root, ctx) {
       status.textContent =
         (removed ? `本期有 ${removed} 条叠加曲线无记录，已移除。` : '') +
         (data.current.covered ? '' : '本期无 WAN 采样，请检查采集状态或更换区间。')
-      return syncHeat()
+      return syncHeat(explicit)
     } catch {
       if (disposed || serial !== id || ctx.signal.aborted) return
-      if (freezeLateRead(id, paused, from, to)) return
+      if (!explicit && freezeLateRead(id, paused, from, to)) return
       heatID++
       heatData = null
       report = null
+      span = 'current'
       chosen.clear()
       clearIdentities()
       el('.an-results').hidden = true
@@ -766,8 +783,18 @@ export function mount(root, ctx) {
     }
     // The host coalesces periodic updates while this promise is pending.
     // Explicit range changes preempt it via the host's reader and serial.
-    if (pending && pending.from === ctx.from && pending.to === ctx.to) return inFlight
-    return load()
+    // Older hosts have no intent flag. Recognize a preset duration change
+    // without treating a fixed-start range growing on each tick as explicit.
+    const explicit =
+      ctx.explicitRange ??
+      !!(
+        report &&
+        ctx.from !== report.current.from &&
+        ctx.to - ctx.from !== report.current.to - report.current.from
+      )
+    if (explicit) frozen = null
+    if (!explicit && pending && pending.from === ctx.from && pending.to === ctx.to) return inFlight
+    return load(explicit)
   })
   readForm()
   return () => {

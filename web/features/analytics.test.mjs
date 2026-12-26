@@ -1,3 +1,4 @@
+import { readFile } from 'node:fs/promises'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { build } from 'esbuild'
@@ -95,6 +96,10 @@ test('analytics refresh, privacy and missing overlays with the real host', async
     window.calls = []
     const read = async (_, args, signal) => {
       calls.push(args)
+      if (!args.compare && window.holdHeat) {
+        await new Promise((resolve) => (window.releaseHeat = resolve))
+        if (window.failHeat) throw Error()
+      }
       if (window.blockHeat && !args.compare)
         await new Promise((_, reject) =>
           signal.addEventListener('abort', () => reject(signal.reason), { once: true })
@@ -102,6 +107,7 @@ test('analytics refresh, privacy and missing overlays with the real host', async
       if (window.block) {
         window.block = false
         await new Promise((resolve) => (window.release = resolve))
+        if (window.failReport) throw Error()
       }
       const current = { from: args.from, to: args.to, covered: 5, resolution: 5, windows: 0 }
       const devices = args.from === 1700001000 ? [device] : []
@@ -146,6 +152,79 @@ test('analytics refresh, privacy and missing overlays with the real host', async
     }, privacy)
     await page.waitForSelector('[data-line]')
   }
+  for (const explicitRange of [undefined, true])
+    await t.test('pause during range change keeps target and export ' + explicitRange, async () => {
+      await reset()
+      const to = 1700500005,
+        from = to - (explicitRange ? 499000 : 3600)
+      await page.evaluate(
+        async ({ from, to, explicitRange }) => {
+          window.block = true
+          window.change = host.update(app.mount, { from, to, privacy: false, explicitRange })
+          await new Promise((r) => setTimeout(r, 0))
+          host.setPaused(true)
+        },
+        { from, to, explicitRange }
+      )
+      const hidden = await page.locator('.an-results').isHidden()
+      await page.evaluate(async () => {
+        release()
+        await change
+      })
+      const [file] = await Promise.all([page.waitForEvent('download'), page.click('[data-export=json]')])
+      const { current } = JSON.parse(await readFile(await file.path(), 'utf8'))
+      assert.deepEqual([current.from, current.to], [from, to])
+      assert.ok(hidden)
+      await page.evaluate(() => document.querySelector('form').requestSubmit())
+      assert.equal(await page.evaluate(() => calls.at(-1).from), from)
+    })
+  for (const explicitRange of [false, true])
+    await t.test('paused failed range read respects explicitRange=' + explicitRange, async () => {
+      await reset()
+      const visible = await page.evaluate(async (explicitRange) => {
+        window.block = true
+        window.failReport = true
+        const change = host.update(app.mount, {
+          from: 1700000999,
+          to: 1700500005,
+          privacy: false,
+          explicitRange
+        })
+        await new Promise((r) => setTimeout(r, 0))
+        host.setPaused(true)
+        release()
+        await change
+        window.failReport = false
+        return !document.querySelector('.an-results').hidden
+      }, explicitRange)
+      assert.equal(visible, !explicitRange)
+      assert.equal(await page.isEnabled('[data-export=json]'), !explicitRange)
+    })
+  for (const fail of [false, true])
+    await t.test('pause freezes automatic heatmap completion, failure=' + fail, async () => {
+      await reset()
+      await page.click('[data-span="30"]')
+      await page.focus('[data-hour="115"]')
+      const before = await page.innerText('.an-range')
+      await page.evaluate((fail) => {
+        window.failHeat = fail
+        window.holdHeat = true
+        window.releaseHeat = null
+        window.rolling = refreshRange(1700001005, 1700500005, false)
+      }, fail)
+      await page.waitForFunction(() => !!window.releaseHeat)
+      assert.equal(await page.innerText('.an-range'), before)
+      await page.evaluate(async () => {
+        host.setPaused(true)
+        window.holdHeat = false
+        releaseHeat()
+        await rolling
+      })
+      assert.equal(await page.innerText('.an-range'), before)
+      assert.equal(await page.evaluate(() => document.activeElement.dataset.hour), '115')
+      await page.click('[data-span="30"]')
+      assert.notEqual(await page.innerText('.an-range'), before)
+    })
   await t.test('rolling heatmap retains selected hour and focus', async () => {
     await reset()
     await page.setViewportSize({ width: 320, height: 780 })
@@ -592,6 +671,14 @@ test('pause rejects a delayed refresh while retaining settings and navigation', 
 })
 
 for (const [zone, start, end, period, wantFrom, wantTo] of [
+  [
+    'America/Santiago',
+    '2024-04-07T00:00',
+    '2024-04-08T00:00',
+    'day',
+    '2024-04-06T00:00-03:00',
+    '2024-04-07T00:00-04:00'
+  ],
   [
     'Australia/Sydney',
     '2023-11-15T02:30',
