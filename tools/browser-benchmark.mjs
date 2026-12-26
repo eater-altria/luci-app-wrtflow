@@ -31,7 +31,9 @@ function observe() {
   }
   function hasName(entry) {
     const label = entry?.querySelector(':scope > .truncate')
-    if (!visible(entry) || !visible(label)) return false
+    return visible(entry) && visible(label) && hasText(label)
+  }
+  function hasText(label) {
     // The direct text is the name. The nested small can remain visible
     // independently, even when the label inherits visibility: hidden.
     const text = [...label.childNodes].find((n) => n.nodeType === Node.TEXT_NODE && n.data.trim())
@@ -66,8 +68,8 @@ function observe() {
     }
     const online = document.querySelector('#overview-cards [data-card=online] strong')
     const entry = document.querySelector('#rows tr[data-target] button.entry')
-    m.onlineVisible = visible(online) && /^\d+$/.test(online.textContent.trim())
-    m.displayedOnline = m.onlineVisible ? Number(online.textContent.trim()) : null
+    m.onlineVisible = visible(online) && hasText(online) && /^\d+$/.test(online.innerText.trim())
+    m.displayedOnline = m.onlineVisible ? Number(online.innerText.trim()) : null
     m.rankingVisible = hasName(entry)
     const ready = chart && loaded && m.onlineVisible && m.rankingVisible
     if (ready && previousOnline === m.displayedOnline) {

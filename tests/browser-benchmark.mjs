@@ -11,7 +11,7 @@ const browser = await chromium.launch({
 let server
 try {
   server = await livePreview({ count: 10, writable: false })
-  for (const mode of ['name', 'zero', 'normal']) {
+  for (const mode of ['name', 'hiddenCount', 'tinyCount', 'zero', 'normal']) {
     const client = await prepare(browser, server.base, 1)
     const { page, sample } = client
     try {
@@ -28,6 +28,19 @@ try {
             style.textContent =
               '#rows .entry .truncate{visibility:hidden!important}#rows .entry .truncate small{visibility:visible!important}'
             document.head.append(style)
+          } else if (mode === 'tinyCount' || mode === 'hiddenCount') {
+            const card = document.querySelector('[data-card=online] strong')
+            if (card && /^\d+$/.test(card.textContent.trim())) {
+              if (mode === 'hiddenCount') {
+                const child = document.createElement('span')
+                child.style.visibility = 'hidden'
+                child.textContent = card.textContent
+                card.replaceChildren(child)
+              } else {
+                Object.assign(card.style, { fontSize: '0px', height: '33px', width: '48px' })
+              }
+            }
+            requestAnimationFrame(inject)
           } else if (mode === 'zero') {
             const card = document.querySelector('[data-card=online] strong')
             if (card) card.textContent = '0'
@@ -50,6 +63,11 @@ try {
         )
         assert.match(await entry.innerText(), /192\.0\.2\./)
         assert.equal(sample.rankingVisible, false)
+        assert.equal(sample.timeout, true)
+        assert.equal(sample.readyMs, undefined)
+      } else if (mode === 'hiddenCount' || mode === 'tinyCount') {
+        assert.equal(sample.onlineVisible, false)
+        assert.equal(sample.displayedOnline, null)
         assert.equal(sample.timeout, true)
         assert.equal(sample.readyMs, undefined)
       } else if (mode === 'zero') {
