@@ -126,21 +126,21 @@
   grid-auto-columns: var(--cell);
   grid-auto-rows: var(--cell);
   gap: 3px;
-  overflow-x: auto;
-  scroll-padding-inline: 3.5em 5px;
   padding: 4px 4px 10px 0;
   align-items: center;
   text-align: center;
   font-size: 12px;
 }
-.an .an-grid span:nth-child(-n + 7) {
+.an .an-heat output {
   position: sticky;
-  left: 0;
+  top: 0;
+  z-index: 2;
   background: var(--bg-cell);
-  z-index: 1;
-  line-height: var(--cell);
+  padding-block: 8px;
 }
 .an .an-grid button {
+  scroll-margin-block: 6rem;
+
   min-width: var(--cell);
   min-height: var(--cell);
   width: var(--cell);

@@ -278,6 +278,50 @@ func analyticsRows(rows map[string]*analyticsRow, clients int64, live float64) [
 	return out
 }
 
+// analyticsSlices returns chronological views into a single snapshot. A coarse
+// frame may intersect even disjoint intervals, so deduplicate by frame index.
+func analyticsSlices(ctx context.Context, h *History, ranges ...analyticsRange) ([][]Frame, error) {
+	sort.Slice(ranges, func(i, j int) bool { return ranges[i].From < ranges[j].From })
+	var result [][]Frame
+	var frames, readings int
+	for i, tier := range h.orderedTiers() {
+		// Check the retention invariant from slice lengths without walking old frames.
+		protected := i == 0 && len(h.reserve) != 0
+		if !protected {
+			frames += len(tier)
+		}
+		if frames > h.frameLimit || protected && len(tier) > int(hour/shardWidth) {
+			return nil, analyticsLimit
+		}
+		cursor := 0
+		for _, span := range ranges {
+			if span.To <= span.From {
+				continue
+			}
+			lo := max(cursor, sort.Search(len(tier), func(i int) bool { return tier[i].End > span.From }))
+			hi := sort.Search(len(tier), func(i int) bool { return tier[i].Start >= span.To })
+			if hi <= lo {
+				continue
+			}
+			for _, frame := range tier[lo:hi] {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+				n := len(frame.Values)
+				if !protected {
+					readings += n
+				}
+				if readings > h.readingLimit || n > 4096 || protected && n > maxEntities+1 {
+					return nil, analyticsLimit
+				}
+			}
+			result = append(result, tier[lo:hi])
+			cursor = hi
+		}
+	}
+	return result, nil
+}
+
 func analyticsRead(ctx context.Context, r *Runtime, op string, raw json.RawMessage) (any, error) {
 	if op != "report" {
 		return nil, errMethod
@@ -326,26 +370,18 @@ func analyticsRead(ctx context.Context, r *Runtime, op string, raw json.RawMessa
 	}
 	var coverage []analyticsRange
 	var clientSpan int64
-	tiers := h.orderedTiers()
-	var frames, values int
-	// History.trim budgets the protected shard separately from normal retention.
-	for i, tier := range tiers {
-		protected := i == 0 && len(h.reserve) != 0
-		if !protected {
-			frames += len(tier)
-		}
-		if frames > maxFrames || protected && len(tier) > int(hour/shardWidth) {
-			return nil, analyticsLimit
-		}
+	ranges := []analyticsRange{q.analyticsRange, {p.Billing.From, p.Now}}
+	if q.Compare != nil {
+		ranges = append(ranges, *q.Compare)
+	}
+	tiers, err := analyticsSlices(ctx, h, ranges...)
+	if err != nil {
+		return nil, err
+	}
+	for _, tier := range tiers {
 		for _, f := range tier {
 			if err := ctx.Err(); err != nil {
 				return nil, err
-			}
-			if !protected {
-				values += len(f.Values)
-			}
-			if values > maxReadings || len(f.Values) > 4096 || protected && len(f.Values) > maxEntities+1 {
-				return nil, analyticsLimit
 			}
 			if f.End > q.From && f.Start < q.To {
 				span := f.End - f.Start
@@ -504,7 +540,13 @@ func analyticsRead(ctx context.Context, r *Runtime, op string, raw json.RawMessa
 			if a < z && f.Clients {
 				clients += z - a
 			}
-			for _, v := range f.Values {
+			// Outside the main interval only WAN contributes. In stored frames
+			// keys are sorted and WAN follows device and interface keys.
+			values := f.Values
+			if a >= z && len(values) > 0 && values[len(values)-1].Key == "wan" {
+				values = values[len(values)-1:]
+			}
+			for _, v := range values {
 				if v.Key == "wan" {
 					if x, y := max(f.Start, p.Billing.From), min(f.End, p.Now); x < y {
 						bill.add(v.part(x-f.Start, y-f.Start, d), y-x)
