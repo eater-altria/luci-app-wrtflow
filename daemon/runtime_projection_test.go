@@ -172,3 +172,63 @@ func TestStateProjectionQualityPersistence(t *testing.T) {
 		t.Fatal("r1 data not preserved", reject, err)
 	}
 }
+
+func TestUnchangedCheckpointChecksDiskBeforeSkippingWrite(t *testing.T) {
+	for _, key := range []string{"devices", "devices-extra"} {
+		for _, change := range []string{"removed", "truncated", "sameLength", "symlink"} {
+			t.Run(key+"/"+change, func(t *testing.T) {
+				ss, r, _ := deviceStateFixture(t)
+				path := filepath.Join(ss.dir, key+".state.gz")
+				before, err := os.ReadFile(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				switch change {
+				case "removed":
+					err = os.Remove(path)
+				case "truncated":
+					err = os.WriteFile(path, before[:len(before)/2], 0600)
+				case "sameLength":
+					st, e := os.Stat(path)
+					if e != nil {
+						t.Fatal(e)
+					}
+					edited := bytes.Clone(before)
+					edited[len(edited)-1] ^= 1
+					if e = os.WriteFile(path, edited, 0600); e != nil {
+						t.Fatal(e)
+					}
+					err = os.Chtimes(path, st.ModTime(), st.ModTime())
+				case "symlink":
+					if err = os.Rename(path, path+".untouched"); err == nil {
+						err = os.Symlink(path+".untouched", path)
+					}
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				err = ss.save(r, "devices")
+				if change == "symlink" {
+					if err == nil {
+						t.Error("cached write hid unsafe destination")
+					}
+					path += ".untouched"
+				} else if err != nil {
+					t.Fatal(err)
+				}
+				got, err := os.ReadFile(path)
+				if err != nil || !bytes.Equal(got, before) {
+					t.Error("incomplete checkpoint after save", err)
+				}
+				if change != "symlink" {
+					restarted, _, _ := deviceFixture()
+					(&stateStore{dir: ss.dir}).load(restarted)
+					v := restarted.modules["devices"].Snapshot().(map[string]deviceRecord)[deviceA]
+					if v.Profile.Name != "kept" || v.LastOnline != 100 {
+						t.Error("profile missing after restart")
+					}
+				}
+			})
+		}
+	}
+}

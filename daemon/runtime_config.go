@@ -5,6 +5,7 @@ import (
 	"compress/gzip"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -449,7 +450,7 @@ func (c *settings) handleContext(ctx context.Context, write bool, args json.RawM
 type stateStore struct {
 	dir   string
 	mu    sync.Mutex
-	saved map[string][]byte
+	saved map[string][sha256.Size]byte
 }
 
 func (ss *stateStore) write(key string, value any) error {
@@ -470,16 +471,27 @@ func (ss *stateStore) writeBytes(key string, data []byte) error {
 	if err = gz.Close(); err != nil {
 		return err
 	}
+	path := filepath.Join(ss.dir, key+".state.gz")
+	digest := sha256.Sum256(buf.Bytes())
 	if ss.saved == nil {
-		ss.saved = map[string][]byte{}
+		ss.saved = make(map[string][sha256.Size]byte)
 	}
-	if bytes.Equal(buf.Bytes(), ss.saved[key]) {
-		return nil
+	if previous, ok := ss.saved[key]; !ok || previous == digest {
+		// In-memory identity cannot prove the file still exists. Read only
+		// for a possible skipped write, including the first save after boot.
+		onDisk, e := readPrivate(path, maxModuleState+4096)
+		if e != nil && !os.IsNotExist(e) {
+			return e
+		}
+		if bytes.Equal(buf.Bytes(), onDisk) {
+			ss.saved[key] = digest
+			return nil
+		}
 	}
-	if err = writePrivate(filepath.Join(ss.dir, key+".state.gz"), buf.Bytes()); err != nil {
+	if err = writePrivate(path, buf.Bytes()); err != nil {
 		return err
 	}
-	ss.saved[key] = buf.Bytes()
+	ss.saved[key] = digest
 	return nil
 }
 
