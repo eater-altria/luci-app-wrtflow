@@ -238,11 +238,19 @@ function serialize(form, extensions) {
     channels: list
   }
 }
-function baselineText(state, rule, bits) {
+function baselineText(state, rule, bits, now) {
   const rows = state.baselines
   const empty = '小时增幅暂无评估数据'
   if (!Array.isArray(rows) || !rows.length)
     return rule?.conditions?.some((c) => c.metric === 'deviation') ? '<p>' + empty + '</p>' : ''
+  if (
+    !Number.isSafeInteger(state.seen) ||
+    state.seen <= 0 ||
+    state.seen > 253402300799 ||
+    !Number.isSafeInteger(now) ||
+    state.seen > now
+  )
+    return '<p>' + empty + '</p>'
   const directions = { down: '下行', up: '上行', total: '上下行合计' }
   const hour = (rate, seconds) => {
     if (!Number.isInteger(seconds) || seconds < 0 || seconds > 3600) return '未知'
@@ -256,10 +264,7 @@ function baselineText(state, rule, bits) {
     }
     return speed + ' · 覆盖 ' + Number((seconds / 36).toFixed(2)) + '%'
   }
-  const at =
-    Number.isSafeInteger(state.seen) && state.seen > 0 && state.seen <= 253402300799
-      ? stamp(state.seen)
-      : '—'
+  const at = stamp(state.seen)
   return (
     '<div class="al-baseline"><strong>最近评估 · ' +
     esc(at) +
@@ -458,7 +463,8 @@ export async function mount(root, ctx) {
                 : baselineText(
                     v,
                     saved?.rules?.find((q) => q.id === id),
-                    ctx.bits
+                    ctx.bits,
+                    ctx.now
                   )
             }</div>`
           })

@@ -429,7 +429,7 @@ func (a *alertEngine) restore(raw json.RawMessage) error {
 	}
 	return nil
 }
-func (a *alertEngine) read(ctx context.Context, _ *Runtime, op string, raw json.RawMessage) (any, error) {
+func (a *alertEngine) read(ctx context.Context, r *Runtime, op string, raw json.RawMessage) (any, error) {
 	if err := queryLock(ctx, a); err != nil {
 		return nil, err
 	}
@@ -455,7 +455,15 @@ func (a *alertEngine) read(ctx context.Context, _ *Runtime, op string, raw json.
 		if decodeArgs(raw, &struct{}{}) != nil {
 			return nil, errInvalid
 		}
-		return a.copyState(false), nil
+		status := a.copyState(false)
+		now := r.now().Unix()
+		for id, state := range status.States {
+			if state.Seen > now {
+				state.Baselines = nil
+				status.States[id] = state
+			}
+		}
+		return status, nil
 	}
 	return nil, errMethod
 }

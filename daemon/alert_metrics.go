@@ -475,7 +475,8 @@ func (s alertState) duplicate(slow bool, t int64, sample Sample) bool {
 	if slow {
 		return s.Seen > 0 && t-s.Seen < 60
 	}
-	return sample.Valid && sample.End > 0 && sample.End <= t && s.SampleEnd >= sample.End
+	// Older snapshots can retain a pre-rollback sample beyond Seen.
+	return s.SampleEnd <= s.Seen && sample.Valid && sample.End > 0 && sample.End <= t && s.SampleEnd >= sample.End
 }
 
 // Runtime publishes immutable samples and device lists. Signals returns
@@ -559,6 +560,10 @@ func (a *alertEngine) evaluateObservation(ctx context.Context, r *Runtime, s Sam
 			a.States[q.ID] = state
 		} else if s.Valid && s.End > 0 && s.End <= t {
 			state.SampleEnd = s.End
+			a.States[q.ID] = state
+		} else if t < state.Seen || state.SampleEnd > state.Seen {
+			// step advances Seen even when this observation has no usable frame.
+			state.SampleEnd = 0
 			a.States[q.ID] = state
 		}
 		wasActive := state.Active

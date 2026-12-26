@@ -120,6 +120,17 @@ test('alerts preserves edits and masks, revokes access immediately and uses rout
         ).violations.map((v) => v.id)
       )
       assert.deepEqual(baselineViolations, [])
+      await page.evaluate(async () => {
+        ctx.now -= 4800
+        await refresh()
+      })
+      assert.equal(await evidence.count(), 0, 'future baseline visible after clock rollback')
+      assert.ok((await page.locator('.al-status').innerText()).includes('小时增幅暂无评估数据'))
+      await page.evaluate(async () => {
+        ctx.now += 4800
+        await refresh()
+      })
+      assert.equal(await evidence.innerText(), text)
       await page.locator('.al-channel summary').first().click()
       const from = page.locator('[name=from]')
       await from.fill('changed@example.invalid')
