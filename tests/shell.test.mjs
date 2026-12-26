@@ -53,3 +53,23 @@ test('feature keeps edited DOM on refresh and cancels late mounts', async (t) =>
   await pending
   assert.equal(clean, 2)
 })
+
+import { cardValues } from '../web/overview.js'
+test('summary distinguishes missing data from measured zero and calculates directional usage', () => {
+  const data = { recent: { down: 6250000, up: 0 }, currentSeconds: 5 }
+  const info = {
+    online: 0,
+    activeAlerts: 0,
+    downMbps: 100,
+    upMbps: 10,
+    today: { covered: 5, down: 0, up: 0 },
+    month: { covered: 0 }
+  }
+  const v = cardValues(data, info, false, false)
+  assert.equal(v.today[0], '0 B')
+  assert.equal(v.month[0], '—')
+  assert.equal(v.online[0], 0)
+  assert.equal(v.alerts[0], 0)
+  assert.deepEqual(v.usage, ['↓ 10%', '↑ 0%'])
+  assert.equal(cardValues({}, null, true, true).live[0], '↓ —')
+})

@@ -164,6 +164,16 @@
     </div>
   </main>
   <nav class="tabs nav" id="tabs" aria-label="网络视图"></nav>
+  <dialog id="events" aria-labelledby="events-heading">
+    <div class="dialog-head"><h2 id="events-heading">最近事件</h2><button class="icon-button" data-action="close" aria-label="关闭"><i data-icon="x"></i></button></div>
+    <div id="event-list"></div>
+  </dialog>
+  <dialog id="preferences" aria-labelledby="display-heading">
+    <div class="dialog-head"><h2 id="display-heading">显示偏好</h2><button class="icon-button" data-action="close" aria-label="关闭"><i data-icon="x"></i></button></div>
+    <div id="settings-options"></div>
+    <h3>首页卡片</h3><div id="card-order"></div>
+    <div class="dialog-actions"><button class="primary" data-action="close">完成</button></div>
+  </dialog>
   <dialog id="menu" aria-labelledby="menu-title">
     <div class="dialog-head"><h2 id="menu-title">更多</h2><button data-action="close" class="icon-button" aria-label="关闭"><i data-icon="x"></i></button></div>
     <div id="extra-links" class="choices"></div>

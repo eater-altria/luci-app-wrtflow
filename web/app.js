@@ -1,3 +1,4 @@
+import { cards, overview } from './overview.js'
 import * as modules from 'wrtflow:features'
 import { connect, request as readAPI } from './api.js'
 import { views, resolveRoute } from './views.js'
@@ -10,6 +11,8 @@ for (const node of document.querySelectorAll('[data-icon]')) node.outerHTML = ic
 const container = $('dashboard')
 const renderChart = chart()
 const s = {
+  order: Object.keys(cards),
+  hidden: [],
   available: new Set(Object.keys(modules)),
   privacy: false,
   view: 'overview',
@@ -120,6 +123,7 @@ function render() {
     ...data,
     rows: data.rows.map((r) => (s.names?.get(r.key) ? { ...r, name: s.names.get(r.key) } : r))
   }
+  if (s.view === 'overview') overview(s, shown)
   summary(s, shown)
   distribution(s, shown)
   table(s, shown)
@@ -157,6 +161,8 @@ async function load(interactive = true) {
     }
     return
   }
+  const info =
+    s.view === 'overview' ? readAPI('system.summary', { zone }, request.signal).catch(() => null) : null
   const timeout = setTimeout(() => request.abort(), 9000)
   const [from, to] = datesFor(s.range, currentTime(), s.custom)
   const params = new URLSearchParams({ from, to, target: s.target })
@@ -190,6 +196,14 @@ async function load(interactive = true) {
     container.hidden = false
     $('error').hidden = true
     render()
+    if (info) {
+      const nextInfo = await info
+      if (request !== controller) return
+      s.info = nextInfo
+      s.events = nextInfo?.events || []
+      overview(s, data)
+      renderChart(data, s)
+    }
     clearTimeout(timeout)
     if (s.view === 'devices') await extension.update(modules[s.view], ctx())
   } catch (err) {
@@ -234,6 +248,8 @@ async function load(interactive = true) {
 }
 
 function route() {
+  s.info = null
+  s.events = []
   host.dispose()
   extension.dispose()
   Object.assign(s, resolveRoute(location.hash), { page: {}, names: null, visible: null, pinned: null })
@@ -399,7 +415,73 @@ function download(content, mime, name) {
   $('download').close()
 }
 
+function showOrder() {
+  $('card-order').innerHTML = s.order
+    .map((id, i) => {
+      const title = cards[id][0]
+      return `<div><label><input type="checkbox" data-show="${id}" ${s.hidden.includes(id) ? '' : 'checked'}>${title}</label>
+    <button data-shift="-1" data-id="${id}" aria-label="上移${title}" ${i === 0 ? 'disabled' : ''}>${icon('arrow-up')}</button>
+    <button data-shift="1" data-id="${id}" aria-label="下移${title}" ${i === s.order.length - 1 ? 'disabled' : ''}>${icon('arrow-down')}</button></div>`
+    })
+    .join('')
+}
+$('card-order').onchange = (e) => {
+  const {
+    checked,
+    dataset: { show }
+  } = e.target
+  s.hidden = s.hidden.filter((id) => id !== show)
+  if (!checked) s.hidden.push(show)
+  saveDisplay()
+  render()
+}
+$('card-order').onclick = (e) => {
+  const b = e.target.closest('button')
+  if (!b) return
+  const { id, shift } = b.dataset
+  const i = s.order.indexOf(id)
+  s.order.splice(i, 1)
+  s.order.splice(i + Number(shift), 0, id)
+  showOrder()
+  $('card-order')
+    .querySelector('[data-show="' + id + '"]')
+    .focus()
+  saveDisplay()
+  render()
+}
+const storeKey = 'wrtflow.display.v1'
+function saveDisplay() {
+  const { order, hidden } = s
+  try {
+    localStorage.setItem(storeKey, JSON.stringify({ order, hidden }))
+  } catch {
+    toast('无法保存偏好，仅本次浏览有效')
+  }
+}
+try {
+  const prefs = JSON.parse(localStorage.getItem(storeKey))
+  if (prefs) {
+    s.order = [...new Set([...prefs.order, ...s.order])].filter((id) => Object.hasOwn(cards, id))
+    s.hidden = s.order.filter((id) => prefs.hidden.includes(id))
+  }
+} catch {}
 const actions = {
+  preferences: () => {
+    $('menu').close()
+    showOrder()
+    $('preferences').showModal()
+  },
+  events: () => {
+    $('event-list').innerHTML = s.events
+      .slice()
+      .sort((a, b) => b.at - a.at)
+      .map(
+        (e) =>
+          '<p><time>' + stamp(e.at) + '</time> ' + esc(s.privacy ? '事件详情已隐藏' : e.message) + '</p>'
+      )
+      .join('')
+    $('events').showModal()
+  },
   menu: () => $('menu').showModal(),
   back: () => go(s.view),
   sidebar: () => {
