@@ -211,13 +211,29 @@ async function inspect({ targets, shots, names }) {
         !cell.title.includes(' 时 · ')
       )
         extras.push({ failure: 'missing hourly accessible name', hour: cell.dataset.hour })
-      if (!cell.textContent) {
+      if (cell.dataset.level === 'missing') {
+        const dash = cell.querySelector('.an-gap[aria-hidden="true"]')
+        const rect = dash?.getBoundingClientRect()
+        if (
+          !cell.title.endsWith('无采样') ||
+          getComputedStyle(cell).borderStyle !== 'dashed' ||
+          !(rect?.width >= 5 && rect.height >= 1)
+        )
+          extras.push({ failure: 'missing hour has no visible gap mark', hour: cell.dataset.hour })
+      } else if (!cell.textContent) {
         const surface = measure(cell.parentElement, []).background
         const style = getComputedStyle(cell)
         const background = style.backgroundColor
         const fillContrast = surface && contrast(rgba(background), surface)
+        const mark = getComputedStyle(cell, '::after')
+        const fraction = parseFloat(mark.width) / cell.clientWidth
+        const markContrast = contrast(rgba(mark.backgroundColor), rgba(background))
+        const visibleMark =
+          parseFloat(mark.height) >= 3 &&
+          markContrast >= 3 &&
+          Math.abs(fraction - Number(cell.dataset.level) / 5) < 0.01
         extras.push({
-          kind: 'color-only cell',
+          kind: 'hour intensity',
           title: cell.title,
           level: cell.dataset.level,
           background,
@@ -225,10 +241,9 @@ async function inspect({ targets, shots, names }) {
           fillContrast,
           border: style.border,
           outline: style.outline,
-          manual:
-            fillContrast < 3
-              ? 'low fill contrast: inspect alternative cues'
-              : 'confirm distinguishable without color'
+          markContrast,
+          fraction,
+          ...(visibleMark ? {} : { failure: 'missing or low-contrast intensity mark' })
         })
       }
     }

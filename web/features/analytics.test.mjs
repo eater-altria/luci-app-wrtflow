@@ -434,6 +434,24 @@ test('heatmaps keep civil weeks, keyboard navigation and the report range', asyn
     })
   })
   await page.waitForSelector('[data-cell]')
+  await t.test('hour intensity is also encoded by a variable-width mark', async () => {
+    const widths = await page.evaluate(() =>
+      [1, 2, 3, 4].map((level) => {
+        const cell = document.querySelector('.an-hours [data-hour][data-level="' + level + '"]')
+        const style = getComputedStyle(cell, '::after')
+        if (style.backgroundColor !== getComputedStyle(cell).color || parseFloat(style.height) < 3) return 0
+        return parseFloat(style.width)
+      })
+    )
+    assert.ok(
+      widths.every((v, i) => v > (i ? widths[i - 1] : 0)),
+      String(widths)
+    )
+    const gap = page.locator('.an-hours [data-hour="0"]')
+    assert.match(await gap.getAttribute('aria-label'), /无采样/)
+    assert.equal(await gap.getAttribute('data-level'), 'missing')
+    assert.equal(await gap.locator('[aria-hidden="true"]').count(), 1)
+  })
   await t.test('single day and insufficient samples', async () => {
     assert.ok((await page.locator('[data-cell]').first().boundingBox()).width <= 48)
     assert.match(await page.innerText('.an-summary'), /还需 18 个/)

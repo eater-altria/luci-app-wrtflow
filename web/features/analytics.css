@@ -119,6 +119,10 @@
   height: 14px;
   border-radius: 4px;
 }
+.an .an-scale i,
+.an .an-grid button {
+  position: relative;
+}
 .an .an-grid {
   --cell: 26px;
   display: grid;
@@ -161,23 +165,50 @@
 }
 .an .an-grid [data-level="1"],
 .an .an-scale [data-level="1"] {
+  --mark: 20%;
   background: #c6e4ff;
   color: #072440;
 }
 .an .an-grid [data-level="2"],
 .an .an-scale [data-level="2"] {
+  --mark: 40%;
   background: #76bbff;
   color: #072440;
 }
 .an .an-grid [data-level="3"],
 .an .an-scale [data-level="3"] {
+  --mark: 60%;
   background: #1265ba;
   color: white;
 }
 .an .an-grid [data-level="4"],
 .an .an-scale [data-level="4"] {
+  --mark: 80%;
   background: #073b75;
   color: white;
+}
+/* Width carries the same information as the fill color. */
+.an .an-heat [data-level]:not([data-level="0"], [data-level="missing"])::after {
+  content: "";
+  position: absolute;
+  bottom: 2px;
+  height: 3px;
+  width: var(--mark);
+  left: 50%;
+  transform: translateX(-50%);
+  background: currentColor;
+  border-radius: 2px;
+}
+.an .an-heat .an-hours button::after,
+.an .an-heat .an-scale i::after {
+  bottom: calc(50% - 2px);
+}
+.an .an-gap {
+  width: 0.65em;
+  height: 1px;
+  background: currentColor;
+  display: inline-block;
+  vertical-align: middle;
 }
 .an .an-grid button[tabindex="0"] {
   outline: 1px solid var(--label);

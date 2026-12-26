@@ -226,7 +226,13 @@ function drawHeat(root, p, key) {
         (c?.covered ? format(n) + ' · 已采集 ' + duration(c.covered) : '无采样')
       b.dataset.cell = b.title = info
       b.setAttribute('aria-label', daily ? +date.slice(-2) + ' 日 · ' + info : info)
-      b.textContent = daily ? String(+date.slice(-2)) : c?.covered ? (n ? '' : '0') : '–'
+      if (daily) b.textContent = String(+date.slice(-2))
+      else if (!c?.covered) {
+        const gap = document.createElement('span')
+        gap.className = 'an-gap'
+        gap.setAttribute('aria-hidden', 'true')
+        b.append(gap)
+      } else if (!n) b.textContent = '0'
       grid.append(b)
       b.onfocus = b.onclick = () => choose(b)
       b.onkeydown = (e) => {
@@ -289,7 +295,7 @@ function drawHeat(root, p, key) {
         : [24, 12, 8, 6, 4, 3, 2, 1].find((n) => n <= capacity)
       if (columns === count) return false
       columns = count
-      grid.querySelectorAll('span').forEach((e) => e.remove())
+      grid.querySelectorAll(':scope > span').forEach((e) => e.remove())
       function axis(text, row, col) {
         const label = document.createElement('span')
         label.textContent = text
