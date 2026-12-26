@@ -10,7 +10,7 @@ const groups = {
 }
 const channels = { mqtt: 'MQTT', nikki: 'Nikki / Mihomo', influx: 'InfluxDB', webhook: 'Webhook' }
 const hints = {
-  mqtt: '填写 mqtts://主机:端口。设备 ID 在同一代理上须唯一。迁移或关闭前，先取消自动发现并保存，等待发现主题数归零。',
+  mqtt: '填写 mqtts://主机:端口。设备 ID 在同一代理上须唯一。取消自动发现后仍会发布指标。迁移或关闭前请保持原地址、ID 和 MQTT 启用状态，勾选清理并保存。等显示清理完成后，再取消清理并关闭或迁移。',
   nikki: '填写控制器根地址。令牌使用 Bearer 认证，仅查询连接和代理列表。',
   influx: '填写 v2 写入地址，包含 org 和 bucket。使用 Token 认证，发送所选指标和事件。',
   webhook: '以 JSON 发送事件编号、时间、类型和级别，可选 Bearer 令牌。'
@@ -50,7 +50,8 @@ function fields(c) {
               ? field('id', '设备 ID', v.id ?? 'wrtflow', false, 32) +
                 field('username', '用户名', v.username, false, 128) +
                 field('password', '密码', v.password, true, 512) +
-                check('discovery', 'Home Assistant 自动发现', v.discovery)
+                check('discovery', 'Home Assistant 自动发现', v.discovery) +
+                check('cleanup', '清空代理上的保留数据并暂停发布', v.cleanup)
               : field(k + 'Token', '令牌', v.token, true, 1024))
         )
       })
@@ -94,12 +95,14 @@ function collect(form) {
             id: f.get('id'),
             username: f.get('username'),
             password: f.get('password'),
-            discovery: f.has('discovery')
+            discovery: f.has('discovery'),
+            cleanup: f.has('cleanup')
           }
         : { token: f.get(k + 'Token') })
     }
   }
   if (!/^[A-Za-z0-9_-]{1,32}$/.test(c.mqtt.id) || (c.mqtt.password && !c.mqtt.username)) throw Error()
+  if (!c.mqtt.enabled) c.mqtt.cleanup = false
   return c
 }
 function summary(data, c, privacy) {
@@ -113,10 +116,22 @@ function summary(data, c, privacy) {
         ? '关闭'
         : !st
           ? '等待数据'
-          : (st.ok === true ? '成功' : '失败') + ' · ' + (Number.isFinite(st.at) ? stamp(st.at) : '—')
+          : (k === 'nikki' && data.nikki?.issue ? '数据异常' : st.ok === true ? '成功' : '失败') +
+            ' · ' +
+            (Number.isFinite(st.at) ? stamp(st.at) : '—')
     )
   }
   html += line('发现主题', count(data.pending)) + line('队列已丢弃事件', count(data.dropped))
+  for (const [key, name] of entries({ webhook: 'Webhook', influxEvents: 'InfluxDB' })) {
+    const d = data.outputs?.[key]
+    if (d && c[key === 'webhook' ? 'webhook' : 'influx']?.enabled)
+      html += line(
+        name + ' 事件',
+        '排队 ' + count(d.queued) + ' · 失败 ' + count(d.failed) + ' · 丢弃 ' + count(d.dropped)
+      )
+  }
+  if (c.mqtt?.cleanup)
+    html += line('MQTT 清理', data.cleaned === true ? '清理完成' : '尚未完成，请保留原配置')
   let out = card('最近一次传输', html)
   if (!c.nikki?.enabled) return out
   const v = data.nikki
@@ -128,7 +143,15 @@ function summary(data, c, privacy) {
     '<p>控制器可位于其他主机。本机实例状态独立显示。仅统计当前活跃连接自建立以来的字节，未包含已结束或绕过内核的连接。节点、组与路径会重叠，不计入 WAN。</p>'
   if (!v) body += '<p>暂无控制器数据，请检查地址、令牌和连接。</p>'
   else {
-    body += line('活跃连接', count(v.active))
+    const issue = new Map([
+      ['http', '控制器返回 HTTP 错误'],
+      ['auth', '认证失败，请检查令牌'],
+      ['limit', '响应超出解析上限'],
+      ['invalid', '控制器响应格式异常'],
+      ['unreachable', '无法读取代理列表']
+    ])
+    if (issue.has(v.issue)) body += '<p>' + issue.get(v.issue) + '</p>'
+    body += line(v.unknown ? '已读取的连接' : '活跃连接', v.unknown && !v.active ? '未知' : count(v.active))
     if (v.partial) body += '<p>部分数据缺失或已截断。</p>'
     const labels = new Map([
       ['direct', '直连'],
@@ -154,7 +177,7 @@ function summary(data, c, privacy) {
         bytes(row.up) +
         '</p>'
     }
-    if (!v.rows.length) body += '<p>当前没有活跃连接。</p>'
+    if (!v.rows.length && !v.unknown && v.active === 0) body += '<p>当前没有活跃连接。</p>'
   }
   return out + card('Mihomo 观测范围', body)
 }
@@ -168,13 +191,25 @@ export async function mount(root, ctx) {
     version = 0
   function show(c) {
     config = c
-    if (ctx.writable) {
+    if (ctx.writable && !ctx.privacy) {
       set.innerHTML = fields(c)
       form.hidden = false
+    } else {
+      form.hidden = true
+      set.replaceChildren()
     }
   }
   async function refresh() {
     const seq = ++version
+    if (ctx.privacy || !ctx.writable) {
+      if (!form.hidden) {
+        form.hidden = true
+        set.replaceChildren()
+      }
+      if (ctx.privacy) status.textContent = '正在读取状态…'
+    } else if (form.hidden && config) {
+      show(config)
+    }
     try {
       if (!config) {
         const c = await ctx.config('integrations')
@@ -189,7 +224,7 @@ export async function mount(root, ctx) {
   }
   form.onsubmit = async (e) => {
     e.preventDefault()
-    if (!ctx.writable || button.disabled) return
+    if (ctx.privacy || !ctx.writable || button.disabled) return
     let c
     try {
       c = collect(form)

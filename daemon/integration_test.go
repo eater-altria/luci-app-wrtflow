@@ -141,7 +141,8 @@ func TestIntegrationHTTPOutputs(t *testing.T) {
 		t.Fatal("unexpected event payload")
 	}
 }
-func intFrame(c net.Conn) (byte, []byte) {
+func intFrame(c net.Conn) (byte, []byte) { return intFrameLimit(c, 4096) }
+func intFrameLimit(c net.Conn, limit int) (byte, []byte) {
 	var h [1]byte
 	if _, err := io.ReadFull(c, h[:]); err != nil {
 		return 0, nil
@@ -157,7 +158,7 @@ func intFrame(c net.Conn) (byte, []byte) {
 			break
 		}
 	}
-	if n > 4096 {
+	if n > limit {
 		return 0, nil
 	}
 	p := make([]byte, n)
@@ -204,7 +205,7 @@ func TestIntegrationMQTT(t *testing.T) {
 		}
 		result <- seen
 	}()
-	c := intBroker{true, "mqtt://" + l.Addr().String(), "alice", "credential", "router", true}
+	c := intBroker{true, "mqtt://" + l.Addr().String(), "alice", "credential", "router", true, false}
 	m := intConnect(context.Background(), c)
 	if m == nil {
 		t.Fatal("connect")

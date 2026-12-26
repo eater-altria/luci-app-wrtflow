@@ -28,6 +28,7 @@ type intBroker struct {
 	Password  string `json:"password"`
 	ID        string `json:"id"`
 	Discovery bool   `json:"discovery"`
+	Cleanup   bool   `json:"cleanup"`
 }
 type intConfig struct {
 	Prometheus bool        `json:"prometheus"`
@@ -116,7 +117,7 @@ func intValidate(raw json.RawMessage) (any, error) {
 		}
 	}
 	m := c.MQTT
-	if !intID.MatchString(m.ID) || !intURL(m.URL, m.Enabled, true, false) || len(m.Username) > 128 || len(m.Password) > 512 || strings.ContainsAny(m.Username+m.Password, "\x00\r\n") || m.Password != "" && m.Username == "" {
+	if m.Cleanup && !m.Enabled || !intID.MatchString(m.ID) || !intURL(m.URL, m.Enabled, true, false) || len(m.Username) > 128 || len(m.Password) > 512 || strings.ContainsAny(m.Username+m.Password, "\x00\r\n") || m.Password != "" && m.Username == "" {
 		return nil, errInvalid
 	}
 	return c, nil
@@ -131,7 +132,8 @@ type intService struct {
 	cfg     intConfig
 	wake    chan struct{}
 	stop    context.CancelFunc
-	events  chan Event
+	outputs map[string]*intOutput
+	cleaned bool
 	dropped uint64
 	status  map[string]intAttempt
 	local   *bool
@@ -142,18 +144,46 @@ type intService struct {
 
 func init() {
 	register("integrations", func() Module {
-		s := &intService{wake: make(chan struct{}, 1)}
+		s := &intService{wake: make(chan struct{}, 1), outputs: map[string]*intOutput{"webhook": {wake: make(chan struct{}, 1)}, "influxEvents": {wake: make(chan struct{}, 1)}}}
 		return Module{Validate: intValidate, Apply: func(r *Runtime, v any) {
 			s.Lock()
 			defer s.Unlock()
+			next := v.(intConfig)
+			for name, out := range s.outputs {
+				h := next.Webhook
+				if name == "influxEvents" {
+					h = next.Influx
+				}
+				if h != out.endpoint {
+					n := uint64(len(out.queue))
+					out.dropped += n
+					s.dropped += n
+					out.queue = nil
+					if out.cancel != nil {
+						out.cancel()
+					}
+					out.endpoint = h
+					delete(s.status, name)
+				}
+			}
+			if s.status != nil && next.MQTT == s.cfg.MQTT && next.Nikki == s.cfg.Nikki && next.Influx == s.cfg.Influx && slices.Equal(next.Entities, s.cfg.Entities) && slices.Equal(next.Metrics, s.cfg.Metrics) {
+				s.cfg = next
+				return
+			}
 			if s.stop != nil {
 				s.stop()
 			}
-			s.cfg = v.(intConfig)
-			s.status = map[string]intAttempt{}
+			s.cfg = next
+			if s.status == nil {
+				s.status = map[string]intAttempt{}
+			}
+			delete(s.status, "mqtt")
+			delete(s.status, "nikki")
+			delete(s.status, "influx")
+			s.cleaned = false
 			s.view = nil
 			s.local = nil
-			s.events = make(chan Event, 32)
+
 			r.SetSignals("nikki", nil)
 			select {
 			case s.wake <- struct{}{}:
@@ -162,11 +192,25 @@ func init() {
 		}, Event: func(_ *Runtime, e Event) {
 			s.Lock()
 			defer s.Unlock()
-			if s.cfg.Webhook.Enabled || s.cfg.Influx.Enabled {
-				select {
-				case s.events <- e:
-				default:
+			if e.Level == "" {
+				e.Level = "info"
+			}
+			if !intEventName.MatchString(e.Kind) || !intEventName.MatchString(e.Level) {
+				return
+			}
+			for _, out := range s.outputs {
+				if !out.endpoint.Enabled {
+					continue
+				}
+				if len(out.queue) >= 32 {
 					s.dropped++
+					out.dropped++
+					continue
+				}
+				out.queue = append(out.queue, Event{ID: e.ID, At: e.At, Kind: e.Kind, Level: e.Level})
+				select {
+				case out.wake <- struct{}{}:
+				default:
 				}
 			}
 		}, Read: func(_ context.Context, r *Runtime, op string, a json.RawMessage) (any, error) {
@@ -181,7 +225,11 @@ func init() {
 				for k, v := range s.status {
 					st[k] = v
 				}
-				return map[string]any{"localRunning": s.local, "status": st, "nikki": s.view, "dropped": s.dropped, "pending": s.pending}, nil
+				outputs := map[string]any{}
+				for k, o := range s.outputs {
+					outputs[k] = map[string]any{"queued": len(o.queue), "failed": o.failed, "dropped": o.dropped}
+				}
+				return map[string]any{"outputs": outputs, "cleaned": s.cleaned, "localRunning": s.local, "status": st, "nikki": s.view, "dropped": s.dropped, "pending": s.pending}, nil
 			}
 			s.Unlock()
 			if op != "metrics" {
@@ -202,6 +250,12 @@ func (s *intService) record(ctx context.Context, name string, ok bool) {
 	}
 }
 func (s *intService) run(parent context.Context, r *Runtime) {
+	var workers sync.WaitGroup
+	for name, out := range s.outputs {
+		workers.Add(1)
+		go func() { defer workers.Done(); s.sendEvents(parent, name, out) }()
+	}
+	defer workers.Wait()
 	for {
 		select {
 		case <-parent.Done():
@@ -211,7 +265,7 @@ func (s *intService) run(parent context.Context, r *Runtime) {
 		s.Lock()
 		ctx, cancel := context.WithCancel(parent)
 		s.stop = cancel
-		c, q := s.cfg, s.events
+		c := s.cfg
 		s.Unlock()
 		var w sync.WaitGroup
 		start := func(f func()) { w.Add(1); go func() { defer w.Done(); f() }() }
@@ -223,9 +277,6 @@ func (s *intService) run(parent context.Context, r *Runtime) {
 		}
 		if c.Influx.Enabled {
 			start(func() { intEvery(ctx, func() { s.sendMetrics(ctx, r, c) }) })
-		}
-		if c.Webhook.Enabled || c.Influx.Enabled {
-			start(func() { s.sendEvents(ctx, c, q) })
 		}
 		<-ctx.Done()
 		cancel()
@@ -250,23 +301,59 @@ type intPoint struct {
 	binary                 bool
 }
 
-func intPoints(r *Runtime, c intConfig) []intPoint {
+func intPoints(r *Runtime, c intConfig) []intPoint { return intPointList(r, c, false) }
+
+// MQTT also needs configured series that have no current measurement.
+func intPointList(r *Runtime, c intConfig, includeMissing bool) []intPoint {
 	var out []intPoint
 	add := func(n, k, v, u string, b bool) { out = append(out, intPoint{n, k, v, u, b}) }
 	has := func(k string) bool { return slices.Contains(c.Metrics, k) }
 	sample := r.Latest()
-	if has("traffic") && sample.Valid && sample.Seconds > 0 && !math.IsInf(sample.Seconds, 0) {
-		vals := map[string]Bytes{}
-		for _, v := range sample.Values {
-			if slices.Contains(c.Entities, v.Key) {
-				vals[v.Key] = v.Bytes
+	if has("traffic") {
+		valid := sample.Valid && sample.Seconds > 0 && !math.IsInf(sample.Seconds, 0)
+		owners := map[string]string{}
+		for _, k := range c.Entities {
+			if sample.Clients || !strings.HasPrefix(k, "d:") {
+				owners[k] = k
 			}
+		}
+		if sample.Clients {
+			for _, d := range r.Devices() {
+				if !slices.Contains(c.Entities, d.Key) {
+					continue
+				}
+				for _, member := range d.Members {
+					// A self-reference must never undo a merge assigned by another row.
+					if member != d.Key && strings.HasPrefix(member, "d:") && intKey.MatchString(member) {
+						owners[member] = d.Key
+					}
+				}
+			}
+		}
+		vals := map[string]Bytes{}
+		seen := map[string]bool{}
+		for _, v := range sample.Values {
+			k, ok := owners[v.Key]
+			if !ok || seen[v.Key] {
+				continue
+			}
+			seen[v.Key] = true
+			b := vals[k]
+			b.add(v.Bytes)
+			vals[k] = b
 		}
 		for _, d := range []string{"download", "upload"} {
 			for _, rate := range []bool{false, true} {
 				for _, k := range c.Entities {
 					b, ok := vals[k]
-					if !ok {
+					if !ok || !valid {
+						if includeMissing {
+							if rate {
+								add(d+"_bytes_per_second", k, "", "B/s", false)
+							} else {
+								add(d+"_interval_bytes", k, "", "B", false)
+							}
+						}
 						continue
 					}
 					n := b.Down
@@ -291,6 +378,9 @@ func intPoints(r *Runtime, c intConfig) []intPoint {
 		}
 		add("online_devices", "", strconv.Itoa(n), "", false)
 	}
+	if includeMissing && has("devices") && (!sample.Valid || !sample.Clients) {
+		add("online_devices", "", "", "", false)
+	}
 	if has("system") && r.status != nil {
 		st := r.Status()
 		add("storage_bytes", "", strconv.FormatInt(st.DiskBytes, 10), "B", false)
@@ -304,6 +394,8 @@ func intPoints(r *Runtime, c intConfig) []intPoint {
 		group, _, _ := strings.Cut(f[0], ".")
 		if ok && has(group) && !math.IsNaN(v) && !math.IsInf(v, 0) {
 			add(f[1], "", strconv.FormatFloat(v, 'g', -1, 64), f[2], f[2] == "bool")
+		} else if has(group) && includeMissing {
+			add(f[1], "", "", f[2], f[2] == "bool")
 		}
 	}
 	return out
