@@ -501,3 +501,29 @@ func TestAnalyticsDisjointScanLimits(t *testing.T) {
 	}
 	reject()
 }
+
+func TestAnalyticsDiscoveryCoverage(t *testing.T) {
+	r, book, h := deviceFixture()
+	for _, s := range []Sample{deviceTick(105, Value{deviceB, Bytes{80, 0}}), deviceTick(200, Value{deviceA, Bytes{100, 0}})} {
+		book.sample(r, s)
+		if !h.add(s.Frame) {
+			t.Fatal(s)
+		}
+	}
+	q := analyticsArgs{analyticsRange: analyticsRange{100, 200}, Zone: "UTC", BillDay: 1, Keys: []string{deviceA}}
+	p := analyticsFixture(t, r, q)
+	detail := deviceSelected(t, r, book, 100, 200)
+	if p.Devices[0].Covered != 5 || p.Devices[0].Covered != detail.Seconds || p.Groups[0].Covered != 10 || p.Lines[1].Points[0][4] != 0 || p.Lines[1].Points[19][4] != 5 {
+		t.Fatalf("device %d detail %d group %d first %v", p.Devices[0].Covered, detail.Seconds, p.Groups[0].Covered, p.Lines[1].Points[0])
+	}
+}
+func TestAnalyticsDiscoveryUnion(t *testing.T) {
+	h := newHistory(7)
+	h.tiers[2] = []Frame{{100, 105, true, nil}, {105, 110, true, []Value{{"d:a", Bytes{3, 0}}, {"d:alias", Bytes{2, 0}}, {"d:b", Bytes{1, 0}}}}, {110, 115, true, nil}, {115, 120, true, nil}}
+	r := newRuntime(h.snapshot, nil)
+	r.SetDevices([]DeviceInfo{{Key: "d:a", Members: []string{"d:alias"}, First: 113, Last: 120}, {Key: "d:b", First: 116, Last: 120}})
+	p := analyticsFixture(t, r, analyticsArgs{analyticsRange: analyticsRange{100, 120}, Zone: "UTC", BillDay: 1, Keys: []string{"d:a", "d:b"}})
+	if p.Devices[0].Covered != 12 || p.Devices[1].Covered != 9 || p.Groups[0].Covered != 12 || p.Lines[1].Points[1][2] != 5 || p.Lines[1].Points[2][4] != 2 || p.Lines[2].Points[3][4] != 4 {
+		t.Fatalf("coverage %d %d %d points %v", p.Devices[0].Covered, p.Devices[1].Covered, p.Groups[0].Covered, p.Lines[1].Points)
+	}
+}
