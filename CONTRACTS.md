@@ -75,3 +75,11 @@ LuCI 经 ubus 回退读取时，保留 request 输入和 response 字符串。�
 ## 2.0.0-r2 对账补充
 
 `traffic.diagnostics` 兼容新增 `commonWAN`，格式为 `{down,up,seconds}`。只加总 WAN、终端与本机同时有读数的区间，秒数同 `difference.seconds`。各方向差异率采用该方向有符号差异除以该方向共同覆盖的 WAN 字节，合计采用上下行字节之和。共同覆盖缺失、分母为零或读取旧版响应时显示未知，禁止用全时段 WAN 代替分母。无独立证据时未归属一律显示不可用。IPv6 当前选定 WAN 地址与选定时段终端计量覆盖分别说明，无法观测不能推断断网。详见[计量契约](contracts/traffic.md)。
+
+## r2 的附加读数和交互约定
+
+- `system.status.timeSync` 取 `synchronized`、`unsynchronized` 或 `unknown`，只反映内核对校时的报告。`clockStable` 继续判断增量计算是否安全。已确认不同系统启动身份时记录 `system.reboot`，普通服务启动保留 `system.start`。`system.summary.interval` 和 `saveMinutes` 为生效中的秒数和分钟数。
+- 设备档案及详情可返回 `lastOnline`，时间为 Unix 秒，零或省略表示无确认在线证据。连接明细保持原有上限，另用 `connectionCount` 和 `connectionsTruncated` 表示观测到的连接总数与明细截断，未取得数据时不返回总数。地址历史按成员和地址族记录变化，重复出现时保留先后顺序。列表 `profile.icon` 和仪表盘 `row.icon` 只接受本地图标名称。
+- `quality.summary` 的实时目标区分显式 IPv4、IPv6 和未知族。不同端点的记录不得因重用显示 ID 而聚合。接口变化、已确认外部地址变化、PPPoE 拨号和普通重连分别标记。可选 `publicip` 探测只接受用户指定的 HTTPS 纯文本 IP 端点，发送最少信息，地址不明时不推断。`quality.publicIPChanged` 和 `quality.pppoeRedials` 分别表示确认的公网地址变化和近一小时确认的 PPPoE 重拨次数。保留 `wan.ip`、`wan.redial` 的原接口级语义。告警可独立选择公网变更和 PPPoE 重拨，小时增幅评估可读最近基线及测量覆盖。
+- `web/lib.js` 的 `units` 跟随字节单位偏好切换，`bitrateUnits` 始终十进制。图表可按 `units[1]` 是否为 `KiB` 区分进制。`stamp(t,'display')` 是用户选定的日期和时分秒，`export`、`input` 保留稳定的传输格式。自然周从浏览器当地周一零点开始，自然月从一日零点开始，截止到实际已过时间。保留滚动 7、30 天。分组排行展开成员、选择设备进入原详情，避免把组名写进 URL。
+- 旧数据缺少新证据时显示未知。未配置任何新功能时，现有配置须可原样加载。新增目标、规则和历史需按[回退指南](MIGRATION.md)保留升级前的私有状态，禁止向旧解析器盲目覆盖。
