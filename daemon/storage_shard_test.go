@@ -80,3 +80,35 @@ func TestDailySyncProtectsShards(t *testing.T) {
 		}
 	}
 }
+
+func TestRewindBetweenPrefixFrames(t *testing.T) {
+	s, h := tmpStore(t), newHistory(90)
+	raw03(h, t0+605, 30)
+	raw03(h, t0+625, 35)
+	checkedF01(t, s.save(h, h.last(), false))
+	raw03(h, t0+910, 80)
+	checkedF01(t, s.saveShards(h, t0, h.last()))
+	s = &Store{dir: s.dir, limit: s.limit}
+	b := newHistory(90)
+	checkedF01(t, s.load(b, t0+10))
+	raw03(b, t0+15, 10)
+	raw03(b, t0+615, 20)
+	checkedF01(t, s.save(b.checkpoint(), b.last(), false))
+	check := func(now int64) {
+		loaded := coldF(t, s, now)
+		r := mustQuery(t, loaded, Query{t0, t0 + hour, "wan"}, now)
+		if r.Total.Down != 175 || r.Covered != 25 || loaded.first() != t0+15 || loaded.last() != t0+915 {
+			t.Fatal(r.Total, r.Covered, loaded.first(), loaded.last())
+		}
+	}
+	check(t0 + hour)
+	raw03(b, t0+624, 500)
+	if err := s.save(b.checkpoint(), b.last(), false); err == nil || s.saved != t0+620 {
+		t.Fatal("conflict", err, s.saved)
+	}
+	check(t0 + hour)
+	restored := newHistory(90)
+	checkedF01(t, s.load(restored, t0+hour))
+	checkedF01(t, s.maintain(restored.checkpoint(), t0+3*day))
+	check(t0 + 3*day)
+}

@@ -198,6 +198,38 @@ func (s *Store) load(h *History, now int64) error {
 	h.uncertain.Store(0)
 	// A completed daily snapshot supersedes the hours even if power failed
 	// before they were unlinked. Never replay any interval twice.
+	order := archiveOrder{emit: func(a storedArchive, r Frame) error {
+		if r.Start < h.last() || r.End > now || r.End <= now-h.retention {
+			return nil
+		}
+		p := a.Peaks[r.Start]
+		values := r.Values[:0]
+		for _, v := range r.Values {
+			if v.Key != "wan" {
+				e := a.Entities[v.Key]
+				prev, ok := h.entities[v.Key]
+				if !ok && len(h.entities) >= maxEntities {
+					h.limited = true
+					p = nil
+					continue
+				}
+				if e.Seen >= prev.Seen {
+					e.Present = false
+					h.entities[v.Key] = e
+				}
+			}
+			values = append(values, v)
+		}
+		r.Values = values
+		level := 0
+		for level < len(h.tiers)-1 && r.End <= now-ages[level] {
+			level++
+		}
+		h.insert(len(h.tiers)-1-level, r, p)
+		h.trim(now)
+		s.saved = r.End
+		return nil
+	}}
 	days := map[int64]bool{}
 	for _, f := range entries {
 		if f.start+f.width <= now-h.retention || days[f.start/day] {
@@ -208,6 +240,9 @@ func (s *Store) load(h *History, now int64) error {
 		}
 		if f.start > now {
 			continue
+		}
+		if err := order.before(f); err != nil {
+			return err
 		}
 		a, err := readArchive(f)
 		if err != nil {
@@ -231,37 +266,12 @@ func (s *Store) load(h *History, now int64) error {
 		if f.width == day {
 			days[f.start/day] = true
 		}
-		for _, r := range a.Frames {
-			if r.Start < h.last() || r.End > now || r.End <= now-h.retention {
-				continue
-			}
-			p := a.Peaks[r.Start]
-			values := r.Values[:0]
-			for _, v := range r.Values {
-				if v.Key != "wan" {
-					e := a.Entities[v.Key]
-					prev, ok := h.entities[v.Key]
-					if !ok && len(h.entities) >= maxEntities {
-						h.limited = true
-						p = nil
-						continue
-					}
-					if e.Seen >= prev.Seen {
-						e.Present = false
-						h.entities[v.Key] = e
-					}
-				}
-				values = append(values, v)
-			}
-			r.Values = values
-			level := 0
-			for level < len(h.tiers)-1 && r.End <= now-ages[level] {
-				level++
-			}
-			h.insert(len(h.tiers)-1-level, r, p)
-			h.trim(now)
-			s.saved = r.End
+		if err = order.add(f, a); err != nil {
+			return err
 		}
+	}
+	if err = order.flush(); err != nil {
+		return err
 	}
 	h.durable.Store(s.saved)
 	return nil
@@ -684,7 +694,21 @@ func (s *Store) writeShards(h *History, start, last int64) error {
 		if err != nil {
 			return err
 		}
-		if a.Frames[len(a.Frames)-1].End > s.saved {
+		// The prefix may contain future measurements after a clock reset.
+		// Test actual half-open intervals, not the end of the whole file.
+		from := max(s.saved, start)
+		to := min(last, a.Frames[len(a.Frames)-1].End)
+		conflict := false
+		if from < to {
+			h.visit(from, to, func(r Frame) {
+				lo, hi := max(from, r.Start), min(to, r.End)
+				i := sort.Search(len(a.Frames), func(i int) bool { return a.Frames[i].End > lo })
+				if i < len(a.Frames) && a.Frames[i].Start < hi {
+					conflict = true
+				}
+			})
+		}
+		if conflict {
 			return errors.New("shard prefix conflict")
 		}
 	} else if !os.IsNotExist(err) {
