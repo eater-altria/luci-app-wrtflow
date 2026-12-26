@@ -251,8 +251,11 @@ func (s *Store) load(h *History, now int64) error {
 	h.replayEnd.Store(0)
 	h.shardEnd.Store(0)
 	h.uncertain.Store(0)
-	emit := func(a storedArchive, r Frame) error {
-		if r.Start < h.last() || r.End > now || r.End <= lower {
+	emit := func(a storedArchive, r Frame, _ rowSources) error {
+		if r.Start < h.last() {
+			return errDailyConflict
+		}
+		if r.End > now || r.End <= lower {
 			return nil
 		}
 		if r.End > cut {
@@ -378,10 +381,8 @@ func (s *Store) write(h *History, start, width int64) error {
 			from = start
 		}
 	}
-	step := int64(0)
-	if width == day {
-		step = steps[len(h.tiers)-1]
-	}
+	// compactDay and repack already produced the intended daily rows.
+	// Re-rolling them here would erase the boundaries between source files.
 	oldFrames := a.Frames
 	matched := false
 	changed := false
@@ -405,7 +406,7 @@ func (s *Store) write(h *History, start, width int64) error {
 			return
 		}
 		changed = true
-		a.Frames = roll(a.Frames, a.Peaks, r, h.peaks[f.Start], step)
+		a.Frames = roll(a.Frames, a.Peaks, r, h.peaks[f.Start], 0)
 		for _, v := range r.Values {
 			if v.Key != "wan" {
 				a.Entities[v.Key] = h.entities[v.Key]
@@ -584,6 +585,25 @@ func (s *Store) prune(h *History, now int64, compact bool) error {
 // Remove only expired files before a write. At quota enforcement time
 // remove the oldest remaining files until the footprint is within budget.
 func (s *Store) discard(files []segment, cut int64, quota bool) ([]segment, error) {
+	// Avoid re-decoding every sharded hour just because the oldest
+	// daily file starts before the cutoff. Check the actual victim days.
+	remaining := s.usage
+	for rest := files; len(rest) > 0 && (rest[0].start < cut || quota && remaining > s.limit); {
+		group := dayGroup(rest)
+		rest = rest[len(group):]
+		removing := false
+		for _, f := range group {
+			if f.start+f.width <= cut || quota && remaining > s.limit {
+				removing = true
+				remaining -= f.bytes
+			}
+		}
+		if removing {
+			if err := validateOverlaps(group); err != nil {
+				return nil, err
+			}
+		}
+	}
 	keep := files[:0]
 	for i, f := range files {
 		expired := f.start+f.width <= cut
@@ -694,6 +714,17 @@ func (s *Store) save(h *History, now int64, compact bool) error {
 	}
 	if err := s.confirmRename(h); err != nil {
 		return err
+	}
+	// Validate independent sources before maintenance can remove even an
+	// expired file. The ordinary single-file checkpoint stays on its fast path.
+	if compact {
+		inventory, err := s.files()
+		if err != nil {
+			return err
+		}
+		if err = validateOverlaps(inventory); err != nil {
+			return err
+		}
 	}
 	if h.last() <= s.saved && s.replay == nil {
 		if err := s.prune(h, now, compact); err != nil || s.rebuild == nil {
@@ -823,7 +854,7 @@ func validStorage(path string) bool {
 func encodeSegment(a storedArchive, width, limit int64) (bytes.Buffer, error) {
 	var buf bytes.Buffer
 	for _, step := range []int64{0, minute, quarter, hour, day} {
-		if step > width {
+		if step > width || width == day && step > 0 {
 			break
 		}
 		if step > 0 {

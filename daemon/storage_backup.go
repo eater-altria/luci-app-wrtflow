@@ -240,14 +240,27 @@ func (s *Store) unpack(path, dir string, now int64) error {
 	if len(files) != int(count) {
 		return invalidBackup
 	}
-	for _, f := range files {
-		a, err := readArchive(f)
-		if err != nil {
-			return err
-		}
+	if err = validateSources(files, func(a storedArchive) error {
 		if a.Frames[len(a.Frames)-1].End > now {
 			return invalidBackup
 		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	// Exercise the real loader before publishing the journal or replacing
+	// any active file. Validation above also covers expired observations.
+	days := int(s.retention / day)
+	if days == 0 {
+		days = 90
+	}
+	trial := newHistory(days)
+	trial.setBudget(s.readings, s.frames)
+	if err = tmp.load(trial, now); err != nil {
+		return err
+	}
+	if tmp.damaged {
+		return invalidBackup
 	}
 	return nil
 }
@@ -344,6 +357,9 @@ func (s *Store) install(stage string) error {
 	tmp := s.stageStore(stage)
 	next, err := tmp.files()
 	if err != nil {
+		return err
+	}
+	if err = validateOverlaps(next); err != nil {
 		return err
 	}
 	// The verified journal remains authoritative throughout installation.

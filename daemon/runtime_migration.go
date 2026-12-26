@@ -19,6 +19,7 @@ const upgradeDir = ".wrtflow-v2"
 
 var (
 	migrationScratch    = regexp.MustCompile(`^\.wrtflow-write-[0-9]+$`)
+	errLegacyEmpty      = errors.New("legacy_empty_recovery_required")
 	errMigrationPath    = errors.New("invalid_migration_path")
 	errMigrationReceipt = errors.New("invalid_migration_receipt")
 	errMigrationSource  = errors.New("legacy_history_changed")
@@ -186,7 +187,7 @@ type migrationState struct {
 
 func (s *Store) setMigrationEmpty(empty bool) error {
 	state := s.migration
-	if state == nil || state.proof.Empty == empty {
+	if state == nil || state.proof.Generation != 0 && state.proof.Empty == empty {
 		return nil
 	}
 	if err := s.check(); err != nil {
@@ -221,6 +222,13 @@ func (d *diskWorker) prepare() error {
 	}
 	err := d.prepareMigration()
 	if err != nil {
+		if errors.Is(err, errLegacyEmpty) {
+			if d.r.Signals()["migration.recoveryRequired"] == 0 {
+				d.r.Emit("system.migration", "recovery_required", "旧迁移凭证无法确认历史为何为空。已保留回滚目录，请核对并恢复已验证的备份。", "warning")
+			}
+			d.r.SetSignals("migration", map[string]float64{"failed": 1, "recoveryRequired": 1})
+			return err
+		}
 		if d.r.Signals()["migration.failed"] == 0 {
 			d.r.Emit("system.migration", "failed", "历史迁移未完成，请检查目录权限、恢复日志和迁移回执", "warning")
 		}
@@ -270,12 +278,8 @@ func (d *diskWorker) prepareMigration() error {
 		// directory before allowing in-place compaction or quota eviction.
 		if pending == "" {
 			legacy := false
-			for _, f := range files {
-				a, e := readArchive(f)
-				if e != nil {
-					return fmt.Errorf("migration_archive: %w", e)
-				}
-				legacy = legacy || a.Version == 1
+			if err = validateSources(files, func(a storedArchive) error { legacy = legacy || a.Version == 1; return nil }); err != nil {
+				return fmt.Errorf("migration_archive: %w", err)
 			}
 			if !legacy {
 				d.r.SetSignals("migration", nil)
@@ -326,6 +330,9 @@ func (d *diskWorker) prepareMigration() error {
 		if e != nil || actual != origin.Seed {
 			return errMigrationReceipt
 		}
+		if err = validateOverlaps(current); err != nil {
+			return err
+		}
 		if err = dir.Sync(); err != nil {
 			return err
 		}
@@ -336,21 +343,26 @@ func (d *diskWorker) prepareMigration() error {
 			return err
 		}
 	} else if _, e := os.Lstat(filepath.Join(active, journal)); os.IsNotExist(e) {
-		if len(current) == 0 && (proof.Generation == 0 && origin.Seed.Count != 0 || proof.Generation != 0 && !proof.Empty) {
-			return errMigrationReceipt
-		}
-		for _, file := range current {
-			if _, e = readArchive(file); e != nil {
-				return fmt.Errorf("migration_active: %w", e)
+		if len(current) == 0 {
+			if proof.Generation == 0 {
+				return errLegacyEmpty
 			}
+			if !proof.Empty {
+				return errMigrationReceipt
+			}
+		}
+		if e = validateSources(current, nil); e != nil {
+			return fmt.Errorf("migration_active: %w", e)
 		}
 	} else if e != nil {
 		return e
 	}
 	// Upgrade old committed proofs without authorizing an unexpected empty directory.
-	if proof.Generation == 0 {
+	// A pending restore can still fail preflight. Keep a legacy empty
+	// proof unchanged until install has validated the recovery transaction.
+	if proof.Generation == 0 && len(current) > 0 {
 		proof.Generation = 1
-		proof.Empty = origin.Seed.Count == 0 && len(current) == 0
+		proof.Empty = false
 		if err = proof.save(proofPath); err != nil {
 			return err
 		}
@@ -499,22 +511,9 @@ func (s *Store) seedUpgrade(root, proofPath string, files []segment, pending str
 	if pending == "" && manifest != source {
 		return p, errMigrationSource
 	}
-	// Validate the bytes actually copied, independently of the initial scan.
-	if pending == "" {
-		for _, file := range copied {
-			if _, e := readArchive(file); e != nil {
-				return p, e
-			}
-		}
-	}
-	for len(copied) > 0 {
-		group := dayGroup(copied)
-		copied = copied[len(group):]
-		if group[0].width == day && len(group) > 1 {
-			if _, _, err = walkDay(group, readArchive, func(storedArchive, Frame) error { return nil }); err != nil {
-				return p, err
-			}
-		}
+	// Validate the complete copied inventory before publishing it.
+	if err = validateSources(copied, nil); err != nil {
+		return p, err
 	}
 	if err = writePrivate(filepath.Join(active, ".migration-id"), []byte(p.ID)); err != nil {
 		return p, err

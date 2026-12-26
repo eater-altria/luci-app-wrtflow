@@ -131,13 +131,13 @@ func dayGroup(files []segment) []segment {
 	return files[:i]
 }
 
-var errDailyConflict = errors.New("inconsistent daily and hourly history")
+var errDailyConflict = errors.New("inconsistent archive sources")
 var errKeepSources = errors.New("independent daily and hourly history")
 
 // Reconcile one daily row at a time. Only an exact reconstruction proves
 // that an hourly source may be discarded. Never infer equality by prorating
 // a partial overlap of an aggregate.
-func walkDay(files []segment, read func(segment) (storedArchive, error), emit func(storedArchive, Frame) error) (daily, keep bool, err error) {
+func walkDay(files []segment, read func(segment) (storedArchive, error), emit rowVisitor) (daily, keep bool, err error) {
 	var base storedArchive
 	if len(files) > 0 && files[0].width == day {
 		base, err = read(files[0])
@@ -152,6 +152,7 @@ func walkDay(files []segment, read func(segment) (storedArchive, error), emit fu
 		files = files[1:]
 	}
 	var parts []Frame
+	var origin rowSources
 	peaks := map[int64][]peakRate{}
 	take := func() error {
 		if len(parts) > 0 {
@@ -159,9 +160,9 @@ func walkDay(files []segment, read func(segment) (storedArchive, error), emit fu
 		}
 		r := base.Frames[0]
 		base.Frames = base.Frames[1:]
-		return emit(base, r)
+		return emit(base, r, rowSources{})
 	}
-	order := archiveOrder{emit: func(a storedArchive, r Frame) error {
+	order := archiveOrder{emit: func(a storedArchive, r Frame, src rowSources) error {
 		for len(base.Frames) > 0 && base.Frames[0].End <= r.Start {
 			if e := take(); e != nil {
 				return e
@@ -169,7 +170,7 @@ func walkDay(files []segment, read func(segment) (storedArchive, error), emit fu
 		}
 		if len(base.Frames) == 0 || r.End <= base.Frames[0].Start {
 			keep = daily
-			return emit(a, r)
+			return emit(a, r, src)
 		}
 		for at := r.Start; at < r.End; {
 			if len(base.Frames) == 0 {
@@ -179,6 +180,13 @@ func walkDay(files []segment, read func(segment) (storedArchive, error), emit fu
 			next := target.Start
 			if len(parts) > 0 {
 				next = parts[0].End
+				// A legacy daily row spanning multiple files cannot be
+				// verified after only a subset of those files is deleted.
+				if src != origin || src.shard != "" && src.hour != "" {
+					keep = true
+				}
+			} else {
+				origin = src
 			}
 			if at != next || !sameCoverage(target, r) {
 				return errDailyConflict
@@ -240,7 +248,8 @@ func walkDay(files []segment, read func(segment) (storedArchive, error), emit fu
 
 func (s *Store) compactDay(files []segment, d, now int64) error {
 	h := dailyHistory(d, now)
-	emit := func(a storedArchive, r Frame) error {
+	var previous rowSources
+	emit := func(a storedArchive, r Frame, src rowSources) error {
 		if h.readings+len(r.Values) > 32768 || len(h.tiers[0]) >= 4096 {
 			return errSegmentLimit
 		}
@@ -255,6 +264,12 @@ func (s *Store) compactDay(files []segment, d, now int64) error {
 				h.entities[v.Key] = a.Entities[v.Key]
 			}
 		}
+		// Keep each source independently verifiable after any unlink.
+		// Duplicate rows may have peaks in only one of their two files.
+		if src != previous || src.shard != "" && src.hour != "" {
+			h.restoreBoundary = r.Start
+		}
+		previous = src
 		h.insert(0, r, a.Peaks[r.Start])
 		return nil
 	}
