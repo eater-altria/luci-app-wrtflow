@@ -1,6 +1,7 @@
 package main
 
 import (
+	"compress/gzip"
 	"encoding/json"
 	"errors"
 	"io"
@@ -96,6 +97,9 @@ func decodeArchive(in io.Reader, a *storedArchive) error {
 		switch name {
 		case "version":
 			err = dec.Decode(&a.Version)
+			if err == nil && a.Version > 2 {
+				return errUnknownVersion
+			}
 		case "entities":
 			err = dec.Decode(&a.Entities)
 		case "frames":
@@ -155,4 +159,57 @@ func decodeArchive(in io.Reader, a *storedArchive) error {
 		return invalid
 	}
 	return nil
+}
+
+// Older readers may reject a new field even before reaching version.
+// Probe only on decode failure or before destructive disposal. Do not
+// materialize unknown arrays or interpret nested version keys.
+func archiveVersion(in io.Reader) error {
+	gz, err := gzip.NewReader(in)
+	if err != nil {
+		return err
+	}
+	defer gz.Close()
+	dec := json.NewDecoder(io.LimitReader(gz, 16*MiB))
+	dec.UseNumber()
+	tok, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	if tok != json.Delim('{') {
+		return invalidBackup
+	}
+	for dec.More() {
+		key, e := dec.Token()
+		if e != nil {
+			return e
+		}
+		if key == "version" {
+			var v int
+			if e = dec.Decode(&v); e != nil {
+				return e
+			}
+			if v > 2 {
+				return errUnknownVersion
+			}
+			return nil
+		}
+		depth := 0
+		for {
+			tok, e = dec.Token()
+			if e != nil {
+				return e
+			}
+			switch tok {
+			case json.Delim('{'), json.Delim('['):
+				depth++
+			case json.Delim('}'), json.Delim(']'):
+				depth--
+			}
+			if depth == 0 {
+				break
+			}
+		}
+	}
+	return invalidBackup
 }

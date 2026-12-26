@@ -317,9 +317,24 @@ func (h *History) promote(t int) {
 	f, p := h.pop(t)
 	h.insert(t-1, f, p)
 }
+
+// Expiry wins at a coincident tier transition. In particular, retain the
+// full minute straddling a one-day cutoff until trim has its denominator.
+func (h *History) ageLevel(end, now int64) int {
+	level := 0
+	for level < len(h.tiers)-1 && ages[level] < h.retention && end <= now-ages[level] {
+		level++
+	}
+	return level
+}
+
 func (h *History) age(now int64) {
 	for t := len(h.tiers) - 1; t > 0; t-- {
-		cut := now - ages[len(h.tiers)-1-t]
+		level := len(h.tiers) - 1 - t
+		if ages[level] >= h.retention {
+			break
+		}
+		cut := now - ages[level]
 		for len(h.tiers[t]) > 0 && h.tiers[t][0].End <= cut {
 			h.promote(t)
 		}

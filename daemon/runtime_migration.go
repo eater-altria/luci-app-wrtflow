@@ -400,6 +400,10 @@ func migrationCopy(from, to string, limit int64) error {
 
 func (s *Store) seedUpgrade(root, proofPath string, files []segment, pending string, now int64) (migrationProof, error) {
 	var p migrationProof
+	// The staging directory becomes a permanent child of the rollback root.
+	if s.entryCount >= maxStorageEntries {
+		return p, errDirectoryLimit
+	}
 	var source migrationManifest
 	var err error
 	var token [32]byte

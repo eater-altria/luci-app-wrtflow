@@ -343,19 +343,33 @@ func (s *Store) install(stage string) error {
 	if err != nil {
 		return err
 	}
+	// The verified journal remains authoritative throughout installation.
+	// Release obsolete names first so every crash prefix fits a cold scan.
+	if len(next) > maxSegmentFiles || s.entryCount-len(current)+len(next) > maxStorageEntries {
+		return errDirectoryLimit
+	}
 	keep := map[string]bool{}
 	for _, f := range next {
-		path := filepath.Join(s.dir, filepath.Base(f.path))
-		keep[path] = true
-		if err = os.Rename(f.path, path); err != nil {
-			return err
-		}
+		keep[filepath.Join(s.dir, filepath.Base(f.path))] = true
 	}
+	removed := false
 	for _, f := range current {
 		if !keep[f.path] {
+			removed = true
 			if err = os.Remove(f.path); err != nil {
 				return err
 			}
+		}
+	}
+	if removed {
+		if err = syncDirectory(s.dir); err != nil {
+			return err
+		}
+	}
+	for _, f := range next {
+		path := filepath.Join(s.dir, filepath.Base(f.path))
+		if err = os.Rename(f.path, path); err != nil {
+			return err
 		}
 	}
 	if err = syncDirectory(s.dir); err != nil {

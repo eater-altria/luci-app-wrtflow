@@ -340,6 +340,9 @@ func scanStorage(path string, budget *int, visit func(os.DirEntry) error) error 
 // before deleting entries so a directory cursor never skips a sibling.
 func (s *Store) cleanPending(backupsOnly bool) error {
 	budget := maxStorageEntries
+	// A crash may leave a complete restore beside a complete live inventory.
+	// Share one separate, bounded allowance across all staging directories.
+	staged := maxSegmentFiles
 	var remove []string
 	err := scanStorage(s.dir, &budget, func(e os.DirEntry) error {
 		name := e.Name()
@@ -352,7 +355,7 @@ func (s *Store) cleanPending(backupsOnly bool) error {
 		}
 		if e.IsDir() && strings.HasPrefix(name, ".stage-") {
 			empty := true
-			err := scanStorage(path, &budget, func(f os.DirEntry) error {
+			err := scanStorage(path, &staged, func(f os.DirEntry) error {
 				if !segmentName.MatchString(f.Name()) || !f.Type().IsRegular() {
 					empty = false
 					return nil
@@ -388,3 +391,31 @@ func (s *Store) cleanPending(backupsOnly bool) error {
 var scratchName = regexp.MustCompile(`^\.(stage|pending)-[0-9]+$`)
 
 var abandonedBackup = regexp.MustCompile(`^wrtflow-[0-9]+-[0-9]+\.pending$`)
+
+// A temporary file occupies one directory entry. A new segment also needs
+// a slot in the restart inventory, even for a transient daily replacement.
+func (s *Store) reserveEntry(path string) error {
+	budget := maxStorageEntries - 1
+	count := 0
+	replace := false
+	name := filepath.Base(path)
+	err := scanStorage(s.dir, &budget, func(e os.DirEntry) error {
+		if e.Name() == name {
+			if !e.Type().IsRegular() {
+				return errors.New("unsafe segment")
+			}
+			replace = true
+		}
+		if segmentName.MatchString(e.Name()) {
+			count++
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	if !replace && count >= maxSegmentFiles {
+		return errDirectoryLimit
+	}
+	return nil
+}
