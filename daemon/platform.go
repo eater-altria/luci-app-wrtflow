@@ -40,6 +40,8 @@ type WANState struct {
 	IPv6     string `json:"ipv6,omitempty"`
 	Protocol string `json:"protocol,omitempty"`
 	Uptime   int64  `json:"uptime,omitempty"`
+	// Netifd still reported an online session when the carrier failed.
+	carrierDown bool
 }
 
 type Telemetry struct {

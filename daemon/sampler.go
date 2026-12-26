@@ -397,6 +397,7 @@ func (s *Sampler) interfaces(o *Observation, lans, wans []Network, links map[str
 		l := links[state.Device]
 		state.Index = l.Index
 		if state.Up && (!l.Up || l.Index == "") {
+			state.carrierDown = l.Index != ""
 			state.Up = false
 			complete = false
 			if l.Index == "" {

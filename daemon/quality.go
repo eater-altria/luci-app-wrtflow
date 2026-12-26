@@ -120,7 +120,15 @@ type qualityHistory struct {
 // Unknown observations never renew the original timestamp.
 const qualityTransitionTTL = 60
 
+// A carrier transition alone does not establish a new PPPoE session.
+// Retain at most one pending recovery per WAN, never across a restart.
+type qualityCarrier struct {
+	pending          bool
+	uptime, recovery int64
+}
+
 type qualityWANBaseline struct {
+	carrier qualityCarrier
 	WANState
 	// Separate from the current telemetry: an outage may omit the protocol.
 	sessionProtocol string
@@ -295,6 +303,27 @@ func (h *qualityHistory) addRedial(at int64) {
 	}
 	h.Redials = qualityTail(h.Redials, qualityRedial{At: at, Count: 1}, 3600)
 }
+
+// Attribute a delayed confirmation to the original interface recovery.
+// The hourly buckets outlive the shorter display history.
+func (h *qualityHistory) classifyRecovery(name string, at int64, kind string) {
+	if kind == "pppoe" {
+		for i := len(h.Redials) - 1; i >= 0 && h.Redials[i].At >= at; i-- {
+			if h.Redials[i].At == at {
+				h.Redials[i].PPPoE++
+				break
+			}
+		}
+	}
+	for i := len(h.Changes) - 1; i >= 0 && h.Changes[i].At >= at; i-- {
+		e := &h.Changes[i]
+		if e.At == at && e.Name == name && e.Kind == "wan.redial" {
+			e.RedialType = kind
+			break
+		}
+	}
+}
+
 func (q *qualityState) sample(r *Runtime, s Sample) {
 	q.Lock()
 	defer q.Unlock()
@@ -382,18 +411,50 @@ func (q *qualityState) sample(r *Runtime, s Sample) {
 				emit("wan.down", "")
 			}
 		}
+		var carrier qualityCarrier
+		if ok && (old.carrier.recovery == 0 || now-old.carrier.recovery <= qualityTransitionTTL) {
+			carrier = old.carrier
+		}
+		if !w.Up {
+			switch {
+			case !w.carrierDown:
+				// A logical disconnect is independent evidence from netifd.
+				carrier = qualityCarrier{}
+			case !ok || old.Up:
+				if !carrier.pending {
+					carrier = qualityCarrier{pending: true}
+					if ok {
+						carrier.uptime = old.Uptime
+					}
+				}
+				carrier.recovery = 0
+			}
+		}
 		if ok && w.Up && (!old.Up || w.Uptime > 0 && w.Uptime < old.Uptime) {
 			q.addRedial(now)
 			emit("wan.redial", "")
 			switch {
 			case w.Protocol == "pppoe" && old.sessionProtocol == "pppoe":
-				q.Redials[len(q.Redials)-1].PPPoE++
-				q.Changes[len(q.Changes)-1].RedialType = "pppoe"
+				if carrier.pending {
+					// Only the interface recovery is known so far.
+					q.classifyRecovery(w.Name, now, "other")
+					carrier.recovery = now
+				} else {
+					q.classifyRecovery(w.Name, now, "pppoe")
+				}
 			case w.Protocol == "pppoe" && old.sessionProtocol == "":
-				// No earlier protocol evidence. Keep this interface event unclassified.
+				// No earlier protocol evidence.
 			case validNetwork.MatchString(w.Protocol):
-				q.Changes[len(q.Changes)-1].RedialType = "other"
+				q.classifyRecovery(w.Name, now, "other")
 			}
+		}
+		// interfaces clears cached uptime on link loss. A positive reading
+		// after that comes from a new dump, even if recovery happened earlier.
+		if w.Up && carrier.pending && (w.Protocol != "pppoe" || w.Uptime > 0) {
+			if carrier.recovery != 0 && w.Protocol == "pppoe" && w.Uptime < carrier.uptime {
+				q.classifyRecovery(w.Name, carrier.recovery, "pppoe")
+			}
+			carrier = qualityCarrier{}
 		}
 		for j, p := range []*string{&w.IPv4, &w.IPv6} {
 			a, err := netip.ParseAddr(*p)
@@ -446,7 +507,7 @@ func (q *qualityState) sample(r *Runtime, s Sample) {
 		if ok && !w.Up && old.sessionProtocol != "" && (protocol == "" || protocol == "pppoe") {
 			protocol = old.sessionProtocol
 		}
-		next[w.Name] = qualityWANBaseline{WANState: w, at: now, onlineAt: onlineAt, sessionProtocol: protocol}
+		next[w.Name] = qualityWANBaseline{carrier: carrier, WANState: w, at: now, onlineAt: onlineAt, sessionProtocol: protocol}
 	}
 	// The previous aggregate may have been up only through a removed WAN.
 	q.incident = !up && !unknown && outageEvidence
