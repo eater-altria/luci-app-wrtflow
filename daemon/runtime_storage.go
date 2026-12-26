@@ -558,6 +558,7 @@ func (s *Server) installWithPolicy(h *History, cutoff, now int64, d *diskWorker)
 			h.latestTiming = timing
 		}
 	})
+	h.latestFailed = old.latestFailed || h.latestTiming.end != h.last()
 	s.h = h
 	s.cached = nil
 }

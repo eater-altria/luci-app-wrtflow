@@ -103,3 +103,50 @@ func TestDashboardShiftingColumns(t *testing.T) {
 		}
 	}
 }
+
+func TestDashboardDiscoveryInsideFrame(t *testing.T) {
+	r, _, h := deviceFixture()
+	r.SetDevices([]DeviceInfo{{Key: deviceA, Members: []string{deviceA}, First: 1998, State: "online"}})
+	h.add(Frame{1993, 2000, true, []Value{{deviceB, Bytes{7, 0}}}})
+	for _, test := range [][3]int64{{1993, 1995, 0}, {1993, 1998, 0}, {1993, 2000, 2}, {1999, 2000, 1}} {
+		q, err := r.dashboard(context.Background(), Query{test[0], test[1], deviceA})
+		if err != nil || q.Covered != test[2] {
+			t.Errorf("%v coverage=%d, want %d, %v", test, q.Covered, test[2], err)
+		}
+		for _, p := range q.Series {
+			if want := max(int64(0), p[1]-max(p[0], int64(1998))); p[4] != want {
+				t.Errorf("point=%v want %d", p, want)
+			}
+		}
+	}
+}
+
+func TestFailedSampleClearsCurrentRatesWithoutLosingHistory(t *testing.T) {
+	a, _ := isolatedService(t)
+	a.server.publish(a.r, serviceFrame(t0+1190), 4.875, true)
+	before := a.r.History()
+	a.server.publish(a.r, serviceFrame(t0+1195), 0, false)
+	for _, target := range []string{"wan", "devices", "d:02:00:00:00:00:01"} {
+		q := Query{-10, 0, target}
+		assertResult := func(v Result, err error) {
+			if err != nil || v.CurrentSeconds != 0 || v.Recent != (Bytes{}) || v.Total.Down == 0 || v.Covered != 5 {
+				t.Errorf("%s current %+v/%g total %+v covered %ds err %v", target, v.Recent, v.CurrentSeconds, v.Total, v.Covered, err)
+			}
+			for _, row := range v.Rows {
+				if row.CurrentSeconds != 0 || row.Recent != (Bytes{}) {
+					t.Errorf("stale current for %s", row.Key)
+				}
+			}
+		}
+		assertResult(a.r.dashboard(context.Background(), q))
+		assertResult(a.r.History().queryContext(context.Background(), q, Status{}, t0+1200, nil))
+		if v := mustQuery(t, before, q, t0+1200); v.CurrentSeconds != 4.875 {
+			t.Error("older immutable view was modified")
+		}
+	}
+	a.server.publish(a.r, serviceFrame(t0+1195), 5, true)
+	v, err := a.r.dashboard(context.Background(), Query{-10, 0, "wan"})
+	if err != nil || v.CurrentSeconds != 5 || v.Recent.Down != 550 || v.Total.Down != 1100 {
+		t.Errorf("did not recover %+v, %v", v, err)
+	}
+}

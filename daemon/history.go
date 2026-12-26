@@ -184,6 +184,7 @@ type History struct {
 	restoreBoundary                    int64
 	sampleDuration                     float64 // one-shot monotonic input from the sampler
 	latestTiming                       sampleTiming
+	latestFailed                       bool // transient, invalidates rates without erasing history
 	durable                            *atomic.Int64
 	pending, uncertain                 *atomic.Int64
 	shardEnd, replayEnd                *atomic.Int64
@@ -430,6 +431,7 @@ func (h *History) add(f Frame) bool {
 		duration = float64(f.End - f.Start)
 	}
 	h.latestTiming = sampleTiming{f.Start, f.End, duration}
+	h.latestFailed = false
 	h.insert(len(h.tiers)-1, f, sampleRates(f, duration))
 	h.age(f.End)
 	return true
@@ -586,9 +588,7 @@ func (h *History) queryContext(ctx context.Context, q Query, status Status, now 
 			return
 		}
 		visible := clients && f.Clients
-		if idx != nil && idx.first[q.Target] >= f.End {
-			visible = false
-		}
+		observed := false
 		a, z := max(q.From, f.Start), min(q.To, f.End)
 		for r.Series[point][1] <= a {
 			point++
@@ -598,7 +598,7 @@ func (h *History) queryContext(ctx context.Context, q Query, status Status, now 
 		}
 		var selected, selectedRecent Bytes
 		var elapsed float64
-		recent := f.End == last && q.To >= last && now >= last && now-last <= sampleSeconds*3 && f.End-f.Start <= sampleSeconds*3
+		recent := !h.latestFailed && f.End == last && q.To >= last && now >= last && now-last <= sampleSeconds*3 && f.End-f.Start <= sampleSeconds*3
 		if recent {
 			elapsed = float64(f.End - f.Start)
 			// A short rollup can end at the live sample's timestamp but
@@ -608,7 +608,7 @@ func (h *History) queryContext(ctx context.Context, q Query, status Status, now 
 			}
 			if f.Clients {
 				for key, row := range rows {
-					if row.Role == "device" && (idx == nil || idx.first[key] < f.End) {
+					if row.Role == "device" && (idx == nil || idx.first[key] < f.End && idx.first[key] < q.To) {
 						row.CurrentSeconds = elapsed
 					}
 				}
@@ -647,6 +647,7 @@ func (h *History) queryContext(ctx context.Context, q Query, status Status, now 
 				}
 			}
 			if c.selected {
+				observed = true
 				selected.add(clipped)
 				if recent {
 					selectedRecent.add(v.Bytes)
@@ -669,6 +670,17 @@ func (h *History) queryContext(ctx context.Context, q Query, status Status, now 
 		}
 		if !visible {
 			return
+		}
+		// Only infer an idle device after discovery. A measured member
+		// counter is direct evidence even if discovery came at frame end.
+		if !observed && idx != nil && !allDevices {
+			a = max(a, idx.first[q.Target])
+			if a >= z {
+				return
+			}
+			for r.Series[point][1] <= a {
+				point++
+			}
 		}
 		if recent {
 			r.Recent = selectedRecent

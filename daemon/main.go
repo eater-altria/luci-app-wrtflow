@@ -88,6 +88,10 @@ func (s *Server) publish(r *Runtime, o Observation, elapsed float64, valid bool)
 		s.cached = nil
 	}
 	if !valid {
+		if !s.h.latestFailed {
+			s.h.latestFailed = true
+			s.cached = nil
+		}
 		o.Values = nil
 		o.Clients = false
 		elapsed = 0
