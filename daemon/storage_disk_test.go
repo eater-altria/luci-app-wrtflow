@@ -281,4 +281,42 @@ func TestOversizedHourShards(t *testing.T) {
 	if s.saved != t0+hour+5 {
 		t.Fatal(s.saved)
 	}
+	path, err := s.backup("", s.saved)
+	checkedF01(t, err)
+	after, err := s.restore(path, s.saved)
+	checkedF01(t, err)
+	r = mustQuery(t, after, Query{t0, t0 + hour + 5, values[0].Key}, s.saved)
+	if r.Total.Down != 721 || r.Covered != hour+5 {
+		t.Fatal(r.Total, r.Covered)
+	}
+}
+
+func TestCancelledOrFailedInflight(t *testing.T) {
+	for _, cancel := range []bool{true, false} {
+		h, s := newHistory(3000), tmpStore(t)
+		h.setBudget(1, 1)
+		add := func(start int64) { h.add(Frame{start, start + 5, false, []Value{{"wan", Bytes{10, 2}}}}) }
+		add(t0)
+		frozen := h.checkpoint()
+		add(t0 + 5)
+		if cancel {
+			frozen.cancelCheckpoint()
+		} else {
+			s.limit = 1
+			if err := s.save(frozen, frozen.last(), false); err == nil {
+				t.Fatal("save succeeded")
+			}
+			s.limit = 16 * MiB
+		}
+		if h.pending.Load() != 0 {
+			t.Fatal("stale pending boundary")
+		}
+		add(t0 + 10)
+		checkedF01(t, s.save(h.checkpoint(), h.last(), false))
+		loaded := coldF(t, s, h.last())
+		r := mustQuery(t, loaded, Query{t0, t0 + 15, "wan"}, h.last())
+		if r.Total.Down != 30 || r.Covered != 15 {
+			t.Fatal(r.Total, r.Covered)
+		}
+	}
 }

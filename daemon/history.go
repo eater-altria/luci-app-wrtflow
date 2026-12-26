@@ -249,6 +249,9 @@ func (h *History) last() int64 {
 			return t[len(t)-1].End
 		}
 	}
+	if len(h.reserve) > 0 {
+		return h.reserve[len(h.reserve)-1].End
+	}
 	return 0
 }
 func (h *History) pop(t int) (Frame, []peakRate) {
@@ -269,9 +272,7 @@ func (h *History) insert(t int, f Frame, p []peakRate) {
 		h.readings -= len(rows[from].Values)
 	}
 	step := steps[len(h.tiers)-1-t]
-	durable := h.durable.Load()
-	protectHour := h.live && f.Start > durable && f.Start%hour == 0
-	if protectHour || f.Start == h.pending.Load() || f.Start == durable || f.Start == h.uncertain.Load() {
+	if h.protected(f.Start) {
 		rows = append(rows, roll(nil, h.peaks, f, p, step)...)
 	} else {
 		rows = roll(rows, h.peaks, f, p, step)
@@ -281,6 +282,17 @@ func (h *History) insert(t int, f Frame, p []peakRate) {
 	}
 	h.tiers[t] = rows
 }
+
+// Read the pending and uncertain fences before the durable watermark:
+// the writer publishes a replacement before releasing either fence.
+func (h *History) protected(t int64) bool {
+	if t == h.pending.Load() || t == h.uncertain.Load() {
+		return true
+	}
+	durable := h.durable.Load()
+	return t == durable || h.live && t > durable && t%hour == 0
+}
+
 func (h *History) promote(t int) {
 	f, p := h.pop(t)
 	h.insert(t-1, f, p)
@@ -321,20 +333,32 @@ func (h *History) trim(now int64) {
 			break
 		}
 		if !moved {
-			for t := range h.tiers {
-				if len(h.tiers[t]) > 0 {
-					f, p := h.pop(t)
-					if h.live && f.End > h.durable.Load() && len(f.Values) <= maxEntities+1 && (f.End%hour == 0 || f.End == h.pending.Load() || f.End == h.uncertain.Load()) {
-						if len(h.reserve) >= 8 {
-							h.dropReserve()
-						}
-						h.reserve = append(h.reserve, f)
-						h.peaks[f.Start] = p
-					}
+			// A failed checkpoint may have released its boundary during promotion.
+			held := h.protected(h.tiers[0][0].End)
+			if rows := h.tiers[0]; !held && len(rows) > 1 {
+				x, y := rows[0], rows[1]
+				step := steps[len(h.tiers)-1]
+				if x.End == y.Start && bucketStart(x.Start, step) == bucketStart(y.Start, step) && sameCoverage(x, y) {
+					p := h.peaks[y.Start]
+					delete(h.peaks, y.Start)
+					merged := roll([]Frame{x}, h.peaks, y, p, step)[0]
+					h.readings += len(merged.Values) - len(x.Values) - len(y.Values)
+					rows[0] = Frame{}
+					rows[1] = merged
+					h.tiers[0] = rows[1:]
 					n--
-					break
+					continue
 				}
 			}
+			f, p := h.pop(0)
+			if held && h.live && f.End > h.durable.Load() && len(f.Values) <= maxEntities+1 {
+				if len(h.reserve) >= 8 {
+					h.dropReserve()
+				}
+				h.reserve = append(h.reserve, f)
+				h.peaks[f.Start] = p
+			}
+			n--
 		}
 	}
 }
