@@ -10,7 +10,7 @@ const groups = {
 }
 const channels = { mqtt: 'MQTT', nikki: 'Nikki / Mihomo', influx: 'InfluxDB', webhook: 'Webhook' }
 const hints = {
-  mqtt: '填写 mqtts://主机:端口。设备 ID 在同一代理上须唯一。取消自动发现后仍会发布指标。迁移或关闭前请保持原地址、ID 和 MQTT 启用状态，勾选清理并保存。等显示清理完成后，再取消清理并关闭或迁移。',
+  mqtt: '填写 mqtts://主机:端口。仅使用本机独占的设备 ID，清理会删除该 ID 的已记录及所选主题。取消自动发现后仍会发布指标。迁移或关闭前请保持原地址、ID 和 MQTT 启用状态，勾选清理并保存。等显示清理完成后，再取消清理并关闭或迁移。',
   nikki: '填写控制器根地址。令牌使用 Bearer 认证，仅查询连接和代理列表。',
   influx: '填写 v2 写入地址，包含 org 和 bucket。使用 Token 认证，发送所选指标和事件。',
   webhook: '以 JSON 发送事件编号、时间、类型和级别，可选 Bearer 令牌。'
@@ -139,6 +139,8 @@ function summary(data, c, privacy) {
           : '清理完成'
         : '尚未完成，请保留原配置'
     )
+  if (c.mqtt?.enabled && data.cleanupPartial === true)
+    html += '<p>历史主题清单不完整。请在原代理上核查设备 ID，手动处理遗留的保留消息。</p>'
   let out = card('最近一次传输', html)
   if (!c.nikki?.enabled) return out
   const v = data.nikki
@@ -238,7 +240,33 @@ export async function mount(root, ctx) {
         show(c)
       }
       const data = await ctx.read('integrations.summary')
-      if (!ctx.signal.aborted && seq === version) status.innerHTML = summary(data, config, ctx.privacy)
+      if (ctx.signal.aborted || seq !== version) return
+      status.innerHTML = summary(data, config, ctx.privacy)
+      if (
+        ctx.writable &&
+        !ctx.privacy &&
+        config.mqtt?.cleanup &&
+        data.cleaned === true &&
+        data.cleanupPartial === true &&
+        typeof data.reviewRef === 'string' &&
+        /^[0-9a-f]{32}$/.test(data.reviewRef)
+      ) {
+        const review = document.createElement('button')
+        review.type = 'button'
+        review.textContent = '我已核查并处理历史主题'
+        review.onclick = async () => {
+          if (ctx.signal.aborted || seq !== version || !ctx.writable || ctx.privacy || review.disabled)
+            return
+          review.disabled = true
+          try {
+            await ctx.write('integrations.confirmCleanup', { ref: data.reviewRef, confirm: 'verified' })
+          } catch {
+            if (!ctx.signal.aborted) ctx.toast('核查确认失败，请检查最新状态')
+          }
+          await refresh()
+        }
+        status.querySelector('section').append(review)
+      }
     } catch {
       if (seq === version) status.textContent = '无法读取集成状态，等待刷新。'
     }
