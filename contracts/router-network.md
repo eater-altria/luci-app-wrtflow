@@ -23,3 +23,37 @@ python3 tests/router-network.py --images "$IMAGES" --daemon build/wrtflow
 - 断开 wan2 后检查 VLAN 设备消失，同时验证 wan 可用。重连后要求 eth3.44 的 ifindex 改变，重新验证 WAN2 上的客户端流量、UDP DNAT 和历史增量，排除计数器重建导致的异常跳变。
 - 仅暂停客体内本次启动的守护程序，暂停期间仍发送流量。至少 21 秒后恢复，检查暂停区间内部的 WAN 与终端覆盖均为零、暂停流量未补计、下一组请求的设备增量符合预期。
 - 默认验收不配置 excludeCIDRs。若回流同时增加终端和 IPv4 汇总，先检查 netdev 入口与出口是否排除了路由器的 WAN 本机地址。显式排除本机地址仅用于对照实验，不能替代默认验收。
+
+## J14 验收与边界
+
+基于 `202e230`，按顺序运行以下命令。第一条只用内存夹具验证错误数据会被拒绝。后三条分别启动一组四台 384 MiB 客机，每次独立开机。
+
+```sh
+python3 tests/router-network-checks.py
+GOOS=linux GOARCH=arm64 CGO_ENABLED=0 GOPROXY=off go build -ldflags='-s -w' -o build/wrtflow ./daemon
+python3 tests/router-network.py --images "$IMAGES"
+python3 tests/router-network.py --images "$IMAGES" --exclude-guest
+python3 tests/router-network.py --images "$IMAGES" --software-offload
+```
+
+默认关闭两种卸载。下表单位为字节，按下载、上传排列。接口计数允许链路头和邻居发现等额外流量，WAN 汇总必须与两个接口之和相等。每组历史差分固定起点，要求最新样本推进，WAN 和客户端各新增至少 5 秒有效覆盖。
+
+| 场景 | 核对内容 |
+|---|---|
+| 十条基础路径 | WAN1 至少 7060 / 7060，WAN2 至少 6180 / 4260，同时逐条核对 nft 与设备历史 |
+| TCP DNAT | 上下行各 1 至 32 包，每包 IP 与 TCP 头合计 40 至 120 字节，后端下载比服务下载每包多 14 字节。同步核对服务、后端、IPv4 与 WAN |
+| VLAN 重建 | 客户端 2770 / 780，后端 850 / 2700，IPv4 合计 3620 / 3480，外部 UDP 780 / 2700，回流 0 / 0，WAN2 各方向至少 3480 |
+| 恢复采集 | 暂停至少 21 秒，内部窗口无覆盖、无 WAN 字节。恢复后不补记整组暂停流量，下一组 WAN1 至少 2700 / 780 且小于两组，客户端及 IPv4 均为 2770 / 780 |
+| 并发与回流 | 两路 IPv4 并发，另由 WAN2 发出 IPv6 请求，经 WAN1 返回。TCP 回流只增加对应回流服务，外部服务、客户端、后端、IPv4 均无增量 |
+
+VLAN 移除后必须观测到已知的断开状态，重建后核对诊断中的设备名和新 ifindex。接口消失可能造成未知区间，因此这一次允许缺少断开事件，恢复和重拨必须各一次。接着通过私有 QMP Unix socket 切断 WAN2 虚拟载波，观测到断开即恢复，37 秒后再查，必须恰有一次断开、恢复和重拨。两轮累计重拨分别为 1 和 2。客体内配置重拨告警，不发送通知，检查活动状态与历史只有一次打开事件。
+
+`--exclude-guest` 将 eth1 排除出采集，检查本地双栈前缀仍保留。先用公网方向的模拟上游验证可计量，再核对双栈内网回复和反向阻断没有增加终端 Internet 流量。
+
+`--software-offload` 仅在临时防火墙中打开软件卸载，检查 fw4 生成的流表和加入规则、诊断中的 offload 提示与 partial 标志。相同 UDP 流须收到 64 次回复，独立 forward 计数须介于 1 至 63 包，WAN1 仍须覆盖全部请求与回复的 IP 字节。该场景验证真实软件旁路与缺口提示，不据此推断硬件卸载或终端精确计量。
+
+### J14 实测
+
+守护程序 SHA-256 为 `0e322b8f83de1588039d76a6ee4acd90728ce19f255cd5f884b77704a4889809`。三组客机独立运行均通过。VLAN 的 ifindex 从 7 变为 8，WAN2 增加 3508 / 3662，WAN1 无增量。暂停 21 秒后，下一组 WAN1 增加 2770 / 850，客户端增加 2770 / 780。载波恢复后重拨累计两次，活动告警与打开事件各一条。排除访客后，双栈内网回包未增加客户端 Internet 计量。
+
+开启软件卸载后收到 64 次回复，forward 只命中 1 次，WAN1 增加 35498 / 10922。诊断同时返回 `softwareOffload=true`、`partial=true` 和 `offload` 警告。

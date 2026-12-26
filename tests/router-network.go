@@ -46,7 +46,11 @@ func main() {
 	}
 	conn, err := net.DialUDP("udp", nil, addr)
 	check(err)
-	for i := 0; i < 5; i++ {
+	count := 5
+	if os.Args[1] == "burst" {
+		count = 64
+	}
+	for i := 0; i < count; i++ {
 		check(conn.SetDeadline(time.Now().Add(3 * time.Second)))
 		_, err = conn.Write(req)
 		check(err)
@@ -63,7 +67,7 @@ func main() {
 			panic("wrong response")
 		}
 	}
-	fmt.Println("5 replies", conn.LocalAddr(), addr)
+	fmt.Println(count, "replies", conn.LocalAddr(), addr)
 }
 
 func tcp() {

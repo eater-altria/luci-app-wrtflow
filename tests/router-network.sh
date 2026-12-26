@@ -53,6 +53,7 @@ case "$role" in
 table ip j04 {
  chain pre {
   type nat hook prerouting priority dstnat;
+  iifname "eth0" ip daddr 192.0.2.1 tcp dport 19080 dnat to 10.22.0.2:9080
   ip daddr { 192.0.2.1, 198.51.100.1 } udp dport { 19000, 19001 } dnat to 10.22.0.2:9000
  }
  chain post {
@@ -66,6 +67,10 @@ RULES
   chmod 700 /etc/wrtflow.d
   cp traffic.json /etc/wrtflow.d/traffic.json
   chmod 600 /etc/wrtflow.d/traffic.json
+  cat >/etc/wrtflow.d/alerts.json <<'JSON'
+{"version":1,"data":{"rules":[{"id":"redial","name":"WAN redial","target":"wan","level":"warning","enabled":true,"count":1,"conditions":[{"metric":"quality.redials","threshold":1}]}]}}
+JSON
+  chmod 600 /etc/wrtflow.d/alerts.json
   ./wrtflow serve </dev/null >daemon.log 2>&1 &
   echo $! >daemon.pid ;;
  client)
@@ -82,6 +87,7 @@ RULES
   ip -6 route add fd11::/64 via fd33::1
   serve 192.0.2.2
   serve 198.51.100.2
+  serve '[fd44::2]'
   serve '[fd33::2]' ;;
 esac
 ip route
