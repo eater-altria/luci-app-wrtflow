@@ -12,6 +12,8 @@ import (
 	"math"
 	"net"
 	"net/http"
+	"net/http/cookiejar"
+	"net/url"
 	"os"
 	"os/exec"
 	"strings"
@@ -63,6 +65,70 @@ func call(op, method string, args object, expected string, out any) {
 	if out != nil {
 		must(json.Unmarshal(reply.Data, out))
 	}
+}
+
+// The controller and the rpcd wrapper run entirely inside this guest. Never
+// follow LuCI redirects or send session data to an environment proxy.
+type luci struct {
+	client http.Client
+	token  string
+}
+
+func (l *luci) request(path string, form url.Values, want int) []byte {
+	const root = "http://127.0.0.1/cgi-bin/luci/admin/status/wrtflow"
+	var res *http.Response
+	var err error
+	if form == nil {
+		res, err = l.client.Get(root + path)
+	} else {
+		res, err = l.client.PostForm(root+path, form)
+	}
+	must(err)
+	defer res.Body.Close()
+	check(res.StatusCode == want || (want == 302 && res.StatusCode == 303), "LuCI %s status %d", path, res.StatusCode)
+	data, err := io.ReadAll(io.LimitReader(res.Body, (2<<20)+1))
+	must(err)
+	check(len(data) <= 2<<20, "oversized controller response")
+	return data
+}
+
+func login() *luci {
+	jar, err := cookiejar.New(nil)
+	must(err)
+	l := &luci{client: http.Client{Jar: jar, Timeout: 16 * time.Second, Transport: &http.Transport{}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
+	l.request("", url.Values{"luci_username": {"root"}, "luci_password": {""}}, 302)
+	var session struct {
+		Version int
+		Data    struct {
+			Writable bool
+			Token    string
+		}
+	}
+	must(json.Unmarshal(l.request("/session", nil, 200), &session))
+	check(session.Version == 1 && session.Data.Writable && session.Data.Token != "", "no LuCI management session")
+	l.token = session.Data.Token
+	return l
+}
+
+func (l *luci) verify(revision string) {
+	var reply struct {
+		Version int
+		Data    struct{ Revision string }
+	}
+	must(json.Unmarshal(l.request("/api?method=quality.summary", nil, 200), &reply))
+	check(reply.Version == 1 && reply.Data.Revision == revision, "controller and daemon revisions differ")
+}
+
+func (l *luci) speed(args object, expected string) {
+	raw, err := json.Marshal(object{"version": 1, "method": "quality.speed", "args": args})
+	must(err)
+	var reply struct {
+		Version int
+		Error   string
+		Data    struct{ Running bool }
+	}
+	must(json.Unmarshal(l.request("/manage", url.Values{"token": {l.token}, "request": {string(raw)}}, 200), &reply))
+	check(reply.Version == 1 && reply.Error == expected && reply.Data.Running == (expected == ""), "LuCI speed: error=%q expected=%q", reply.Error, expected)
 }
 
 func tcp() net.Listener {
@@ -156,10 +222,17 @@ type speed struct {
 	Up, Down, Idle, Loaded *float64
 }
 type summary struct {
-	Probes  []probe
-	Speeds  []speed
-	Running bool
-	Issues  []string
+	Revision     string
+	ProbeHistory []struct {
+		ID      string
+		Samples int
+		LossPct float64
+	}
+	ProbeEvents []struct{ ID, Event string }
+	Probes      []probe
+	Speeds      []speed
+	Running     bool
+	Issues      []string
 }
 
 func read() summary {
@@ -238,8 +311,8 @@ func round(n, losses int, state string) {
 		check((n == 1 && !ok) || (n > 1 && ok && ((state == "down" && value == 1) || (state == "up" && value == 0))), "wrong %s at %d: %v", k, n, status.Signals)
 	}
 }
-func manual(revision string) {
-	call("manage", "quality.speed", object{"revision": revision}, "", nil)
+func manual(l *luci, revision string) {
+	l.speed(object{"revision": revision}, "")
 	s := waitFor(35*time.Second, func(s summary) bool { return !s.Running && len(s.Speeds) > 0 })
 	v := s.Speeds[0]
 	check(len(s.Speeds) == 1 && v.OK && v.DownBytes == size && v.UpBytes == size && downloaded.Load() == size && uploaded.Load() == size && v.Up != nil && v.Down != nil && *v.Up > 0 && *v.Down > 0 && valid(v.Idle) && valid(v.Loaded), "invalid speed result %+v", v)
@@ -249,7 +322,7 @@ func manual(revision string) {
 func main() {
 	cmdline, err := os.ReadFile("/proc/cmdline")
 	must(err)
-	check(strings.Contains(string(cmdline), "wrtflow_j07=isolated"), "guest only")
+	check(strings.Contains(string(cmdline), "wrtflow_j19=isolated"), "guest only")
 	ifaces, err := net.Interfaces()
 	must(err)
 	for _, i := range ifaces {
@@ -265,7 +338,13 @@ func main() {
 	call("api", "config.get", object{"module": "quality"}, "", &initial)
 	check(initial.Revision != "", "missing initial quality revision")
 	revision := initial.Revision
+	l := login()
+	defer l.client.CloseIdleConnections()
+	l.verify(revision)
+	l.speed(object{}, "config_changed")
+	l.speed(object{"revision": revision}, "speed_disabled")
 	original := read()
+	check(original.Revision == revision, "initial summary revision")
 	check(len(original.Probes) == 0 && !original.Running && len(original.Speeds) == 0, "default traffic")
 	call("manage", "quality.speed", object{"revision": revision}, "speed_disabled", nil)
 	ln := tcp()
@@ -292,7 +371,10 @@ func main() {
 	call("manage", "config.set", object{"module": "quality", "config": config, "revision": revision}, "", &saved)
 	check(saved.Revision != "" && saved.Revision != revision, "quality revision did not advance")
 	call("manage", "quality.speed", object{"revision": revision}, "config_changed", nil)
+	l.speed(object{"revision": revision}, "config_changed")
 	revision = saved.Revision
+	l.verify(revision)
+	fmt.Println("LuCI and Go revisions agree; missing/stale speed revisions rejected")
 	check(len(saved.Config.Targets) == 5, "save failed")
 	for _, p := range saved.Config.Targets {
 		check(p.URL == "********", "unmasked target")
@@ -319,8 +401,28 @@ func main() {
 	ln = tcp()
 	round(5, 2, "down")
 	round(6, 2, "up")
+	check(downloaded.Load() == 0 && uploaded.Load() == 0, "unexpected speed payload before manual request")
+	var history summary
+	call("api", "quality.summary", object{"to": time.Now().Unix() + 1}, "", &history)
+	check(history.Revision == revision, "changed summary revision")
+	samples := map[string]int{}
+	failures := map[string]float64{}
+	for _, b := range history.ProbeHistory {
+		samples[b.ID] += b.Samples
+		failures[b.ID] += float64(b.Samples) * b.LossPct / 100
+	}
+	transitions := map[string][]string{}
+	for _, e := range history.ProbeEvents {
+		if e.Event == "down" || e.Event == "recovered" {
+			transitions[e.ID] = append(transitions[e.ID], e.Event)
+		}
+	}
+	for _, id := range []string{"v4", "v6", "dns", "tcp", "web"} {
+		check(samples[id] == 6 && math.Abs(failures[id]-2) < 0.001 && strings.Join(transitions[id], ",") == "down,recovered", "history mismatch %s count=%d failures=%f events=%v", id, samples[id], failures[id], transitions[id])
+	}
+	fmt.Println("history: 5 targets x 6 samples, 2 failures and down/recovered per target")
 	if speedEnabled {
-		manual(revision)
+		manual(l, revision)
 	} else {
 		check(downloaded.Load() == 0 && uploaded.Load() == 0, "unexpected transfer")
 	}
@@ -345,5 +447,5 @@ func main() {
 	fmt.Printf("events=%v speed.complete=%d\n", changes, completed)
 	call("manage", "config.set", object{"module": "quality", "config": object{}, "revision": revision}, "", nil)
 	check(len(read().Probes) == 0, "probes retained after disable")
-	fmt.Println("J07 PASS")
+	fmt.Println("J19 PASS")
 }

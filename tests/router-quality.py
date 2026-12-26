@@ -3,7 +3,6 @@
 import argparse
 import gzip
 import hashlib
-import io
 import os
 from pathlib import Path
 import platform
@@ -15,29 +14,40 @@ import tempfile
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
-REV = '071d8acc96900759153016d9954f71c231f938ca'
+GUEST_FILES = (
+    'usr/share/ucode/luci/controller/admin/wrtflow.uc',
+    'usr/share/luci/menu.d/luci-app-wrtflow.json',
+    'usr/share/rpcd/acl.d/luci-app-wrtflow.json',
+    'usr/libexec/rpcd/wrtflow',
+)
 
 
 def build(tmp):
+    # Freeze local build inputs together, including in source-only distributions.
     src = tmp / 'src'
-    src.mkdir()
-    archive = subprocess.check_output(
-        ['git', 'archive', REV, 'daemon', 'go.mod', 'tests/router-lifecycle.py'], cwd=ROOT)
-    with tarfile.open(fileobj=io.BytesIO(archive)) as files:
-        for member in files:
-            if member.isfile():
-                target = src / member.name
-                target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_bytes(files.extractfile(member).read())
+    inputs = [Path('go.mod'), Path('tests/router-quality.go'),
+              Path('tests/router-quality.py'), Path('tests/router-lifecycle.py')]
+    inputs.extend(sorted(p.relative_to(ROOT) for p in (ROOT / 'daemon').glob('*.go')))
+    inputs.extend(Path('package/root') / name for name in GUEST_FILES)
+    digest = hashlib.sha256()
+    for rel in inputs:
+        data = (ROOT / rel).read_bytes()
+        target = src / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+        digest.update(rel.as_posix().encode() + b'\0' + hashlib.sha256(data).digest())
+    print('Offline source snapshot SHA256', digest.hexdigest(), flush=True)
     env = dict(os.environ, CGO_ENABLED='0', GOOS='linux', GOARCH='arm64',
                GOMAXPROCS='2', GOPROXY='off', GOSUMDB='off', GOTOOLCHAIN='local',
-               GOWORK='off', GOFLAGS='', GOENV='off', GOCACHE=str(ROOT / '.work/j07-gocache'))
+               GOWORK='off', GOFLAGS='', GOENV='off', GOCACHE=str(ROOT / '.work/j19-gocache'))
     with tarfile.open(tmp / 'inputs.tar', 'w', format=tarfile.USTAR_FORMAT) as disk:
-        for name, target in [('wrtflow', './daemon'), ('probe-test', str(ROOT / 'tests/router-quality.go'))]:
+        for name, target in [('wrtflow', './daemon'), ('probe-test', './tests/router-quality.go')]:
             subprocess.run(['go', 'build', '-mod=readonly', '-buildvcs=false', '-trimpath',
                             '-ldflags=-s -w', '-o', tmp / name, target], cwd=src,
                            env=env, check=True, timeout=240)
             disk.add(tmp / name, arcname=name)
+        for name in GUEST_FILES:
+            disk.add(src / 'package/root' / name, arcname=name, recursive=False)
     return runpy.run_path(str(src / 'tests/router-lifecycle.py'))
 
 
@@ -58,7 +68,7 @@ def run(tmp, args):
                '-cpu', 'host' if fast else 'cortex-a72', '-smp', '2', '-m', '256',
                '-nodefaults', '-nic', 'none', '-display', 'none', '-monitor', 'none',
                '-serial', 'stdio', '-no-reboot', '-kernel', str(args.vm_dir / (prefix + 'kernel.bin')),
-               '-append', 'console=ttyAMA0 root=/dev/vda rootwait rw wrtflow_j07=isolated',
+               '-append', 'console=ttyAMA0 root=/dev/vda rootwait rw wrtflow_j19=isolated',
                '-drive', 'if=virtio,format=raw,file=root.img',
                '-drive', 'if=virtio,format=raw,readonly=on,file=inputs.tar']
     guest.qemu = subprocess.Popen(command, cwd=tmp, stdin=subprocess.PIPE,
@@ -69,14 +79,19 @@ def run(tmp, args):
         guest.send('')
         guest.until(b'root@.*#', 30)
         print(guest.shell('uname -rm; cat /etc/openwrt_release; ip addr show lo'), flush=True)
-        guest.shell('grep -q 25.12.2 /etc/openwrt_release && tar xf /dev/vdb -C /tmp')
+        guest.shell('grep -q 25.12.2 /etc/openwrt_release && tar xf /dev/vdb -C /tmp && '
+                    'chmod 755 /tmp/usr/libexec/rpcd/wrtflow && cp -R /tmp/usr/* /usr/ && '
+                    'ln -s /tmp/wrtflow /usr/sbin/wrtflow && '
+                    '/etc/init.d/rpcd restart && /etc/init.d/uhttpd restart')
+        guest.shell('for i in $(seq 1 20); do ubus -v list wrtflow | grep manage && exit 0; '
+                    'sleep 1; done; exit 1')
         guest.shell('mkdir -p /tmp/history; /tmp/wrtflow serve -history /tmp/history/wrtflow '
                     '>/tmp/daemon.log 2>&1 </dev/null & echo $! >/tmp/daemon.pid')
         print('Testing five loopback targets for six rounds, speed =', args.speed, flush=True)
         result = guest.shell('/tmp/probe-test' + (' --speed' if args.speed else '') +
                              ' || { tail /tmp/daemon.log; exit 1; }', timeout=150)
         print(result, flush=True)
-        if 'J07 PASS' not in result:
+        if 'J19 PASS' not in result:
             raise RuntimeError('Guest checks failed')
         guest.shell('kill -TERM $(cat /tmp/daemon.pid)')
     finally:
@@ -91,7 +106,6 @@ def main():
     args = parser.parse_args()
     args.vm_dir = args.vm_dir.resolve()
     (ROOT / '.work').mkdir(exist_ok=True)
-    print('Building offline', REV, flush=True)
     with tempfile.TemporaryDirectory(prefix='quality-', dir=ROOT / '.work') as path:
         run(Path(path), args)
 
