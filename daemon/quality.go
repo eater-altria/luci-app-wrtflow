@@ -113,10 +113,20 @@ type qualityHistory struct {
 	Changes   []qualityChange `json:"changes"`
 	Speeds    []qualitySpeed  `json:"speeds"`
 }
+
+// Allow a netifd refresh plus scheduling slack after a VLAN disappears.
+// Unknown observations never renew the original timestamp.
+const qualityTransitionTTL = 60
+
+type qualityWANBaseline struct {
+	WANState
+	at int64
+}
+
 type qualityState struct {
 	sync.Mutex
 	qualityHistory
-	prev                        map[string]WANState
+	prev                        map[string]qualityWANBaseline
 	at                          int64
 	wan                         string
 	cfg                         qualityConfig
@@ -220,10 +230,6 @@ func (q *qualityState) restore(raw json.RawMessage) error {
 	}
 	last := h.LastSpeed
 	for i, s := range h.Speeds {
-		if s.DownBytes < qualityMinDownload {
-			h.Speeds[i].Down = nil
-			h.Speeds[i].OK = false
-		}
 		if s.At <= 0 || s.DownBytes < 0 || s.UpBytes < 0 || s.DownBytes > qualityLimit || s.UpBytes > qualityLimit {
 			return errInvalid
 		}
@@ -232,6 +238,14 @@ func (q *qualityState) restore(raw json.RawMessage) error {
 				return errInvalid
 			}
 		}
+		if s.DownBytes < qualityMinDownload || s.Down != nil && *s.Down == 0 {
+			s.Down = nil
+		}
+		if s.UpBytes != qualityLimit || s.Up != nil && *s.Up == 0 {
+			s.Up = nil
+		}
+		s.OK = s.OK && s.Down != nil && s.Up != nil
+		h.Speeds[i] = s
 		last = max(last, s.At)
 	}
 	q.Lock()
@@ -303,7 +317,7 @@ func (q *qualityState) sample(r *Runtime, s Sample) {
 			q.Spans = qualityTail(q.Spans, qualitySpan{q.at, now, down, down && n > 0 && q.Spans[n-1].End == q.at}, 4096)
 		}
 	}
-	next := map[string]WANState{}
+	next := map[string]qualityWANBaseline{}
 	unknown := len(s.Telemetry.WANs) == 0
 	up := false
 	for i, w := range s.Telemetry.WANs {
@@ -311,13 +325,22 @@ func (q *qualityState) sample(r *Runtime, s Sample) {
 			unknown = true
 			break
 		}
-		if !w.Known || !validNetwork.MatchString(w.Name) {
+		if !validNetwork.MatchString(w.Name) {
 			unknown = true
 			continue
 		}
-		up = up || w.Up
 		old, ok := q.prev[w.Name]
-		ok = ok && continuous
+		ok = ok && continuous && (old.at == q.at || now-old.at <= qualityTransitionTTL)
+		if !w.Known {
+			unknown = true
+			if ok && now-old.at <= qualityTransitionTTL {
+				// Preserve only the transition evidence. An old uptime must
+				// not turn an unknown -> up observation into another redial.
+				next[w.Name] = qualityWANBaseline{WANState: WANState{Up: old.Up}, at: old.at}
+			}
+			continue
+		}
+		up = up || w.Up
 		emit := func(k, a string) {
 			q.Changes = qualityTail(q.Changes, qualityChange{now, w.Name, k, a}, 512)
 			level := "info"
@@ -368,7 +391,7 @@ func (q *qualityState) sample(r *Runtime, s Sample) {
 				emit("wan.ip", *p)
 			}
 		}
-		next[w.Name] = w
+		next[w.Name] = qualityWANBaseline{WANState: w, at: now}
 	}
 	q.prev = next
 	q.at = now
@@ -413,7 +436,9 @@ func (q *qualityState) read(ctx context.Context, r *Runtime, op string, raw json
 	if err != nil {
 		return nil, errInvalid
 	}
-	q.Lock()
+	if err := queryLock(ctx, q); err != nil {
+		return nil, err
+	}
 	days := []qualityDay{}
 	changes := []qualityChange{}
 	speeds := []qualitySpeed{}

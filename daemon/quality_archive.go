@@ -161,7 +161,8 @@ func qualityArchive(points []qualityPoint, from, to int64) ([]qualityBin, []qual
 		if p.Micros >= 0 {
 			b.success++
 			b.sum += p.Micros
-			if ok && prev.Micros >= 0 {
+			// Keep the prior state for events, but only pair RTTs inside this bucket.
+			if ok && prev.At >= start && prev.Micros >= 0 {
 				b.pairs++
 				b.diff += max(p.Micros, prev.Micros) - min(p.Micros, prev.Micros)
 			}
