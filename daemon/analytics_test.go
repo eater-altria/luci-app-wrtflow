@@ -36,6 +36,9 @@ func TestAnalyticsCoverage(t *testing.T) {
 	q := analyticsArgs{analyticsRange: analyticsRange{a, a + 22*quarter}, Zone: "UTC", BillDay: 1, Keys: []string{"d:a", "i:x"}, Compare: &analyticsRange{a - 100, a}}
 	p := analyticsFixture(t, r, q)
 	c := p.Current
+	if c.Measured != nil || p.Lines[0].Measured != nil {
+		t.Fatal("legacy data has no measured peak")
+	}
 	if c.Windows != 21 || c.P95.Down != 21 || c.P95.Total != 22 || c.Peak.Total != 23 || c.Covered != 19799 || c.Util["down"] <= 0 || len(c.Util) != 1 || p.Previous.Amount != nil {
 		t.Fatal(c)
 	}
@@ -169,5 +172,59 @@ func TestAnalyticsEvidenceAndGap(t *testing.T) {
 	p := analyticsFixture(t, r, analyticsArgs{analyticsRange: analyticsRange{100, 115}, Zone: "UTC", BillDay: 1})
 	if len(p.Devices) != 1 || p.Devices[0].Key != "d:main" || p.Devices[0].Live != nil || p.Devices[0].Covered != 10 {
 		t.Fatal(p.Devices)
+	}
+}
+
+func TestAnalyticsSavedPeak(t *testing.T) {
+	const a = int64(1711929600)
+	h := newHistory(7)
+	if _, ok := any(h).(analyticsPeakIndex); !ok {
+		t.Skip("storage peak index unavailable")
+	}
+	for i := int64(0); i < 2; i++ {
+		x := a + i*5
+		if !h.add(Frame{x, x + 5, true, []Value{{"wan", Bytes{uint64(500 - i*500), uint64(i * 250)}}, {"d:a", Bytes{uint64(400 - i*400), 0}}, {"d:b", Bytes{uint64(i * 300), 0}}, {"i:x", Bytes{uint64(i * 50), 0}}}}) {
+			t.Fatal("add")
+		}
+	}
+	r := newRuntime(func() *History { return h }, nil)
+	r.SetDevices([]DeviceInfo{{Key: "d:a", Members: []string{"d:a", "d:b"}}})
+	q := analyticsArgs{analyticsRange: analyticsRange{a, a + 10}, Compare: &analyticsRange{a + 5, a + 10}, Keys: []string{"d:a", "i:x"}, Zone: "UTC", BillDay: 1}
+	for _, rolled := range []bool{false, true} {
+		if rolled {
+			h.age(a + 2*hour)
+		}
+		raw, _ := json.Marshal(analyticsFixture(t, r, q))
+		var report struct {
+			Current, Previous struct {
+				Measured struct {
+					Down, Up     float64
+					DownAt, UpAt int64
+				}
+			}
+			Lines []struct {
+				Measured *struct{ Down float64 }
+				Peak     *analyticsTriple
+				Merged   bool
+			}
+		}
+		if err := json.Unmarshal(raw, &report); err != nil {
+			t.Fatal(err)
+		}
+		m := report.Current.Measured
+		if m.Down != 100 || m.Up != 50 || m.DownAt != a || m.UpAt != a+5 || report.Previous.Measured.UpAt != a+5 || report.Previous.Measured.DownAt == a {
+			t.Errorf("rolled %v: %+v", rolled, m)
+		}
+		row := report.Lines[1]
+		want := 80.
+		if rolled {
+			want = 70
+		}
+		if !row.Merged || row.Measured != nil || row.Peak == nil || row.Peak.Total != want {
+			t.Errorf("merged %+v want %v", row, want)
+		}
+		if m := report.Lines[2].Measured; m == nil || m.Down != 10 {
+			t.Errorf("interface %+v", m)
+		}
 	}
 }
