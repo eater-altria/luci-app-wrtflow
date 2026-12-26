@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"os"
@@ -76,4 +77,72 @@ func TestRebootEvidence(t *testing.T) {
 	}
 	run(first, false)
 	run(second, true)
+}
+
+func TestRestartBeforeListenerKeepsOneKernelEvent(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "test-id")
+	start := func(identity string) *Runtime {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(identity+"\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		r := isolatedRuntime()
+		r.state = &stateStore{dir: dir}
+		r.state.load(r)
+		r.seq += 65536
+		recordBoot(r, path)
+		return r
+	}
+	const a = "62716b04-bf52-4983-9332-02456fb81c18"
+	const b = "bd3248fa-92fa-410f-91c4-88ac36e298ff"
+	first := start(a)
+	first.Emit("system.start", "", "start", "info")
+	if err := first.state.save(first, ""); err != nil {
+		t.Fatal(err)
+	}
+	interrupted := start(b)
+	// Loss of the process before bindSocket, without its final checkpoint.
+	for _, r := range []*Runtime{interrupted, start(b), start(b)} {
+		if got := r.Events(); len(got) != 2 || got[0].Kind != "system.start" || got[1].Kind != "system.reboot" {
+			t.Errorf("kernel reboot was lost or repeated after an interrupted start: %#v", got)
+		}
+	}
+}
+
+func TestRebootJournalSurvivesEitherInterruption(t *testing.T) {
+	const id = "bc7adc07-fa02-4823-b48c-64f84e02e86c"
+	for _, eventSaved := range []bool{false, true} {
+		dir := t.TempDir()
+		path := filepath.Join(dir, "boot-id")
+		if err := os.WriteFile(path, []byte(id), 0600); err != nil {
+			t.Fatal(err)
+		}
+		r := isolatedRuntime()
+		r.state = &stateStore{dir: dir}
+		r.Emit("system.reboot", "", "earlier reboot", "info")
+		digest := sha256.Sum256([]byte(id))
+		p := pendingReboot{Digest: digest[:], After: r.seq}
+		if err := r.state.write("boot", p); err != nil {
+			t.Fatal(err)
+		}
+		if eventSaved {
+			r.Emit("system.reboot", "", "new reboot", "info")
+		}
+		if err := r.state.save(r, ""); err != nil {
+			t.Fatal(err)
+		}
+		for i := 0; i < 3; i++ {
+			retry := isolatedRuntime()
+			retry.state = &stateStore{dir: dir}
+			retry.state.load(retry)
+			retry.seq += 65536
+			recordBoot(retry, path)
+			events := retry.Events()
+			if len(events) != 2 || events[1].Kind != "system.reboot" || events[1].ID <= p.After ||
+				eventSaved && events[1].Message != "new reboot" {
+				t.Fatalf("saved=%v restart=%d events=%+v", eventSaved, i, events)
+			}
+		}
+	}
 }

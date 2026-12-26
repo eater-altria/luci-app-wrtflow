@@ -24,6 +24,32 @@ func clockEvidence(state, status int, err error) string {
 
 var bootPattern = regexp.MustCompile("^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 
+// Only a change of kernel boot needs a journal. An interrupted startup
+// may have installed either the journal alone, or both it and the events.
+// The cursor recorded before publication distinguishes the two cases.
+type pendingReboot struct {
+	Digest []byte `json:"digest"`
+	After  uint64 `json:"after"`
+}
+
+func (p pendingReboot) finish(r *Runtime) error {
+	ss := r.state
+	if err := saveRebootEvent(r, p.After); err != nil {
+		return err
+	}
+	return ss.write("boot", p.Digest)
+}
+
+func saveRebootEvent(r *Runtime, after uint64) error {
+	for _, e := range r.Events() {
+		if e.Kind == "system.reboot" && e.ID > after {
+			return nil
+		}
+	}
+	r.Emit("system.reboot", "", "检测到路由器重启", "info")
+	return r.state.write("events", r.Events())
+}
+
 // This runs only at startup. A changed boot identity is evidence that the
 // kernel restarted. An absent or unreadable receipt cannot establish it.
 func recordBoot(r *Runtime, path string) {
@@ -47,14 +73,30 @@ func recordBoot(r *Runtime, path string) {
 	raw, err := ss.read("boot")
 	var old []byte
 	known := err == nil && json.Unmarshal(raw, &old) == nil && len(old) == len(digest)
+	warn := func() {
+		r.Emit("system.storage", "boot", "无法保存系统启动记录，重启标记暂不可用", "warning")
+	}
+	if !known && err == nil {
+		var p pendingReboot
+		if decodeArgs(raw, &p) == nil && len(p.Digest) == len(digest) && p.After < 1<<53 {
+			if err := p.finish(r); err != nil {
+				warn()
+				return
+			}
+			old, known = p.Digest, true
+		}
+	}
 	if known && [sha256.Size]byte(old) == digest {
 		return
 	}
-	if err := ss.write("boot", digest[:]); err != nil {
-		r.Emit("system.storage", "boot", "无法保存系统启动记录，重启标记暂不可用", "warning")
+	if !known {
+		if err := ss.write("boot", digest[:]); err != nil {
+			warn()
+		}
 		return
 	}
-	if known {
-		r.Emit("system.reboot", "", "检测到路由器重启", "info")
+	p := pendingReboot{Digest: digest[:], After: r.seq}
+	if ss.write("boot", p) != nil || p.finish(r) != nil {
+		warn()
 	}
 }
