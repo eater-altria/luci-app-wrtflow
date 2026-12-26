@@ -11,3 +11,21 @@ channels 最多 6 个，每个 kind 唯一，enabled 默认关闭。webhook 使�
 - 读 alerts.history 接受 {} 或 {key}，返回 {alerts:[{at,key,level,message,id,kind,suppressed,dropped?,eventId?}]}，队列满时 dropped 和 suppressed 均为 true。最新在前，最多 256 条。key 按原键精确过滤，支持 wan、d:地址、g:组名。合并和拆分不重写历史，查询各成员键后可直接汇总。
 - 读 alerts.status 接受 {}，返回 {active,states,failed,dropped,sent}，states 按 id 索引，包含 active、ack、mute、since、hits、last 以及可选的 sampleEnd（最近有效样本结束时间）和 opened（本次触发通知已入队）。发布 alerts.active、alerts.failed 和 alert.open、alert.recover。
 - 写 alerts.ack 接受 {id}，确认本次活动。alerts.mute 接受 {id,seconds}，最长七天，零取消。alerts.test 接受 {kind}，仅向指定已启用渠道排队测试，绕过静默。成功返回 {ok:true}。发送计数按渠道累计，重启恢复规则状态和历史，不恢复在途发送。
+
+## 历史计量与渠道扩展
+
+累计量和历史偏离通过 History.orderedTiers() 读取同一快照中的受保护帧和常规帧。保存失败后仍计算可查询的受保护帧，重试成功后不会重复计量。覆盖秒数只代表当前快照可查询的区间。
+
+新增 HTTPS 渠道可在独立的 daemon/alert_*.go 文件中注册。仅在包初始化阶段调用注册函数，重复名称、无效名称和空回调均返回 false。每份配置最多保留 6 个渠道。公共校验负责 HTTPS 地址、字段长度和掩码检查，扩展负责令牌格式与服务路径。下面的调用复用 Webhook 的 JSON 消息格式和有界传输。
+
+```go
+func init() {
+    if !registerAlertHTTPS("relay", func(c alertChannel) bool {
+        return c.Token == ""
+    }, alertHTTP) {
+        panic("invalid alert channel registration")
+    }
+}
+```
+
+自定义发送器接收 context.Context、alertChannel 和合并后的消息，返回发送是否成功、失败是否可重试。发送器须遵守上下文取消、限制响应体、不跟随重定向，并避免记录地址和凭据。队列、超时、重试和计数由公共工作线程管理。daemon/alert_plugin_test.go 演示独立注册、校验与离线投递。页面新增入口时，在 web/features/alerts.js 的 channels 和 fields 中声明名称与字段。旧页面保存时保留无法编辑的扩展渠道。

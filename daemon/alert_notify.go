@@ -31,6 +31,20 @@ type alertChannel struct {
 type alertSender func(context.Context, alertChannel, string) (bool, bool)
 
 var alertSenders = map[string]alertSender{"webhook": alertHTTP, "bark": alertHTTP, "telegram": alertHTTP, "ha": alertHTTP, "gotify": alertHTTP, "smtp": alertSMTP}
+
+// Registration is restricted to package initialization. After startup these
+// tables are read concurrently by config validation and notification workers.
+var alertExtensions = map[string]func(alertChannel) bool{}
+
+func registerAlertHTTPS(kind string, validate func(alertChannel) bool, send alertSender) bool {
+	if !alertID.MatchString(kind) || alertSenders[kind] != nil || validate == nil || send == nil {
+		return false
+	}
+	alertExtensions[kind] = validate
+	alertSenders[kind] = send
+	return true
+}
+
 var alertBot = regexp.MustCompile("^[0-9]+:[a-zA-Z0-9_-]+$")
 var alertChat = regexp.MustCompile("^(-?[0-9]+|@[a-zA-Z0-9_]+)$")
 
@@ -68,6 +82,9 @@ func (c alertChannel) valid() bool {
 	}
 	if c.URL != "" && u.Scheme != "https" {
 		return false
+	}
+	if validate := alertExtensions[c.Kind]; validate != nil {
+		return validate(c)
 	}
 	if c.Kind == "webhook" {
 		return c.Token == ""
