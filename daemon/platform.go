@@ -68,6 +68,7 @@ type Sample struct {
 }
 
 type DeviceInfo struct {
+	Icon     string   `json:"-"` // owner profile, projected only on logical dashboard rows
 	Key      string   `json:"key"`
 	Name     string   `json:"name"`
 	Group    string   `json:"group"`

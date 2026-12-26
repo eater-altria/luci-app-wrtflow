@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import {
   csv,
+  deviceIcon,
   esc,
   datesFor,
   quickDates,
@@ -28,6 +29,14 @@ test('sessions created before the upgrade can open settings without acquiring wr
   assert.deepEqual(acl['luci-app-wrtflow'].read.uci, ['wrtflow'])
   assert.equal(acl['luci-app-wrtflow'].write, undefined)
   assert.deepEqual(acl['luci-app-wrtflow-config'].write, { uci: ['wrtflow'] })
+})
+
+test('dashboard icons prefer the current profile and restrict references to local glyphs', () => {
+  const v = { name: 'Phone', role: 'device', icon: 'lightbulb' }
+  assert.equal(deviceIcon(v), 'lightbulb')
+  assert.equal(deviceIcon({ ...v, role: 'wan' }), 'globe')
+  for (const icon of ['unknown', 'constructor', '#other', '" onload="x', ['tv'], null])
+    assert.equal(deviceIcon({ ...v, icon }), 'smartphone')
 })
 
 test('relay summary links settings and separates active and skipped entries', () => {

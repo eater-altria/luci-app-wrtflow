@@ -88,6 +88,7 @@ test('privacy omits identifiers, relays and future fields in JSON while keeping 
         ip: 'secret',
         up: 3,
         down: 4,
+        icon: 'server',
         meta: 'secret'
       }
     ],
@@ -96,6 +97,8 @@ test('privacy omits identifiers, relays and future fields in JSON while keeping 
     total: { up: 3, down: 4 },
     series: []
   }
+  assert.equal(displayData({ privacy: true }, d).rows[0].icon, '')
+  assert.equal(displayData({ privacy: false }, d).rows[0].icon, 'server')
   const result = privateExport(displayData({ privacy: true }, d))
   assert.doesNotMatch(JSON.stringify(result), /secret/)
   assert.equal(result.rows[0].down, 4)

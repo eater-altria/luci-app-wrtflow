@@ -475,6 +475,10 @@ func (b *deviceBook) publish(r *Runtime) {
 		now = r.now().Unix()
 	}
 	for _, v := range b.views(now, false) {
+		v.Icon = v.Profile.Icon
+		if v.Icon == "" {
+			v.Icon = v.Profile.Kind
+		}
 		out = append(out, v.DeviceInfo)
 	}
 	r.setDevicesAt(out, b.prev)

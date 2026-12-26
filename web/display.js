@@ -28,7 +28,7 @@ export function displayData(s, data) {
   const rows = data.rows
     .filter((r) => r.role === 'device' || r.key.startsWith('i:'))
     .map((r) => {
-      if (s.privacy) return { ...r, name: maskedName(r), ip: '', ipv6: '', mac: '' }
+      if (s.privacy) return { ...r, name: maskedName(r), ip: '', ipv6: '', mac: '', icon: '' }
       const name = s.names?.get(r.key)
       return name ? { ...r, name: String(name) } : r
     })

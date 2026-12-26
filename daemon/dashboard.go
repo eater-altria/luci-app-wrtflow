@@ -73,10 +73,17 @@ func (r *Runtime) dashboard(ctx context.Context, q Query) (Result, error) {
 	clients, future, _ := r.deviceStatus(now)
 	idx := dashboardIndex{owner: map[string]string{}, first: map[string]int64{}, physical: history.entities}
 	h.entities = maps.Clone(h.entities)
+	var icons map[string]string
 	for _, d := range clients {
 		key := d.Key
 		if slices.Contains(d.Members, q.Target) {
 			key = q.Target
+		}
+		if d.Icon != "" {
+			if icons == nil {
+				icons = make(map[string]string)
+			}
+			icons[key] = d.Icon
 		}
 		e := h.entities[key]
 		e.Key, e.Role, e.MAC = key, "device", strings.TrimPrefix(key, "d:")
@@ -107,6 +114,7 @@ func (r *Runtime) dashboard(ctx context.Context, q Query) (Result, error) {
 		if row.Role != "device" {
 			continue
 		}
+		row.Icon = icons[row.Key]
 		if row.Seen > now {
 			row.Seen = 0
 			row.Present = false

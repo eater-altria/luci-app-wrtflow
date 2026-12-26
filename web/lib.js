@@ -109,9 +109,14 @@ export function quickDates(range, now, first) {
       return [now - 86400, now]
   }
 }
+const deviceIcons = new Set([
+  'smartphone', 'tablet', 'monitor', 'laptop', 'router', 'tv', 'server',
+  'cctv', 'speaker', 'box', 'watch', 'printer', 'lightbulb', 'gamepad-2'
+])
 export function deviceIcon(e) {
   if (e.role !== 'device')
     return { wan: 'globe', lan: 'network', other: 'ethernet-port' }[e.role] || 'cable'
+  if (deviceIcons.has(e.icon)) return e.icon
   const name = e.name || ''
   for (const [re, code] of [
     [/phone|android|galaxy|pixel|redmi|手机/i, 'smartphone'],

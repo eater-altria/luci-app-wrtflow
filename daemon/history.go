@@ -576,6 +576,7 @@ type Query struct {
 type Row struct {
 	Entity
 	Bytes
+	Icon           string  `json:"icon,omitempty"`
 	Recent         Bytes   `json:"recent"`
 	CurrentSeconds float64 `json:"currentSeconds"`
 }
