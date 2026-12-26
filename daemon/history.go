@@ -501,9 +501,16 @@ func (h *History) queryContext(ctx context.Context, q Query, status Status, now 
 	r := Result{Query: q, Status: status, Now: now, First: h.first(), Last: last, Resolution: sampleSeconds, Rows: []Row{}}
 	r.MemoryLimit = h.limited
 	rows := make(map[string]*Row, len(h.entities))
+	var undiscovered map[string]bool
 	for k, e := range h.entities {
 		if k != "wan" {
 			rows[k] = &Row{Entity: e}
+			if idx != nil && idx.first[k] >= q.To && k != q.Target {
+				if undiscovered == nil {
+					undiscovered = make(map[string]bool)
+				}
+				undiscovered[k] = true
+			}
 		}
 	}
 	// Do not manufacture zeros before installation, or inflate speeds across
@@ -531,6 +538,7 @@ func (h *History) queryContext(ctx context.Context, q Query, status Status, now 
 		a = z
 	}
 	clients := q.Target == "devices" || strings.HasPrefix(q.Target, "d:")
+	point := 0
 	h.visit(q.From, q.To, func(f Frame) {
 		if ctx.Err() != nil {
 			return
@@ -540,6 +548,9 @@ func (h *History) queryContext(ctx context.Context, q Query, status Status, now 
 			visible = false
 		}
 		a, z := max(q.From, f.Start), min(q.To, f.End)
+		for r.Series[point][1] <= a {
+			point++
+		}
 		if f.Clients {
 			r.ClientSeconds += z - a
 		}
@@ -571,6 +582,11 @@ func (h *History) queryContext(ctx context.Context, q Query, status Status, now 
 			// device breakdown, graph and CSV always agree exactly.
 			clipped := v.part(a-f.Start, z-f.Start, f.End-f.Start)
 			if row := rows[v.Key]; row != nil {
+				// First discovery uses the end of a sample. A counter in an
+				// earlier frame is stronger evidence than that timestamp.
+				if len(undiscovered) != 0 {
+					delete(undiscovered, v.Key)
+				}
 				row.add(clipped)
 				if recent {
 					row.Recent.add(v.Bytes)
@@ -581,6 +597,19 @@ func (h *History) queryContext(ctx context.Context, q Query, status Status, now 
 				selected.add(clipped)
 				selectedRecent.add(v.Bytes)
 				visible = true
+				// Most frames fit entirely in one point. For frames that span
+				// a boundary, slice the original integers independently for
+				// every member, never a rounded or merged subtotal.
+				if r.Series[point][1] < z {
+					for i, at := point, a; at < z; i++ {
+						p := &r.Series[i]
+						end := min(z, p[1])
+						part := v.part(at-f.Start, end-f.Start, f.End-f.Start)
+						p[2] += int64(part.Down)
+						p[3] += int64(part.Up)
+						at = end
+					}
+				}
 			}
 		}
 		if !visible {
@@ -591,14 +620,16 @@ func (h *History) queryContext(ctx context.Context, q Query, status Status, now 
 			r.CurrentSeconds = elapsed
 		}
 		r.Covered += z - a
-		begin := a
-		for a < z {
-			p := &r.Series[sort.Search(len(r.Series), func(i int) bool { return r.Series[i][1] > a })]
+		r.Total.add(selected)
+		if p := &r.Series[point]; p[1] >= z {
+			p[2] += int64(selected.Down)
+			p[3] += int64(selected.Up)
+			p[4] += z - a
+			return
+		}
+		for i := point; a < z; i++ {
+			p := &r.Series[i]
 			end := min(z, p[1])
-			b := selected.part(a-begin, end-begin, z-begin)
-			r.Total.add(b)
-			p[2] += int64(b.Down)
-			p[3] += int64(b.Up)
 			p[4] += end - a
 			a = end
 		}
@@ -607,6 +638,9 @@ func (h *History) queryContext(ctx context.Context, q Query, status Status, now 
 		return Result{}, err
 	}
 	for _, row := range rows {
+		if undiscovered[row.Key] {
+			continue
+		}
 		if row.Present || row.Up+row.Down > 0 || row.Key == q.Target || (row.Seen >= q.From && row.Seen <= q.To) {
 			r.Rows = append(r.Rows, *row)
 		}
