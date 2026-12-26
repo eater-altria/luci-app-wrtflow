@@ -25,7 +25,7 @@ func (b *deviceBook) read(ctx context.Context, r *Runtime, op string, raw json.R
 		}
 		b.Lock()
 		defer b.Unlock()
-		return map[string]any{"devices": b.views(now), "full": len(b.records) >= 256}, nil
+		return map[string]any{"devices": b.views(now, true), "full": len(b.records) >= deviceCapacity}, nil
 	}
 	if op != "detail" {
 		return nil, errMethod
@@ -34,7 +34,7 @@ func (b *deviceBook) read(ctx context.Context, r *Runtime, op string, raw json.R
 		Key, Zone string
 		From, To  int64
 	}
-	if decodeArgs(raw, &a) != nil || !deviceKey(a.Key) || a.From <= 0 || a.To <= a.From || a.To-a.From > 93*day || a.Zone == "" || len(a.Zone) > 64 {
+	if decodeArgs(raw, &a) != nil || !deviceKey(a.Key) || a.From <= 0 || a.To > 253402300799 || a.To <= a.From || a.To-a.From > 93*day || a.Zone == "" || len(a.Zone) > 64 {
 		return nil, errInvalid
 	}
 	zone, e := time.LoadLocation(a.Zone)
@@ -48,7 +48,7 @@ func (b *deviceBook) read(ctx context.Context, r *Runtime, op string, raw json.R
 	if b.hints.connections && now-b.hints.at <= 45 {
 		connections = []string{}
 	}
-	for _, x := range b.views(now) {
+	for _, x := range b.views(now, true) {
 		for _, k := range x.Members {
 			owners[k] = x.Key
 		}
@@ -103,13 +103,17 @@ func (b *deviceBook) read(ctx context.Context, r *Runtime, op string, raw json.R
 				}
 			}
 		}
-		if f.End == h.last() && now-f.End <= 15 && n <= 15 {
+		if f.End == h.last() && now >= f.End && now-f.End <= 15 && n <= 15 {
 			periods["current"] = &devicePeriod{Bytes: sum, Seconds: n}
 		}
 		for k, start := range starts {
 			x, z := max(f.Start, start), min(now, f.End)
 			if x < z {
 				periods[k].Seconds += z - x
+				if x == f.Start && z == f.End {
+					periods[k].add(sum)
+					continue
+				}
 				for _, val := range f.Values {
 					if owners[val.Key] == v.Key {
 						periods[k].add(val.part(x-f.Start, z-f.Start, n))

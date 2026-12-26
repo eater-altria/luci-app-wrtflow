@@ -13,6 +13,8 @@ import (
 
 func init() { register("devices", newDeviceModule) }
 
+const deviceCapacity = 512
+
 type deviceProfile struct {
 	Name     string   `json:"name"`
 	Group    string   `json:"group"`
@@ -93,7 +95,6 @@ func deviceValid(p deviceProfile) bool {
 }
 func (b *deviceBook) snapshot() any {
 	b.Lock()
-	defer b.Unlock()
 	out := map[string]deviceRecord{}
 	for k, d := range b.records {
 		v := *d
@@ -101,11 +102,26 @@ func (b *deviceBook) snapshot() any {
 		v.Addresses = slices.Clone(d.Addresses)
 		out[k] = v
 	}
+	b.Unlock()
+	// Trim only the copy. Even full profiles fit with four addresses and eight transitions.
+	if len(out) > 384 {
+		for _, limit := range []int{12, 8, 4} {
+			raw, _ := json.Marshal(out)
+			if len(raw) <= 1<<20 {
+				break
+			}
+			for k, d := range out {
+				d.Clock.Timeline = d.Clock.Timeline[max(0, len(d.Clock.Timeline)-limit):]
+				d.Addresses = d.Addresses[max(0, len(d.Addresses)-limit/2):]
+				out[k] = d
+			}
+		}
+	}
 	return out
 }
 func (b *deviceBook) restore(raw json.RawMessage) error {
 	var m map[string]*deviceRecord
-	if len(raw) > 1<<20 || decodeArgs(raw, &m) != nil || len(m) > 256 {
+	if len(raw) > 1<<20 || decodeArgs(raw, &m) != nil || len(m) > deviceCapacity {
 		return errInvalid
 	}
 	counts := map[string]int{}
@@ -146,8 +162,27 @@ func deviceVendor(k string) string {
 	if strings.ContainsRune("26ae", rune(k[3])) {
 		return "私有地址"
 	}
-	return map[string]string{"00:1b:63": "Apple", "00:03:93": "Apple", "f0:18:98": "Apple", "b8:27:eb": "Raspberry Pi", "dc:a6:32": "Raspberry Pi", "e4:5f:01": "Raspberry Pi", "00:11:32": "Synology", "00:0c:29": "VMware", "00:50:56": "VMware", "00:1a:11": "Google", "50:c7:bf": "TP-Link", "00:1d:0f": "TP-Link", "18:fe:34": "Espressif", "24:0a:c4": "Espressif", "00:16:3e": "Xen", "64:09:80": "Xiaomi", "00:17:88": "Philips"}[k[2:10]]
+	return deviceVendors[k[2:10]]
 }
+
+var deviceVendors = map[string]string{"00:1b:63": "Apple",
+	"00:03:93": "Apple",
+	"f0:18:98": "Apple",
+	"b8:27:eb": "Raspberry Pi",
+	"dc:a6:32": "Raspberry Pi",
+	"e4:5f:01": "Raspberry Pi",
+	"00:11:32": "Synology",
+	"00:0c:29": "VMware",
+	"00:50:56": "VMware",
+	"00:1a:11": "Google",
+	"50:c7:bf": "TP-Link",
+	"00:1d:0f": "TP-Link",
+	"18:fe:34": "Espressif",
+	"24:0a:c4": "Espressif",
+	"00:16:3e": "Xen",
+	"64:09:80": "Xiaomi",
+	"00:17:88": "Philips"}
+
 func (b *deviceBook) groups() map[string][]string {
 	g := map[string][]string{}
 	for k, d := range b.records {
@@ -165,18 +200,23 @@ func (b *deviceBook) groups() map[string][]string {
 	}
 	return g
 }
-func (b *deviceBook) views(now int64) []deviceView {
+func (b *deviceBook) views(now int64, rich bool) []deviceView {
 	rows := []deviceView{}
 	for k, m := range b.groups() {
 		d := b.records[k]
 		p := d.Profile
-		v := deviceView{DeviceInfo: DeviceInfo{Key: k, Name: p.Name, Group: p.Group, Archived: p.Archived, Members: m, First: d.First, State: d.state}, Profile: p, Vendor: deviceVendor(k), deviceClock: d.Clock}
-		v.Timeline = slices.Clone(v.Timeline)
+		v := deviceView{DeviceInfo: DeviceInfo{Key: k, Name: p.Name, Group: p.Group, Archived: p.Archived, Members: m, First: d.First, State: d.state}, Profile: p, deviceClock: d.Clock}
+		if rich {
+			v.Vendor = deviceVendor(k)
+			v.Timeline = slices.Clone(v.Timeline)
+		}
 		for _, key := range m {
 			x := b.records[key]
 			v.First = min(v.First, x.First)
 			v.Last = max(v.Last, x.Last)
-			v.Addresses = append(v.Addresses, x.Addresses...)
+			if rich {
+				v.Addresses = append(v.Addresses, x.Addresses...)
+			}
 			if v.Name == "" {
 				v.Name = x.Host
 			}
@@ -192,7 +232,7 @@ func (b *deviceBook) views(now int64) []deviceView {
 }
 func (b *deviceBook) publish(r *Runtime) {
 	out := []DeviceInfo{}
-	for _, v := range b.views(b.prev) {
+	for _, v := range b.views(b.prev, false) {
 		out = append(out, v.DeviceInfo)
 	}
 	r.SetDevices(out)

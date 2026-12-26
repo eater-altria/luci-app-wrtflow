@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -23,12 +24,12 @@ func deviceTick(now int64, values ...Value) Sample {
 }
 func TestDeviceSignals(t *testing.T) {
 	r, b, _ := deviceFixture()
-	b.hints = deviceSources(100, "br-lan", strings.NewReader("0 "+deviceA[2:]+" 192.168.1.2 pi *\n90 "+deviceB[2:]+" 192.168.1.3 old *"), strings.NewReader("fd00::1 dev br-lan lladdr "+deviceA[2:]+" STALE"), nil)
+	b.hints = deviceSources(100, []string{"br-lan", "br-guest"}, strings.NewReader("0 "+deviceA[2:]+" 192.168.1.2 pi *\n90 "+deviceB[2:]+" 192.168.1.3 old *"), strings.NewReader("fd00::1 dev br-guest lladdr "+deviceA[2:]+" STALE"), nil)
 	b.sample(r, deviceTick(100))
 	if len(r.Devices()) != 1 || r.Devices()[0].State != "unknown" || len(b.records[deviceA].Addresses) != 2 {
 		t.Fatal(r.Devices())
 	}
-	b.hints = deviceSources(105, "br-lan", nil, strings.NewReader("fd00::1 dev br-lan lladdr "+deviceA[2:]+" STALE"), strings.NewReader("ipv6 10 udp 17 115 src=fd00::1 dst=2001:db8::1 sport=2333 dport=53 [ASSURED]"))
+	b.hints = deviceSources(105, []string{"br-lan", "br-guest"}, nil, strings.NewReader("fd00::1 dev br-guest lladdr "+deviceA[2:]+" STALE"), strings.NewReader("ipv6 10 udp 17 115 src=fd00::1 dst=2001:db8::1 sport=2333 dport=53 [ASSURED]"))
 	b.sample(r, deviceTick(105))
 	b.sample(r, deviceTick(110))
 	d := b.records[deviceA]
@@ -98,7 +99,7 @@ func TestDeviceIdentity(t *testing.T) {
 func TestDeviceBudget(t *testing.T) {
 	r, b, _ := deviceFixture()
 	s := deviceTick(100)
-	for i := 0; i < 260; i++ {
+	for i := 0; i < 514; i++ {
 		s.Values = append(s.Values, Value{fmt.Sprintf("d:02:00:00:00:%02x:%02x", i/256, i%256), Bytes{1, 1}})
 	}
 	b.sample(r, s)
@@ -113,9 +114,61 @@ func TestDeviceBudget(t *testing.T) {
 			d.Clock.Timeline = append(d.Clock.Timeline, deviceTransition{1900000000, "unknown"})
 		}
 	}
+	first, second := s.Values[0].Key, s.Values[1].Key
+	b.records[second].Parent = first
+	b.records[second].Profile.Archived = true
+	before := b.records
 	raw, _ := json.Marshal(b.snapshot())
 	t.Log(len(raw))
-	if len(b.records) != 256 || len(raw) > 1<<20 || b.restore(raw) != nil {
+	if len(b.records) != deviceCapacity || len(raw) > 1<<20 || b.restore(raw) != nil {
 		t.Fatal(len(raw))
+	}
+	for k, d := range before {
+		x := b.records[k]
+		if x == nil || !reflect.DeepEqual(x.Profile, d.Profile) || x.Parent != d.Parent || len(d.Clock.Timeline) != 16 || len(x.Clock.Timeline) >= 16 {
+			t.Fatal(k)
+		}
+	}
+}
+
+func TestDeviceFiveHundred(t *testing.T) {
+	r, b, _ := deviceFixture()
+	s := deviceTick(1900000000)
+	for i := 0; i < 500; i++ {
+		s.Values = append(s.Values, Value{fmt.Sprintf("d:02:00:00:00:%02x:%02x", i/256, i%256), Bytes{1, 2}})
+	}
+	b.sample(r, s)
+	s.End += 5
+	s.Start += 5
+	b.sample(r, s)
+	if len(r.Devices()) != 500 {
+		t.Fatal(len(r.Devices()))
+	}
+	for _, d := range r.Devices() {
+		if d.State != "online" || b.records[d.Key].Clock.Online != 5 {
+			t.Fatal(d)
+		}
+	}
+	first, second := s.Values[0].Key, s.Values[1].Key
+	raw, _ := json.Marshal(map[string]any{"keys": []string{first, second}})
+	if _, e := b.write(context.Background(), r, "merge", raw); e != nil {
+		t.Fatal(e)
+	}
+	for k, d := range b.records {
+		d.Profile = deviceProfile{Name: k, Group: "family", Note: strings.Repeat("n", 160), Pinned: true, Archived: k == second, Tags: []string{"home"}}
+	}
+	raw, _ = json.Marshal(b.snapshot())
+	restored := new(deviceBook)
+	if restored.restore(raw) != nil || len(restored.records) != 500 || len(restored.groups()) != 499 || restored.records[second].Parent != first {
+		t.Fatal("membership")
+	}
+	for k, v := range restored.records {
+		if v.Profile.Name != k || !v.Profile.Pinned || v.Profile.Archived != (k == second) || v.Clock.Online != 5 {
+			t.Fatal(k)
+		}
+	}
+	restored.sample(r, s)
+	if len(r.Devices()) != 499 || restored.records[first].state != "online" {
+		t.Fatal("resume")
 	}
 }

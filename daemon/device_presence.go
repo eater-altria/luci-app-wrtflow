@@ -35,7 +35,7 @@ func deviceLines(in io.Reader, fn func([]string)) {
 		fn(strings.Fields(s.Text()))
 	}
 }
-func deviceSources(now int64, lan string, leases, neighbors, flows io.Reader) deviceHintsCache {
+func deviceSources(now int64, lans []string, leases, neighbors, flows io.Reader) deviceHintsCache {
 	c := deviceHintsCache{now, map[string]*deviceHint{}, flows != nil}
 	owners := map[string]string{}
 	add := func(mac, ip, host string, strong bool) {
@@ -45,7 +45,7 @@ func deviceSources(now int64, lan string, leases, neighbors, flows io.Reader) de
 		}
 		h := c.hosts[k]
 		if h == nil {
-			if len(c.hosts) >= 512 {
+			if len(c.hosts) >= deviceCapacity {
 				return
 			}
 			h = &deviceHint{}
@@ -73,7 +73,7 @@ func deviceSources(now int64, lan string, leases, neighbors, flows io.Reader) de
 		}
 	})
 	deviceLines(neighbors, func(f []string) {
-		if len(f) >= 6 && f[1] == "dev" && f[2] == lan && f[3] == "lladdr" && !slices.Contains(f, "FAILED") {
+		if len(f) >= 6 && f[1] == "dev" && slices.Contains(lans, f[2]) && f[3] == "lladdr" && !slices.Contains(f, "FAILED") {
 			add(f[4], f[0], "", slices.Contains(f, "REACHABLE"))
 		}
 	})
@@ -120,7 +120,7 @@ func deviceSources(now int64, lan string, leases, neighbors, flows io.Reader) de
 	})
 	return c
 }
-func deviceLocal(ctx context.Context, lan string) deviceHintsCache {
+func deviceLocal(ctx context.Context, lans []string) deviceHintsCache {
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	var neigh bytes.Buffer
@@ -143,7 +143,7 @@ func deviceLocal(ctx context.Context, lan string) deviceHintsCache {
 		}
 		return bytes.NewReader(v)
 	}
-	return deviceSources(time.Now().Unix(), lan, open("/tmp/dhcp.leases"), &neigh, open("/proc/net/nf_conntrack"))
+	return deviceSources(time.Now().Unix(), lans, open("/tmp/dhcp.leases"), &neigh, open("/proc/net/nf_conntrack"))
 }
 func (b *deviceBook) run(ctx context.Context, r *Runtime) {
 	if r.history != nil {
@@ -158,8 +158,13 @@ func (b *deviceBook) run(ctx context.Context, r *Runtime) {
 	ticker := time.NewTicker(20 * time.Second)
 	defer ticker.Stop()
 	for {
-		if lan := r.Latest().LAN; lan != "" {
-			c := deviceLocal(ctx, lan)
+		sample := r.Latest()
+		lans := slices.Clone(sample.Telemetry.LANs)
+		if sample.LAN != "" && !slices.Contains(lans, sample.LAN) {
+			lans = append(lans, sample.LAN)
+		}
+		if len(lans) > 0 {
+			c := deviceLocal(ctx, lans)
 			b.Lock()
 			b.hints = c
 			b.Unlock()
@@ -205,7 +210,7 @@ func (b *deviceBook) sample(r *Runtime, s Sample) {
 	}
 	get := func(k string) *deviceRecord {
 		d := b.records[k]
-		if d == nil && len(b.records) < 256 && deviceKey(k) {
+		if d == nil && len(b.records) < deviceCapacity && deviceKey(k) {
 			d = &deviceRecord{First: now, Last: now, state: "unknown"}
 			b.records[k] = d
 			r.Emit("device.new", k, "发现新设备", "info")
@@ -307,7 +312,7 @@ func (b *deviceBook) seed(r *Runtime, h *History) {
 		}
 		d := b.records[k]
 		if d == nil {
-			if len(b.records) >= 256 {
+			if len(b.records) >= deviceCapacity {
 				continue
 			}
 			d = &deviceRecord{First: e.Seen, Last: e.Seen, state: "unknown"}
