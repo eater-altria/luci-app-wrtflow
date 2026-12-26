@@ -481,3 +481,22 @@ test('privacy revokes open export but keeps an already masked snapshot on clock 
   await b.uncheck('[data-option=privacy]')
   await p.waitForSelector('#download', { state: 'hidden' })
 })
+
+for (const scheme of ['light', 'dark'])
+  test('paused tabs close help on both privacy transitions in ' + scheme, async (t) => {
+    const { p, b } = await pausedTabs(t, scheme)
+    const showHelp = async (masked) => {
+      await p.click('.mobile-info')
+      await p.waitForFunction(() => document.querySelector('#help').innerText.includes('采样间隔 7 秒'))
+      const text = await p.innerText('#help')
+      assert.equal(text.includes('隐私模式已隐藏转发计量规则'), masked)
+      assert.equal(text.includes('private-backend'), !masked)
+    }
+    await showHelp(false)
+    for (const privacy of [true, false]) {
+      await b.setChecked('[data-option=privacy]', privacy)
+      await p.waitForSelector('#about', { state: 'hidden' })
+      assert.equal(await p.textContent('#help'), '')
+      await showHelp(privacy)
+    }
+  })

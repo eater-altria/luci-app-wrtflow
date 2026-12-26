@@ -1003,6 +1003,9 @@ function refreshDisplay(previousPrivacy = s.privacy) {
   applyDisplay(s)
   if (previousPrivacy !== s.privacy) {
     closeExport()
+    $('about').close()
+    helpSnapshot = null
+    $('help').replaceChildren()
     // Invalidate callbacks before cleanup, including callbacks from pending mounts.
     Object.assign(s, { page: {}, names: null, visible: null, pinned: null })
     host.dispose()
@@ -1015,11 +1018,6 @@ function refreshDisplay(previousPrivacy = s.privacy) {
     $('toast').hidden = true
     $('events').close()
     for (const id of ['event-list', 'toast']) $(id).replaceChildren()
-    if (!previousPrivacy) {
-      $('about').close()
-      helpSnapshot = null
-      $('help').replaceChildren()
-    }
     // Hidden plots have zero width, so a resize-based redraw cannot clear them.
     renderChart(null, s)
     if (s.external) {
