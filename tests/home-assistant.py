@@ -226,6 +226,7 @@ async def discovery(directory, broker_port, control, password):
                 while read().get("loss_percent") != "75":
                     await asyncio.sleep(.1)
             await verify(dict(INITIAL, wan_down="on", loss_percent="75"))
+            await control("receipt")
             await control("clear")
             await removed(scheduled, ids.pop())
             print("PASS scheduled publish, periodic update and persisted cleanup", flush=True)

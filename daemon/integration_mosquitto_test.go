@@ -40,6 +40,7 @@ func TestMosquittoDiscoveryFixture(t *testing.T) {
 	}
 	cfg.MQTT.Username, cfg.MQTT.Password = "publisher", scan.Text()
 	var scheduled bool
+	var firstPublish int64
 	for scan.Scan() {
 		line := scan.Text()
 		switch line {
@@ -60,21 +61,25 @@ func TestMosquittoDiscoveryFixture(t *testing.T) {
 			}()
 			defer func() { cancel(); <-done }()
 			scheduled = true
-			waitFixtureManifest(t, r, cfg, 11)
+			firstPublish = waitFixtureManifest(t, r, cfg, 11, 0)
 			fmt.Println("ok", line)
 			continue
-		case "next", "clear":
+		case "next", "receipt", "clear":
 			if !scheduled {
 				t.Fatal("scheduler not running")
 			}
 			if line == "next" {
 				// No Apply or direct publish. Only the production ticker can deliver this.
 				r.SetSignals("quality", map[string]float64{"wanDown": 1, "lossPct": 75})
+			} else if line == "receipt" {
+				// HA has already observed the new values. The publisher must
+				// also have recorded a distinct successful attempt.
+				waitFixtureManifest(t, r, cfg, 11, firstPublish)
 			} else {
 				cfg.MQTT.Cleanup = true
 				cfg.Metrics = []string{"traffic"}
 				scheduleFixture(t, r, cfg)
-				waitFixtureManifest(t, r, cfg, 0)
+				waitFixtureManifest(t, r, cfg, 0, 0)
 			}
 			fmt.Println("ok", line)
 			continue
@@ -139,7 +144,7 @@ func scheduleFixture(t *testing.T, r *Runtime, cfg intConfig) {
 	mod.Apply(r, value)
 }
 
-func waitFixtureManifest(t *testing.T, r *Runtime, cfg intConfig, want int) {
+func waitFixtureManifest(t *testing.T, r *Runtime, cfg intConfig, want int, after int64) int64 {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
@@ -152,7 +157,7 @@ func waitFixtureManifest(t *testing.T, r *Runtime, cfg intConfig, want int) {
 		if err := r.Read(ctx, "integrations.summary", nil, &summary); err != nil {
 			t.Fatal(err)
 		}
-		if attempt, ok := summary.Status["mqtt"]; ok {
+		if attempt, ok := summary.Status["mqtt"]; ok && attempt.At > after {
 			if !attempt.OK || summary.Cleaned != cfg.MQTT.Cleanup || summary.CleanupPartial || summary.ScopeTopics != want {
 				t.Fatal("unexpected scheduled publish status")
 			}
@@ -162,9 +167,10 @@ func waitFixtureManifest(t *testing.T, r *Runtime, cfg intConfig, want int) {
 				!saved.valid() || len(saved.Topics) != want || saved.Pending != want {
 				t.Fatal("unexpected persisted discovery manifest")
 			}
-			return
+			return attempt.At
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
 	t.Fatal("scheduler timeout")
+	return 0
 }
