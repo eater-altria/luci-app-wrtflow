@@ -99,15 +99,26 @@ type analyticsSummary struct {
 	Util       map[string]float64 `json:"utilPct"`
 }
 type analyticsRow struct {
-	Key         string           `json:"key"`
-	Name        string           `json:"name"`
-	Amount      *analyticsTriple `json:"bytes"`
-	Covered     int64            `json:"covered"`
-	Live        *analyticsTriple `json:"live"`
-	Share       *float64         `json:"sharePct"`
-	sum, recent Bytes
-	group       *analyticsRow
+	Key                string           `json:"key"`
+	Name               string           `json:"name"`
+	Amount             *analyticsTriple `json:"bytes"`
+	Covered            int64            `json:"covered"`
+	Live               *analyticsTriple `json:"live"`
+	Share              *float64         `json:"sharePct"`
+	sum, recent        Bytes
+	group              *analyticsRow
+	first, evidenceEnd int64
 }
+
+// Before discovery only explicit counters establish coverage. Several
+// members of a logical device or group can occur in the same frame.
+func (row *analyticsRow) direct(a, z int64) {
+	if row.evidenceEnd != z {
+		row.Covered += max(int64(0), min(row.first, z)-a)
+		row.evidenceEnd = z
+	}
+}
+
 type analyticsLine struct {
 	Measured *analyticsMeasured `json:"measured"`
 	Peak     *analyticsTriple   `json:"peak"`
@@ -243,15 +254,12 @@ func (s *analyticsStats) finish(out *analyticsSummary, down, up float64) {
 	}
 }
 
-func analyticsRows(rows map[string]*analyticsRow, clients int64, live float64) []*analyticsRow {
+func analyticsRows(rows map[string]*analyticsRow, clients bool, live float64, liveEnd int64) []*analyticsRow {
 	out := make([]*analyticsRow, 0, len(rows))
 	var total float64
 	for _, row := range rows {
-		if clients >= 0 {
-			row.Covered = clients
-			if live > 0 {
-				row.Live = analyticsRate(row.recent, live)
-			}
+		if clients && live > 0 && (liveEnd > row.first || row.evidenceEnd == liveEnd) {
+			row.Live = analyticsRate(row.recent, live)
 		}
 		if row.Covered > 0 {
 			row.Amount = analyticsRate(row.sum, 1)
@@ -259,8 +267,11 @@ func analyticsRows(rows map[string]*analyticsRow, clients int64, live float64) [
 		}
 		out = append(out, row)
 	}
-	if clients >= 0 && total > 0 {
+	if clients && total > 0 {
 		for _, r := range out {
+			if r.Amount == nil {
+				continue
+			}
 			pct := 100 * (r.Amount.Total / total)
 			r.Share = &pct
 		}
@@ -361,6 +372,7 @@ func analyticsRead(ctx context.Context, r *Runtime, op string, raw json.RawMessa
 	}
 
 	observed := map[string]bool{}
+	firstCounter := map[string]int64{}
 	selected := map[string]bool{}
 	for _, k := range q.Keys {
 		if selected[k] || k == "wan" {
@@ -403,6 +415,9 @@ func analyticsRead(ctx context.Context, r *Runtime, op string, raw json.RawMessa
 							p.Step = max(p.Step, span)
 						}
 					case f.Clients && strings.HasPrefix(v.Key, "d:"):
+						if !observed[v.Key] {
+							firstCounter[v.Key] = f.Start
+						}
 						observed[v.Key] = true
 					}
 				}
@@ -422,7 +437,7 @@ func analyticsRead(ctx context.Context, r *Runtime, op string, raw json.RawMessa
 		return i < len(coverage) && coverage[i].From <= last
 	}
 	devices, groups, links, owners := map[string]*analyticsRow{}, map[string]*analyticsRow{}, map[string]*analyticsRow{}, map[string]*analyticsRow{}
-	device := func(k, name, g string) *analyticsRow {
+	device := func(k, name, g string, first int64) *analyticsRow {
 		if name == "" {
 			name = k
 		}
@@ -431,9 +446,10 @@ func analyticsRead(ctx context.Context, r *Runtime, op string, raw json.RawMessa
 			if label == "" {
 				label = "未设置分组"
 			}
-			groups[g] = &analyticsRow{Key: "g:" + g, Name: label}
+			groups[g] = &analyticsRow{Key: "g:" + g, Name: label, first: first}
 		}
-		row := &analyticsRow{Key: k, Name: name, group: groups[g]}
+		groups[g].first = min(groups[g].first, first)
+		row := &analyticsRow{Key: k, Name: name, group: groups[g], first: first}
 		devices[k] = row
 		return row
 	}
@@ -455,16 +471,24 @@ func analyticsRead(ctx context.Context, r *Runtime, op string, raw json.RawMessa
 		if !strings.HasPrefix(d.Key, "d:") || owners[d.Key] != nil {
 			continue
 		}
+		counter := firstCounter[d.Key]
 		include := observed[d.Key] || overlaps(d.First, d.Last)
 		for _, k := range d.Members {
 			if observed[k] && owners[k] == nil && strings.HasPrefix(k, "d:") {
 				include = true
+				if at := firstCounter[k]; at > 0 && (counter == 0 || at < counter) {
+					counter = at
+				}
 			}
 		}
 		if !include {
 			continue
 		}
-		row := device(d.Key, d.Name, d.Group)
+		first := d.First
+		if first == 0 {
+			first = counter
+		}
+		row := device(d.Key, d.Name, d.Group, first)
 		owners[d.Key] = row
 		for _, k := range d.Members {
 			if strings.HasPrefix(k, "d:") && owners[k] == nil {
@@ -475,7 +499,7 @@ func analyticsRead(ctx context.Context, r *Runtime, op string, raw json.RawMessa
 	p.Fallback = len(catalog) == 0
 	discover := func(k string) {
 		if strings.HasPrefix(k, "d:") && owners[k] == nil {
-			owners[k] = device(k, h.entities[k].Name, "")
+			owners[k] = device(k, h.entities[k].Name, "", firstCounter[k])
 			p.Fallback = true
 		}
 		if strings.HasPrefix(k, "i:") && links[k] == nil {
@@ -529,7 +553,20 @@ func analyticsRead(ctx context.Context, r *Runtime, op string, raw json.RawMessa
 	}
 	var current, previous analyticsStats
 	var bill analyticsCell
-	var clients int64
+	// Count the suffix of client coverage after discovery without a
+	// devices-by-frames loop. Groups become known at the earliest member.
+	suffix := make([]int64, len(coverage)+1)
+	for i := len(coverage) - 1; i >= 0; i-- {
+		suffix[i] = suffix[i+1] + coverage[i].To - coverage[i].From
+	}
+	for _, rows := range []map[string]*analyticsRow{devices, groups} {
+		for _, row := range rows {
+			i := sort.Search(len(coverage), func(i int) bool { return coverage[i].To > row.first })
+			if i < len(coverage) {
+				row.Covered = suffix[i] - max(int64(0), row.first-coverage[i].From)
+			}
+		}
+	}
 	for _, tier := range tiers {
 		for _, f := range tier {
 			if err := ctx.Err(); err != nil {
@@ -537,9 +574,6 @@ func analyticsRead(ctx context.Context, r *Runtime, op string, raw json.RawMessa
 			}
 			a, z := max(q.From, f.Start), min(q.To, f.End)
 			d := f.End - f.Start
-			if a < z && f.Clients {
-				clients += z - a
-			}
 			// Outside the main interval only WAN contributes. In stored frames
 			// keys are sorted and WAN follows device and interface keys.
 			values := f.Values
@@ -570,6 +604,8 @@ func analyticsRead(ctx context.Context, r *Runtime, op string, raw json.RawMessa
 				if row := owners[k]; row != nil && f.Clients {
 					row.sum.add(b)
 					row.group.sum.add(b)
+					row.direct(a, z)
+					row.group.direct(a, z)
 					k = row.Key
 				} else if row := links[k]; row != nil {
 					row.sum.add(b)
@@ -609,10 +645,15 @@ func analyticsRead(ctx context.Context, r *Runtime, op string, raw json.RawMessa
 			}
 			if f.Clients && a < z {
 				for k, line := range lines {
-					if !strings.HasPrefix(k, "d:") {
+					row := devices[k]
+					if row == nil {
 						continue
 					}
-					for x := a; x < z; {
+					start := a
+					if row.evidenceEnd != z {
+						start = max(start, row.first)
+					}
+					for x := start; x < z; {
 						pt := &line.Points[(x-q.From)/p.Step]
 						y := min(z, int64(pt[1]))
 						pt[4] += uint64(y - x)
@@ -662,8 +703,8 @@ func analyticsRead(ctx context.Context, r *Runtime, op string, raw json.RawMessa
 			}
 		}
 	}
-	p.Devices = analyticsRows(devices, clients, live)
-	p.Groups = analyticsRows(groups, clients, live)
-	p.Interfaces = analyticsRows(links, -1, 0)
+	p.Devices = analyticsRows(devices, true, live, s.End)
+	p.Groups = analyticsRows(groups, true, live, s.End)
+	p.Interfaces = analyticsRows(links, false, 0, 0)
 	return p, ctx.Err()
 }

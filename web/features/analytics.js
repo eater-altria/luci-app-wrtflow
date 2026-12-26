@@ -1,6 +1,7 @@
 import { multiChart } from '../chart.js'
 import { esc, format, percent, duration, stamp, csv } from '../lib.js'
 
+const maxSpan = 366 * 86400 + 7200
 function comparison(from, to, mode) {
   function shift(t) {
     const d = new Date(t * 1000)
@@ -14,7 +15,11 @@ function comparison(from, to, mode) {
   }
   const start = shift(from),
     end = shift(to - 1) + 1
-  return { from: start, to: end > start ? end : start + to - from }
+  if (start > 0 && end > start && end - start <= maxSpan && end <= 4133980800)
+    return { from: start, to: end }
+  const duration = to - from
+  const anchor = Math.max(1, Math.min(start, 4133980800 - duration))
+  return { from: anchor, to: anchor + duration, fallback: true }
 }
 function validReport(data, compare = true) {
   const number = (n) => Number.isFinite(n) && n >= 0
@@ -367,6 +372,10 @@ export function mount(root, ctx) {
       status.textContent = '请检查对比时间，结束须晚于开始。'
       return
     }
+    if (period.value === 'custom' && (compare.to - compare.from > maxSpan || compare.to > 4133980800)) {
+      status.textContent = '对比区间最长为 366 天加 2 小时，结束时间须在接口支持范围内。'
+      return
+    }
     active = { compare, billDay: +bill.value, step: +step.value, period: period.value }
     return load()
   }
@@ -374,7 +383,7 @@ export function mount(root, ctx) {
     const direction = (k) => (m?.[k + 'At'] ? rate(m[k]) + '（' + stamp(m[k + 'At'], 'export') + '）' : '—')
     return m ? '实测峰值 ↓ ' + direction('down') + '　↑ ' + direction('up') : '无留存实测峰值'
   }
-  function summary() {
+  function summary(fallback) {
     const { current: c, previous: b, billing } = report
     const cards = [
       ['本期 WAN', c.bytes],
@@ -396,6 +405,7 @@ export function mount(root, ctx) {
     const comparable = span(c) === span(b) && c.covered === span(c) && b.covered === span(b)
     el('.an-summary').innerHTML =
       `<h2>WAN 流量分析</h2><p>${esc(zone)} · 本期 ${range(c)} · ${coverage(c)}</p>
+ ${fallback ? '<strong>日历平移后的同期超出可用范围，已按本期等时长对比。</strong>' : ''}
  <p>对比 ${range(b)} · ${coverage(b)}</p>
  ${comparable ? '<p>合计变化 ' + change(c.bytes?.total, b.bytes?.total) + '</p>' : '<strong>区间时长不同或采样不完整，流量合计不可直接比较。</strong>'}
  <p>按实际覆盖时间计算的均速变化 ${change(c.average?.total, b.average?.total)}</p>
@@ -484,7 +494,12 @@ export function mount(root, ctx) {
       onSelect: select
     })
   }
+  let rankedKeys = []
   function ranking() {
+    const list = el('.an-list')
+    const focused = list.contains(document.activeElement) ? document.activeElement.dataset : null
+    const action = focused?.device != null ? 'device' : 'line'
+    const key = focused && rankedKeys[focused[action]]
     const tab = el('.an-tab').value,
       sort = el('.an-sort').value
     const amount = (r) => (sort === 'live' ? r.live?.total : r.bytes?.[sort])
@@ -495,7 +510,8 @@ export function mount(root, ctx) {
       (report.fallback ? '部分设备缺少目录，按原始记录显示。' : '') +
       (tab === 'interfaces' ? '接口可能重复计量，不计算占比。' : '占比按本期全部终端合计计算。') +
       ' 实时仅显示落在本期内、最近 30 秒的最新样本，导出不含实时速率。'
-    el('.an-list').innerHTML =
+    rankedKeys = report[tab].map((r) => r.key)
+    list.innerHTML =
       rows
         .map(({ r, i }, n) => {
           const name = esc(label(r)) + (!ctx.privacy && r.key === 'g:' ? '（系统分类）' : '')
@@ -504,6 +520,16 @@ export function mount(root, ctx) {
  <p>↓ ${bytes(r.bytes?.down)}　↑ ${bytes(r.bytes?.up)} · 实时 ${rate(r.live?.total)}（↓ ${rate(r.live?.down)}　↑ ${rate(r.live?.up)}）</p></div>`
         })
         .join('') || '暂无记录'
+    if (key) {
+      const index = rankedKeys.indexOf(key)
+      const button = list.querySelector('[data-' + action + '="' + index + '"]')
+      if (button) {
+        button.focus({ preventScroll: true })
+        const box = button.getBoundingClientRect(),
+          bounds = list.getBoundingClientRect()
+        if (box.top < bounds.top || box.bottom > bounds.bottom) button.scrollIntoView({ block: 'nearest' })
+      }
+    }
   }
   const year = el('.an-year'),
     heatRoot = el('.an-heat')
@@ -511,7 +537,7 @@ export function mount(root, ctx) {
     heatData,
     heatID = 0,
     span = 'current',
-    heatDay
+    heatEnd
   function heat() {
     if (!heatData) return
     const c = heatData.current
@@ -535,7 +561,7 @@ export function mount(root, ctx) {
       return
     }
     const end = report.current.to
-    heatDay = stamp(end - 1, 'ymd')
+    heatEnd = end
     const d = new Date((end - 1) * 1000)
     const from =
       +(mode === '30'
@@ -570,8 +596,7 @@ export function mount(root, ctx) {
         year.add(new Option(y + ' 年', y))
       year.value = previous || String(anchor)
     }
-    if (span === 'current' || (span === '30' && heatDay !== stamp(report.current.to - 1, 'ymd')))
-      void switchHeat(span)
+    if (span === 'current' || (span === '30' && heatEnd !== report.current.to)) return switchHeat(span)
   }
   const exportButtons = root.querySelectorAll('[data-export]')
   function enableExport(enabled) {
@@ -591,7 +616,12 @@ export function mount(root, ctx) {
     for (const selector of ['.an-list', '.an-chart', '.an-peaks', '.an-point'])
       el(selector).replaceChildren()
   }
-  async function load() {
+  let inFlight
+  function load() {
+    inFlight = readReport()
+    return inFlight
+  }
+  async function readReport() {
     const id = ++serial
     const { from, to } = ctx
     pending = { from, to }
@@ -599,7 +629,8 @@ export function mount(root, ctx) {
     status.textContent = '正在读取流量…'
     try {
       const { period, ...args } = active
-      if (period !== 'custom') args.compare = comparison(from, to, period)
+      const { fallback, ...compare } = period === 'custom' ? args.compare : comparison(from, to, period)
+      args.compare = compare
       const data = await ctx.read('analytics.report', {
         ...args,
         from,
@@ -620,13 +651,13 @@ export function mount(root, ctx) {
         }
       }
       el('.an-results').hidden = false
-      summary()
+      summary(fallback)
       redrawIdentities()
-      syncHeat()
       enableExport(true)
       status.textContent =
         (removed ? `本期有 ${removed} 条叠加曲线无记录，已移除。` : '') +
         (data.current.covered ? '' : '本期无 WAN 采样，请检查采集状态或更换区间。')
+      return syncHeat()
     } catch {
       if (disposed || serial !== id || ctx.signal.aborted) return
       heatID++
@@ -683,9 +714,10 @@ export function mount(root, ctx) {
       clearIdentities()
       if (report) redrawIdentities()
     }
-    // Host callbacks are serialized. Do not let an old read hold up a new range.
-    // load owns the generation check and handles its own errors.
-    if (!pending || pending.from !== ctx.from || pending.to !== ctx.to) void load()
+    // The host coalesces periodic updates while this promise is pending.
+    // Explicit range changes preempt it via the host's reader and serial.
+    if (pending && pending.from === ctx.from && pending.to === ctx.to) return inFlight
+    return load()
   })
   readForm()
   return () => {
