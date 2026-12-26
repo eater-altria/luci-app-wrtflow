@@ -47,6 +47,9 @@ type gateway struct {
 	life        context.Context
 	stream      chan struct{}
 	readerLimit func() int
+	readMu      sync.Mutex
+	readers     int
+	readable    chan struct{}
 }
 
 func errorCode(err error) string {
@@ -285,6 +288,50 @@ func watchReadPeer(ctx context.Context, c *net.UnixConn, cancel context.CancelFu
 	cancel()
 }
 
+// Connections remain capped in accept. Keep a short, cancellable queue for
+// simultaneous status/history reads, without admitting extra large queries.
+func (g *gateway) enterRead(ctx context.Context) bool {
+	g.readMu.Lock()
+	defer g.readMu.Unlock()
+	var timer *time.Timer
+	for g.readers >= g.readerLimit() {
+		if timer == nil {
+			timer = time.NewTimer(350 * time.Millisecond)
+			defer timer.Stop()
+		}
+		if g.readable == nil {
+			g.readable = make(chan struct{})
+		}
+		wake := g.readable
+		g.readMu.Unlock()
+		select {
+		case <-ctx.Done():
+			g.readMu.Lock()
+			return false
+		case <-timer.C:
+			g.readMu.Lock()
+			return false
+		case <-wake:
+		}
+		g.readMu.Lock()
+	}
+	if ctx.Err() != nil {
+		return false
+	}
+	g.readers++
+	return true
+}
+
+func (g *gateway) leaveRead() {
+	g.readMu.Lock()
+	g.readers--
+	if g.readable != nil {
+		close(g.readable)
+		g.readable = nil
+	}
+	g.readMu.Unlock()
+}
+
 func (g *gateway) reply(c net.Conn, write bool) {
 	defer c.Close()
 	// A module error must not stop the sampler. Never log the request or panic data.
@@ -312,6 +359,13 @@ func (g *gateway) reply(c net.Conn, write bool) {
 	if conn, ok := c.(*net.UnixConn); ok && !write {
 		go watchReadPeer(ctx, conn, cancel)
 	}
+	if !write && g.readerLimit != nil {
+		if !g.enterRead(ctx) {
+			_, _ = io.WriteString(c, "{\"version\":1,\"error\":\"busy\"}\n")
+			return
+		}
+		defer g.leaveRead()
+	}
 	_, _ = c.Write(append(g.response(ctx, raw, write), '\n'))
 }
 
@@ -324,8 +378,7 @@ func (g *gateway) accept(l net.Listener, write bool, n int) {
 		if err != nil {
 			return
 		}
-		allowed := write || g.readerLimit == nil || len(slots) < g.readerLimit()
-		if allowed && len(slots) < cap(slots) {
+		if len(slots) < cap(slots) {
 			slots <- struct{}{}
 			g.group.Add(1)
 			go func() { defer g.group.Done(); defer func() { <-slots }(); g.reply(c, write) }()
