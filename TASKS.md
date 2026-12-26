@@ -16,7 +16,7 @@
 | I01 | I | RA | A01 | web 顶层、tools/build-web.mjs、tests/shell* | ctx、导航、图表 | 仪表盘、偏好、可访问性和旧交互 | 浏览器原版交互与 shell 通过 | 7b54359、fb6effa、856000e、e82b5dc、315c057、a25add6、008741e | INTEGRATED |
 | I02 | I、主协调者 | RA | A02,F01,I01 | web/features/settings*, web/api.js | settings、配置 API | 存储与系统设置、危险操作保护 | 设置页 8 项回归 | 5e3d1c6、7f686ce | INTEGRATED |
 | J01 | J | 主协调者 | A01 | tools 打包、安装与隔离脚本、tests/package* | APK、procd | 独立环境打包、安装与回退 | 双架构 APK/IPK、1.1.0-r3 隔离重建 | 999a114、fcff179、2727222、8ff028e、c1fd760 | VERIFIED |
-| J02 | 主协调者 | J | A02 | daemon/bench*, tests/platform*, tools/preview.mjs | 负载与跨模块测试 | 真实调用、故障、性能、界面 | 192 个布局、48 次 axe、10 组真实浏览器流程 | a72b7c1、b480298、16a39a0 | IN_PROGRESS |
+| J02 | 主协调者 | J | A02 | daemon/bench*, tests/platform*, tools/preview.mjs | 负载与跨模块测试 | 真实调用、故障、性能、界面 | 208 个布局、52 次 axe、10 组浏览器操作 | a72b7c1、b480298、16a39a0、2836012 | IN_PROGRESS |
 | J03 | 交叉复核组 | 主协调者 | 全部实现 | 审查记录、回归用例 | 全部接口 | 复验 Critical、High 及整体验收 | 独立复现和源码审查，见 INTEGRATION.md | 2219103、5e3d1c6、3c6c7aa、56b3c90、e07f961、21ea125、e9de6ff | IN_PROGRESS |
 | K01 | 主协调者 | J | 全部实现 | 根目录文档、docs | 安装、API 和运维 | 版本、证据和局限与源码一致 | 首版 API 和用户指南 | 868c7ab、9a977a7 | IN_PROGRESS |
 | A03 | 主协调者 | RF | A02,F01 | daemon/runtime_storage*, daemon/main.go | storage、system、采样 | 异步落盘、备份、恢复和限额、热配置 | 恢复边界、延迟挂载和备份身份竞态三轮通过 | 6742ce0、e9de6ff、f754558、74f5e28 | IN_REVIEW |
@@ -25,10 +25,10 @@
 | J06 | J | 主协调者 | A02,J01 | tests/router-lifecycle.py | LuCI、procd、UCI、apk | 安装、身份、重启、外部挂载及旧档回滚 | 128 MB 虚拟机真实升级及降级通过 | 20afac5、5bfa2f4 | VERIFIED |
 | J07 | E | 主协调者 | E01,J01 | tests/router-quality* | 主动探测与测速 | 隔离系统五种目标启停及双向限流 | 回环故障和 4 MiB 双向测速 | 065b95e | IN_REVIEW |
 | J08 | D、G | 主协调者 | C01,D01,E01,G01 | 组合复现目录 | 设备、告警、质量、历史 | 主视图、详情、探测与告警一致 | 独立服务与 Chrome 复现 | 4e1e3bb | VERIFIED |
-| J09 | RA | 主协调者 | A02 | 隔离复核目录 | rpcd、LuCI 传输 | 多档规模响应上限和超时 | H1、H2、M3 通过，配置和半关闭取消待修 | 8219a40、4535358、4296302 | CHANGES_REQUESTED |
-| J10 | RF | 主协调者 | F01,A03 | 隔离复核目录 | 容量和保留策略 | 检查长期可用性和安全降级 | 复核发现隔离重试与目录边界问题，F07 接收 | 16cc2f8 | CHANGES_REQUESTED |
+| J09 | RA | 主协调者 | A02 | 隔离复核目录 | rpcd、LuCI 传输 | 多档规模响应上限和超时 | 分块、半关闭和请求期限通过 | 8219a40、4535358、4296302、689622a | INTEGRATED |
+| J10 | RF | 主协调者 | F01,A03 | 隔离复核目录 | 容量和保留策略 | 检查长期可用性和安全降级 | 日档、回绕和损坏重试复验 | 16cc2f8、6559365 | INTEGRATED |
 | F04 | F、主协调者 | RF | A03 | daemon/runtime_migration* | origin.json、原档保护 | 混合目录、回执、恢复顺序、回滚分歧 | 混合档、合法空目录与日志回放通过 | 1770459、3e8bde2、c13d306、da7861e | IN_REVIEW |
-| A04 | 主协调者 | D | F01,C01 | daemon/history.go、dashboard_precision_test.go | orderedTiers、逻辑设备 | 逐成员切片，无发现证据不进排行 | 稠密 90 天查询耗时中位 1.32 ms，继续验证稀疏查询 | 4a34f4f、a40d202、e9f6a0f | IN_REVIEW |
+| A04 | 主协调者 | D | F01,C01 | daemon/history.go、dashboard_precision_test.go | orderedTiers、逻辑设备 | 逐成员切片，无发现证据不进排行 | 513 台退化时仅计发现后的空闲覆盖 | 4a34f4f、a40d202、e9f6a0f、990c02e、f785a7f | IN_REVIEW |
 | B02 | B | RF | B01 | web/features/diagnostics*、services* | traffic | 有符号趋势可读、可分页 | 负差异、断点、分页和暗色切换 | a7a46c7 | VERIFIED |
 | C02 | C | D | C01,I03 | daemon/device*、web/features/devices* | devices、ctx | 速率分母、生命周期、写后更新和紧凑布局 | 写后刷新、合并和拆分 | a384968、f9482b5、8d42551 | INTEGRATED |
 | D02 | D | C | A04,D01 | daemon/analytics*、web/features/analytics* | orderedTiers | 覆盖保护帧并支持长时段热力图 | 保护帧与长时段报告 | 13dd5f8、9a27237 | INTEGRATED |
@@ -50,10 +50,37 @@
 | I06 | 主协调者 | RA | I04,A05 | web/features/settings*、tests/platform-actions.mjs | revision、ref | 重新选择、阻止跨目录写入 | 16 项设置和双会话真实备份操作 | a55375f、16a39a0 | IN_REVIEW |
 | F05 | F | RF | F04 | daemon/store.go、storage*、history.go | 层级文件与容量 | 隔离损坏、容量与峰值 | 首轮故障注入通过，重试归 F07 | 16cc2f8 | INTEGRATED |
 | F06 | F、主协调者 | RF | F05 | daemon/runtime_migration*、storage_dir.go、store.go、storage_backup.go | 迁移凭证 | 兼容混合档与合法清空 | F06 回放、日档与迁移测试 | da7861e | IN_REVIEW |
-| F07 | F | RF | F06,J10 | daemon/store.go、storage_dir.go、storage_codec.go、history.go 老化 | 重建、配额、版本 | 隔离重试、前向保护和跨层保留 | R9 故障注入 | — | IN_PROGRESS |
-| A06 | 主协调者 | RF | F06,A03 | daemon/runtime_storage.go、storage_backup.go、storage_recovery_test.go | ref、状态、恢复 | 原地替换被拒、延迟挂载不漏计、备份失败可追踪 | 原地替换失败用例转绿 | cc88d01 | IN_PROGRESS |
+| F07 | F | RF | F06,J10 | daemon/store.go、storage_dir.go、storage_codec.go、history.go 老化 | 重建、配额、版本 | 隔离重试、前向保护和跨层保留 | R9 和 R12 故障及缩容复验通过 | 6559365 | INTEGRATED |
+| A06 | 主协调者 | RF | F06,A03 | daemon/runtime_storage.go、storage_backup.go、storage_recovery_test.go | ref、状态、恢复 | 原地替换被拒、延迟挂载不漏计、备份失败可追踪 | 恢复、挂载延迟与目录替换复验 | cc88d01、191060f、0a464de、a80e148 | INTEGRATED |
 | J11 | J | B | J09 | tests/router-transport* | LuCI | 128 和 256 MiB 真实请求 | 1 MiB 回退失败已复现 | d0796f7 | INTEGRATED |
 | J12 | J | RA | J11 | daemon/rpc_chunks*、api.go rpcPlugin、wrtflow.uc、tests/router-transport* | cursor | 2 MiB 一次只读查询，禁止重放 | 中间包两档客机 48 次逐字节对照 | 93ff894、19512f6、202e230 | IN_REVIEW |
-| J13 | I | 主协调者 | J02 | tools/browser-benchmark.mjs、contracts/browser-benchmark.md | livePreview | 四个规模单页和并发性能 | — | — | IN_PROGRESS |
-| J14 | J | B | J12,J04 | tests/router-network*、tests/router-transport* | 隔离网络 | 核对业务数据和卸载、内存证据 | — | — | IN_PROGRESS |
-| H04 | H | RA | J09 | daemon/integration* | Prometheus | 指标读取按期限取消 | — | — | IN_PROGRESS |
+| J13 | I | 主协调者 | J02 | tools/browser-benchmark.mjs、contracts/browser-benchmark.md | livePreview | 四个规模单页和并发性能 | 单点误判归 J16 | cd03f66 | INTEGRATED |
+| J14 | J | B | J12,J04 | tests/router-network*、tests/router-transport* | 隔离网络 | 核对业务数据和卸载、内存证据 | 双 WAN、载波与卸载实测，9 条负例，J17 补强 | b8265e9、d89a4b8 | IN_REVIEW |
+| H04 | H | RA | J09 | daemon/integration* | Prometheus | 指标读取按期限取消 | 写锁与查询超时验证 | 327929a | INTEGRATED |
+| A07 | 主协调者 | RF | A06 | daemon/runtime_storage.go | 目录身份 | 备份路径不可被替换 | 独立插拔与换盘测试 | 84c7a14 | INTEGRATED |
+| A08 | 主协调者 | RA | A05 | daemon/api.go、web/api.js | revision | 危险操作及敏感读取保护 | 双标签与在途撤权复测 | 2f07151、33e623c、f607969 | IN_REVIEW |
+| A09 | 主协调者 | RF | A07,F07 | daemon/storage_{backup,capacity_test}.go、runtime_storage.go | 扫描容量 | 备份及回滚临时目录容量预留 | 13 条边界用例通过 | c518f15、65d373f | IN_REVIEW |
+| A10 | 主协调者 | RA | J13 | daemon/api*.go | 并发读取 | 配额内吸收并发打开请求 | 12 轮并发与 40 次实际导航通过 | 5e810b0 | IN_REVIEW |
+| B04 | B | E | B03 | daemon/traffic*、web/features/diagnostics* | service | 自动发现与未知状态 | 停用规则和接口复核 | 0cc193c | INTEGRATED |
+| B05 | B | G | B04 | daemon/traffic*、web/features/diagnostics* | service | 异常停用项隔离与过期状态 | 前端和后端专项验证 | f8ca076 | IN_REVIEW |
+| C04 | C | B | C03 | daemon/device*、web/features/devices* | expected | 合并草稿与并发编辑冲突 | 512 台双页、两次独立登录 | 654d217 | INTEGRATED |
+| C05 | C | B | C04 | daemon/device*、web/features/devices* | deviceRecord | 保存期间的输入保护和回拨 | — | — | IN_PROGRESS |
+| D06 | D | C | D05 | daemon/analytics*、web/features/analytics* | First | 日历、覆盖与缺测 | 28 项后端与 27 项前端复验 | fbbaaff | INTEGRATED |
+| D07 | D | C | D06,I07 | web/features/analytics* | explicitRange | 午夜回拨、暂停、迟到响应 | 与诊断共 35 项专项检查 | 513afe1 | IN_REVIEW |
+| E04 | E | G | E03 | daemon/quality*、web/features/quality* | wan.down | 重拨与短时未知转换 | 五种探测和旧目标保护 | 52cfb98、53739d2 | INTEGRATED |
+| E05 | E | G | E04 | daemon/quality*、web/features/quality* | summary | 断线次数及测速草稿 | — | — | IN_PROGRESS |
+| F08 | F | RF | F07 | daemon/store*、storage*、runtime_migration.go | manifest | 混合日档与备份冲突检查 | 来源重合与旧凭证恢复验证 | e192b84 | INTEGRATED |
+| F09 | F | RF | F08 | daemon/store*、storage*、runtime_migration.go | 来源集合 | 过期清理、冷启动隔离 | 61 个专项测试与容量回归 | 57086c2 | IN_REVIEW |
+| F10 | F | D | F09,A04 | daemon/store*、dashboard*、sampler.go、analytics.go | 物理发现证据 | 首次发现不随活跃时间漂移 | — | — | IN_PROGRESS |
+| G04 | G | H | G03 | daemon/alert*、web/features/alerts* | revision | 通知配置切换时保护目标 | 在途配置更换、确认和冷却 | be7be72 | INTEGRATED |
+| G05 | G | H | G04 | daemon/alert*、web/features/alerts* | incidentRef | 防止旧确认落到新实例 | 双会话、脱敏及重启复测 | 8c0b836 | IN_REVIEW |
+| H05 | H | RA | H04 | daemon/integration* | metricSnapshot | 取消等待及一次读取信号 | 真实套接字和冷启动竞态 | 62e98a4 | INTEGRATED |
+| I07 | I | D | I05 | web/app.js、host.js | invalidateHistory | 导航、暂停和导出一致 | 合并拆分及隐私模式复测 | b660e6f | INTEGRATED |
+| I08 | 主协调者 | RA | J02 | web/style.css | responsive | 窄屏触控与文字完整 | 208 个布局 | 63ea133 | IN_REVIEW |
+| I09 | I | D | I07,D07 | web/app.js、host.js、tests/shell* | explicitRange | 写入进行中切换隐私不放行旧导出 | — | — | IN_PROGRESS |
+| J15 | J | RA | J12,J14 | daemon/rpc_chunks*、api.go、wrtflow.uc、tests/router-transport* | authsession | 跨会话续读、断管配额 | 256 MiB 两次登录，八个分块回查 | 8ab9a61 | IN_REVIEW |
+| J16 | I | B | J13 | tools/browser-benchmark.mjs、package.json | livePreview | 可见内容与单点图、超时诊断 | 两轮 40 个客户端均通过 | 74e3a71 | IN_REVIEW |
+| J17 | J | H | J14,J15 | tests/router-* | 隔离网络 | 校验覆盖、总量和分块上限 | — | — | IN_PROGRESS |
+| K03 | C、主协调者 | H | A08,C04 | API.md | RPC | 接口实例及权限、版本保护 | 30 个方法，12 个 JS 示例 | d93167f | IN_REVIEW |
+| K04 | E、主协调者 | B | I07 | USER_GUIDE.md | 用户操作 | 实际选项和任务步骤 | 对照设置与验证器 | d93167f | IN_REVIEW |
+| K05 | RF | J | F08 | MIGRATION.md | 迁移 | 离线保护与回滚 | 12 个 Shell 片段语法 | d091033 | IN_REVIEW |
