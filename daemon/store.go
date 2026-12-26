@@ -22,6 +22,8 @@ const reserve = 12 * MiB
 type Store struct {
 	dir              string
 	identity         os.FileInfo
+	mountID          string
+	external         *Store
 	retention        int64
 	readings, frames int
 	limit            int64
@@ -165,7 +167,7 @@ func (s *Store) load(h *History, now int64) error {
 	if err := s.check(); err != nil {
 		return err
 	}
-	if err := s.cleanPending(); err != nil {
+	if err := s.cleanPending(false); err != nil {
 		return err
 	}
 	if err := s.recoverRestore(now); err != nil {
@@ -392,6 +394,9 @@ func (s *Store) prune(h *History, now int64, compact bool) error {
 				}
 				done[d] = true
 			}
+			if err := s.check(); err != nil {
+				return err
+			}
 			if err := os.Remove(f.path); err != nil {
 				return err
 			}
@@ -410,6 +415,9 @@ func (s *Store) prune(h *History, now int64, compact bool) error {
 		}
 		if !outdated {
 			s.pruned = true
+		}
+		if err := s.check(); err != nil {
+			return err
 		}
 		if err := os.Remove(f.path); err != nil {
 			return err

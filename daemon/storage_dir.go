@@ -21,18 +21,28 @@ func (s *Store) configure(h *History) {
 	s.retention, s.readings, s.frames = h.retention, h.readingLimit, h.frameLimit
 }
 
-func mounted(path string) bool {
-	data, err := os.ReadFile("/proc/self/mountinfo")
-	if err != nil {
-		return false
-	}
-	for _, line := range strings.Split(string(data), "\n") {
+var mountUnescape = strings.NewReplacer(`\040`, " ", `\011`, "\t", `\012`, "\n", `\134`, "\\")
+
+// Select the deepest enclosing mount, including bind mounts on the same
+// device. A parent left behind after an unmount must not accept writes.
+func (s *Store) checkMount(info string) error {
+	best, id := "", ""
+	for _, line := range strings.Split(info, "\n") {
 		fields := strings.Fields(line)
-		if len(fields) > 5 && strings.HasPrefix(fields[4], "/mnt/") && strings.HasPrefix(path+"/", fields[4]+"/") {
-			return true
+		if len(fields) < 6 {
+			continue
+		}
+		path := mountUnescape.Replace(fields[4])
+		if strings.HasPrefix(path, "/mnt/") && strings.HasPrefix(s.dir+"/", path+"/") && len(path) >= len(best) {
+			best = path
+			id = strings.Join([]string{fields[0], fields[2], fields[3], fields[4]}, " ")
 		}
 	}
-	return false
+	if id == "" || s.mountID != "" && s.mountID != id {
+		return errors.New("storage unmounted or replaced")
+	}
+	s.mountID = id
+	return nil
 }
 
 // Reject symlink components and pin the original directory across saves.
@@ -41,8 +51,14 @@ func (s *Store) check() error {
 	if !filepath.IsAbs(path) || filepath.Clean(path) != path || path == "/" {
 		return errors.New("invalid storage path")
 	}
-	if strings.HasPrefix(path, "/mnt/") && !mounted(path) {
-		return errors.New("storage unmounted")
+	if strings.HasPrefix(path, "/mnt/") {
+		data, err := os.ReadFile("/proc/self/mountinfo")
+		if err != nil {
+			return err
+		}
+		if err = s.checkMount(string(data)); err != nil {
+			return err
+		}
 	}
 	if runtime.GOOS == "darwin" && (strings.HasPrefix(path, "/tmp/") || strings.HasPrefix(path, "/var/")) {
 		path = "/private" + path
@@ -127,18 +143,18 @@ func (s *Store) repack(f segment, now int64) error {
 }
 
 // Only reclaim private scratch names during startup, before the first writer.
-func (s *Store) cleanPending() error {
+func (s *Store) cleanPending(backupsOnly bool) error {
 	entries, err := os.ReadDir(s.dir)
 	if err != nil {
 		return err
 	}
 	for _, e := range entries {
 		name := e.Name()
-		if !scratchName.MatchString(name) {
+		if (backupsOnly || !scratchName.MatchString(name)) && !abandonedBackup.MatchString(name) {
 			continue
 		}
 		path := filepath.Join(s.dir, name)
-		if e.Type().IsRegular() && strings.HasPrefix(name, ".pending-") {
+		if e.Type().IsRegular() && (strings.HasPrefix(name, ".pending-") || abandonedBackup.MatchString(name)) {
 			if err = os.Remove(path); err != nil {
 				return err
 			}
@@ -169,3 +185,5 @@ func (s *Store) cleanPending() error {
 }
 
 var scratchName = regexp.MustCompile(`^\.(stage|pending)-[0-9]+$`)
+
+var abandonedBackup = regexp.MustCompile(`^wrtflow-[0-9]+-[0-9]+\.pending$`)

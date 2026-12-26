@@ -56,13 +56,24 @@ func (s *Store) backup(dest string, now int64) (string, error) {
 	if dest != s.dir && !validStorage(dest) {
 		return "", invalidBackup
 	}
-	target := &Store{dir: dest}
+	target := s
+	if dest != s.dir {
+		if s.external == nil || s.external.dir != dest {
+			s.external = &Store{dir: dest}
+		}
+		target = s.external
+	}
 	files, err := s.files()
 	if err != nil {
 		return "", err
 	}
 	if err = target.check(); err != nil {
 		return "", err
+	}
+	if target != s {
+		if err = target.cleanPending(true); err != nil {
+			return "", err
+		}
 	}
 	if err = freeSpace(dest, s.usage+int64(len(files))*20+4096); err != nil {
 		return "", err
@@ -248,7 +259,10 @@ func (s *Store) restore(path string, now int64) (*History, error) {
 	if err != nil {
 		return nil, err
 	}
-	source := Store{dir: dir, identity: st}
+	source := &Store{dir: dir, identity: st}
+	if s.external != nil && s.external.dir == dir {
+		source = s.external
+	}
 	if err = source.check(); err != nil {
 		return nil, err
 	}
