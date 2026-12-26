@@ -9,3 +9,11 @@ devices 可调用 ctx.updateDevices({names,visible,pinned})。names 为原始键
 外壳以 system.summary 和 {zone} 读取概览。today、month 含 down、up、covered，online 为在线数，downMbps、upMbps 为带宽，signals 为信号表，events 含 at、kind、key、message、level，issues 含 level、message，activeAlerts 为告警数。缺测显示破折号。
 
 从 web/chart.js 导入 multiChart(root, {lines,events,bits,metric,onSelect})，调用返回值释放监听和容器。每条线提供 key、name、color 和按时间升序的 points。点为 [开始秒,结束秒,下载字节,上传字节,覆盖秒]。speed 按覆盖秒显示双向合计速率，bytes 显示合计流量。零覆盖或时间间隙断线。事件传入 at、kind、message。点击曲线或图例调用 onSelect(key)。调用方负责脱敏名称和事件。
+
+## 隐私与时段切换
+
+隐私开关在本页或其他标签页发生变化时，外壳同步中止并移除旧功能页面，随后使用新上下文重新挂载。未保存的编辑随旧页面一起清除。隐私模式下 writable 为 false，write 和 save 拒绝提交。关闭隐私后按新会话重新判断权限。
+
+周期刷新仍串行执行。分析页显式切换时段时，新读取可抢占原读取，旧请求失效，页面挂载信号和编辑表单保持有效。模块应在刷新中重新读取 ctx.from 和 ctx.to，并通过请求序号避免旧回调更新界面。
+
+分析页最多查询 366 天加 2 小时，其他页面最多查询 93 天。从分析页进入其他页面时，超过上限的自定义时段保留原结束时间，开始时间调整到 93 天前，页面显示提示。

@@ -217,10 +217,119 @@ try {
     if (reads !== 1) regressions.push('M3 retry ' + target)
     await page.close()
   }
+  await rangeAndPrivacy(regressions)
   assert.deepEqual(regressions, [])
   assert.deepEqual(errors, [])
   console.log('feature lifecycle, device filters, chart interaction and exports passed')
 } finally {
   await browser.close()
   server.close()
+}
+
+async function rangeAndPrivacy(regressions) {
+  const page = await browser.newPage({ timezoneId: 'Asia/Shanghai' })
+  page.setDefaultTimeout(3000)
+  page.on('pageerror', (e) => errors.push(e.message))
+  const ranges = []
+  let blocked,
+    writes = 0
+  await page.route('**/session', (r) =>
+    r.fulfill({ json: { version: 1, data: { writable: true, token: 'fixture' } } })
+  )
+  await page.route('**/manage', (r) => {
+    writes++
+    return r.fulfill({ json: { version: 1, data: {} } })
+  })
+  await page.route('**/api', async (r) => {
+    const { args } = JSON.parse(new URLSearchParams(r.request().postData()).get('request'))
+    ranges.push(args.to - args.from)
+    if (blocked) {
+      const gate = blocked
+      blocked = null
+      await gate
+    }
+    await r.fulfill({ json: { version: 1, data: { name: 'PrivatePhone' } } })
+  })
+  const block = () => {
+    let release
+    blocked = new Promise((resolve) => (release = resolve))
+    return release
+  }
+  await page.goto(origin + '/#analytics/ranges')
+  await page.waitForSelector('#feature output:has-text("PrivatePhone")')
+  await page.fill('#feature input', 'draft')
+  const release = block()
+  const started = page.waitForRequest('**/api')
+  await page.click('[data-range=hour]')
+  await started
+  await page.click('[data-range=week]')
+  await page
+    .waitForSelector('#feature output:has-text("604800")', { timeout: 800 })
+    .catch(() => regressions.push('blocked latest range ' + ranges))
+  release()
+  await page.waitForSelector('#feature output:has-text("604800")')
+  assert.equal(await page.inputValue('#feature input'), 'draft')
+  const releasePrivate = block()
+  await page.click('.sidebar [data-action=preferences]')
+  const clean = await page.evaluate(() => {
+    const old = window.reportCtx
+    document.querySelector('[data-option=privacy]').click()
+    return (
+      !document.querySelector('#feature').textContent.includes('PrivatePhone') &&
+      old.signal.aborted &&
+      window.unmounted
+    )
+  })
+  if (!clean) regressions.push('old identity retained at privacy toggle')
+  releasePrivate()
+  await page.waitForSelector('#feature output:has-text("匿名")')
+  if (!(await page.isDisabled('#feature input'))) regressions.push('private editor enabled')
+  await page.evaluate(() => window.reportCtx.write('test').catch(() => {}))
+  if (writes) regressions.push('private write reached API')
+  await page.click('[data-option=privacy]')
+  await page.click('#preferences .primary')
+  await page.waitForSelector('#feature output:has-text("PrivatePhone")')
+  assert.equal(await page.isDisabled('#feature input'), false)
+  const custom = async (to) => {
+    if (!(await page.isVisible('#dates'))) await page.click('#calendar')
+    await page.fill('#from', '2024-01-01T00:00')
+    await page.fill('#to', to)
+    await page.click('#date-form [type=submit]')
+  }
+  await custom('2025-01-01T02:01')
+  assert.ok(await page.isVisible('#invalid'))
+  await custom('2025-01-01T02:00')
+  if (await page.isVisible('#invalid')) {
+    regressions.push('analytics rejected 366 days + 2 hours')
+    await page.keyboard.press('Escape')
+  } else {
+    await page.waitForSelector('#feature output:has-text("31629600")')
+    assert.equal(ranges.at(-1), 366 * 86400 + 7200)
+  }
+  const data = page.waitForRequest('**/data?*')
+  await page.click('#navigation [data-view=devices]')
+  const params = new URL((await data).url()).searchParams
+  if (
+    +params.get('to') - Number(params.get('from')) !== 93 * 86400 ||
+    +params.get('to') !== Date.parse('2025-01-01T02:00:00+08:00') / 1000
+  )
+    regressions.push('long range leaked into legacy view')
+  await page.waitForSelector('#device-extension:has-text("PrivatePhone")')
+  const detached = await page.evaluate(() => {
+    const old = window.deviceCtx
+    dispatchEvent(
+      new StorageEvent('storage', {
+        key: 'wrtflow.display.v1',
+        newValue: JSON.stringify({ privacy: true })
+      })
+    )
+    return (
+      old.signal.aborted &&
+      !document.querySelector('#device-extension').textContent.includes('PrivatePhone')
+    )
+  })
+  if (!detached) regressions.push('cross-tab privacy retained device editor')
+  await custom('2024-04-10T00:00')
+  assert.ok(await page.isVisible('#invalid'))
+  await page.close()
 }

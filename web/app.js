@@ -196,7 +196,7 @@ function schedule() {
   timer = setTimeout(() => load(false), period)
 }
 
-async function load(interactive = true) {
+async function load(interactive = true, rangeChanged = false) {
   if (failure === 'session') return
   clearTimeout(timer)
   controller?.abort()
@@ -206,7 +206,11 @@ async function load(interactive = true) {
     failure = false
     const context = ctx()
     $('period').textContent = stamp(context.from) + ' – ' + stamp(context.to)
-    await host.update(modules[s.view], context)
+    await host.update(
+      modules[s.view],
+      context,
+      s.view === 'analytics' ? { read: readAPI, preempt: rangeChanged } : undefined
+    )
     if (request === controller) {
       $('skeleton').hidden = true
       controller = null
@@ -304,6 +308,10 @@ async function load(interactive = true) {
   }
 }
 
+const legacySpan = 93 * 86400
+const analyticsSpan = 366 * 86400 + 2 * 3600
+const maxSpan = () => (s.view === 'analytics' ? analyticsSpan : legacySpan)
+const spanLabel = () => (s.view === 'analytics' ? '366 天零 2 小时' : '93 天')
 function route() {
   if (failure === 'session') return
   s.info = null
@@ -312,6 +320,11 @@ function route() {
   extension.dispose()
   Object.assign(s, resolveRoute(location.hash), { page: {}, names: null, visible: null, pinned: null })
   if (s.external && !s.available.has(s.view)) Object.assign(s, resolveRoute('#overview'))
+  if (s.custom && s.custom[1] - s.custom[0] > maxSpan()) {
+    const end = s.custom[1]
+    s.custom = [end - maxSpan(), end]
+    toast('此页最多支持 93 天，已保留所选时段的最后 93 天。')
+  }
   failure = false
   $('feature').hidden = !s.external
   $('device-extension').hidden = s.view !== 'devices' || !modules[s.view]
@@ -323,7 +336,7 @@ function route() {
       true
   container.hidden = true
   document.querySelector('.export').hidden = s.external
-  document.title = $('heading').textContent = views.find(([v]) => v === s.view)[2]
+  document.title = $('heading').title = $('heading').textContent = views.find(([v]) => v === s.view)[2]
   $('menu').close()
   s.filter = ''
   s.limit = 30
@@ -347,7 +360,7 @@ function range(preset, custom) {
   s.custom = custom || null
   if (preset === 'custom') s.paused = false
   syncState()
-  load()
+  load(true, true)
 }
 function fillDates(a, b) {
   $('from').value = stamp(a, 'input')
@@ -359,7 +372,10 @@ function dateDialog() {
   const [a, b] = datesFor(s.range, now, s.custom)
   fillDates(a < 0 ? now + a : a, b || Math.ceil(now / 60) * 60)
   $('date-note').textContent =
-    '按浏览器本地时间查询。' + (data?.first ? '最早记录为 ' + stamp(data.first, 'export') + '。' : '')
+    '按浏览器本地时间查询，最长 ' +
+    spanLabel() +
+    '。' +
+    (data?.first ? '最早记录为 ' + stamp(data.first, 'export') + '。' : '')
   $('dates').showModal()
 }
 $('date-form').addEventListener('submit', (e) => {
@@ -370,8 +386,8 @@ $('date-form').addEventListener('submit', (e) => {
   invalid.textContent =
     !a || !b || b <= a
       ? '结束时间应晚于开始时间。'
-      : b - a > 93 * 86400
-        ? '请选择 93 天以内的时段。'
+      : b - a > maxSpan()
+        ? '请选择 ' + spanLabel() + '以内的时段。'
         : a > currentTime() || b > currentTime() + 60
           ? '请选择当前时间之前的时段。'
           : ''
@@ -529,7 +545,7 @@ function displayControls() {
     `<label><input type="checkbox" data-option="${name}" ${checked ? 'checked' : ''}>${label}</label>`
   $('settings-options').innerHTML =
     option('privacy', '隐私模式', s.privacy) +
-    '<p class="note">隐藏看板和导出中的设备标识。地址栏中的详情链接仍包含原始键。</p>' +
+    '<p class="note">隐藏看板和导出中的设备标识，暂停管理写入。切换会关闭当前编辑并丢弃未保存内容。详情链接仍包含原始键。</p>' +
     option('bits', '速率使用比特每秒', s.bits) +
     option('hour12', '使用 12 小时制', s.hour12) +
     (document.fullscreenEnabled
@@ -543,8 +559,16 @@ function displayControls() {
       .map(([id, label]) => option(id, label, !s.omitted.includes(id)))
       .join('')
 }
-function refreshDisplay() {
+function refreshDisplay(previousPrivacy = s.privacy) {
   applyDisplay(s)
+  if (previousPrivacy !== s.privacy) {
+    // Invalidate callbacks before cleanup, including callbacks from pending mounts.
+    Object.assign(s, { page: {}, names: null, visible: null, pinned: null })
+    host.dispose()
+    extension.dispose()
+    $('feature').replaceChildren()
+    $('device-extension').replaceChildren()
+  }
   if (s.privacy) {
     s.filter = $('search').value = ''
     $('toast').hidden = true
@@ -553,6 +577,13 @@ function refreshDisplay() {
     for (const id of ['event-list', 'export-info', 'help', 'toast']) $(id).replaceChildren()
     // Hidden plots have zero width, so a resize-based redraw cannot clear them.
     renderChart(null, s)
+    if (s.external) {
+      for (const id of ['rows', 'ring', 'slices', 'source-options', 'source-name', 'detail']) {
+        $(id).replaceChildren()
+        delete $(id)._source
+      }
+      $('source').title = ''
+    }
     if (s.external || s.view !== 'overview') {
       $('overview-cards').replaceChildren()
       $('overview-cards')._html = null
@@ -560,9 +591,13 @@ function refreshDisplay() {
   }
   render()
   if (s.external) load(false)
-  else if (s.view === 'devices' && data && modules[s.view]) extension.update(modules[s.view], ctx())
+  else if (s.view === 'devices' && data?.target === s.target && modules[s.view]) {
+    $('device-extension').hidden = false
+    extension.update(modules[s.view], ctx())
+  }
 }
 $('settings-options').onchange = (e) => {
+  const previousPrivacy = s.privacy
   const {
     checked,
     dataset: { option }
@@ -572,7 +607,7 @@ $('settings-options').onchange = (e) => {
     if (!checked) s.omitted.push(option)
   } else if (['privacy', 'bits', 'hour12'].includes(option)) s[option] = checked
   saveDisplay()
-  refreshDisplay()
+  refreshDisplay(previousPrivacy)
 }
 applyDisplay(null)
 try {
@@ -580,6 +615,7 @@ try {
 } catch {}
 window.addEventListener('storage', (e) => {
   if (failure === 'session' || e.key !== storeKey) return
+  const previousPrivacy = s.privacy
   try {
     applyDisplay(JSON.parse(e.newValue))
   } catch {
@@ -589,7 +625,7 @@ window.addEventListener('storage', (e) => {
     displayControls()
     showOrder()
   }
-  refreshDisplay()
+  refreshDisplay(previousPrivacy)
 })
 const actions = {
   fullscreen: async () => {
