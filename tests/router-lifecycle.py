@@ -531,6 +531,11 @@ def exercise(g, upgrade, reboot):
     active = g.effective()
     print('Active storage', active, flush=True)
     saved = g.check()
+    # A service restart in check() must not be reported as a kernel reboot.
+    initial_events = g.api('events.list')['events']
+    assert any(e['kind'] == 'system.start' for e in initial_events)
+    assert not any(e['kind'] == 'system.reboot' for e in initial_events)
+    assert g.api('system.status')['timeSync'] in ('synchronized', 'unsynchronized')
     assert g.effective() == active
     if reboot:
         g.stop(True)
@@ -539,6 +544,9 @@ def exercise(g, upgrade, reboot):
         g.authorize()
         assert g.api('system.status')['profile']=='lite'
         assert g.api('storage.status')['lastSave']>=saved
+        events = g.api('events.list')['events']
+        assert sum(e['kind'] == 'system.reboot' for e in events) == 1
+        print('PASS separate kernel reboot, daemon restart and clock evidence', flush=True)
         assert g.effective() == active
         print('Boot persistence passed',flush=True)
     g.mounted_history()

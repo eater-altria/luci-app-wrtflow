@@ -160,6 +160,7 @@ func newService(ctx context.Context, c serviceOptions, now func() time.Time) (*s
 }
 
 func (app *service) startHistory() {
+	recordBoot(app.r, "/proc/sys/kernel/random/boot_id")
 	if app.sys.clock.Load() {
 		app.disk.perform(diskJob{op: "reload", config: app.disk.options.Load(), at: app.r.now().Unix()})
 	}
