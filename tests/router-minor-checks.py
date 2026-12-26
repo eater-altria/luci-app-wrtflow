@@ -27,6 +27,10 @@ def snapshots(fault):
         entry['i'] = 1
     if fault == 'disk since':
         entry['s'] = 21
+    if fault == 'valid samples':
+        entry['p'] = [23, 27, 30, 41]
+    if fault == 'sample at end':
+        entry['p'] = [42]
     base = {key: dict(Addresses=[dict(addr, ip='192.0.2.33'), addr], Host='A&B')}
 
     def encode(data):
@@ -38,6 +42,8 @@ def snapshots(fault):
     raw = encode(base)
     digest = '0'*64 if fault == 'binding' else hashlib.sha256(raw).hexdigest()
     evidence = {key: dict(a=[entry])} if fault != 'disk key' else {}
+    if fault == 'orphan evidence':
+        evidence['d:02:34:00:00:00:02'] = dict(o=30)
     extra = pack(encode(dict(base=digest, evidence=evidence)))
     if fault == 'gzip':
         extra = b'not gzip'
@@ -60,6 +66,20 @@ class Minor(unittest.TestCase):
         with self.assertRaises(AssertionError):
             check(data, False)
 
+    def test_valid_sample_history(self):
+        files = snapshots('valid samples')
+        g = Mock()
+        g.shell.side_effect = [blob.hex() for blob in files]
+        minor['verify_snapshot'](g, [hashlib.sha256(b).hexdigest() for b in files], 22, 42)
+
+    def test_unrestorable_snapshot(self):
+        for fault in ('sample at end', 'orphan evidence'):
+            files = snapshots(fault)
+            g = Mock()
+            g.shell.side_effect = [blob.hex() for blob in files]
+            with self.subTest(fault=fault), self.assertRaisesRegex(AssertionError, 'snapshot'):
+                minor['verify_snapshot'](g, [hashlib.sha256(b).hexdigest() for b in files], 22, 42)
+
     def test_online_chain(self):
         self.online_chain()
 
@@ -71,6 +91,11 @@ class Minor(unittest.TestCase):
                                ('gzip', 'snapshot'), ('truncated', 'snapshot'), ('binding', 'snapshot'),
                                ('disk owner', 'snapshot'), ('disk index', 'snapshot'), ('disk time', 'snapshot'),
                                ('disk key', 'snapshot'), ('disk since', 'snapshot'),
+                               ('missing since', 'since'), ('changed since', 'since'),
+                               ('restart at', 'address time'), ('restart pid', 'process not replaced'),
+                               ('restart profile', 'profile lost'), ('restart damaged', 'damaged'),
+                               ('restart warning', 'system.storage'), ('restart policy', 'interval'),
+                               ('restart uci', 'UCI changed'), ('restart history', 'bytes changed'),
                                ('old address', 'address'), ('policy', 'interval'),
                                ('uci', 'UCI changed'), ('history', 'bytes changed')]:
             with self.subTest(fault=fault), patch('time.sleep'), self.assertRaisesRegex(AssertionError, message):
@@ -82,24 +107,34 @@ class Minor(unittest.TestCase):
         g.json.return_value = dict(first=10, last=20, covered=10, total={'down': 1, 'up': 0})
         g.effective.return_value = '/usr/lib/wrtflow/.wrtflow-v2/wrtflow'
         g.expected = {minor['V1']: 'a'*64}
-        g.running.side_effect = [11, 12, 13]
+        g.running.side_effect = [11, 12, 12 if fault == 'restart pid' else 14, 14, 13]
+        restarted = False
         windows = []
         lease = False
         base, extra = snapshots(fault)
 
         def query(start, end):
-            if end == 20 + len(windows)*10 + 10:
+            if end == (30, 40, 53, None)[len(windows)]:
                 windows.append((start, end))
             lost = fault == 'history' and len(windows) == 3 and end == 40
+            if restarted and len(windows) == 2 and fault == 'restart history' and end == 40:
+                lost = True
             return dict(covered=end-start, total={'down': 0 if lost else start//10, 'up': 0})
 
         def api(method, *args):
+            restoring = restarted and len(windows) == 2
             if method == 'devices.list':
                 if fault == 'missing profile' and len(windows) == 3:
                     return {'devices': []}
                 addr = dict(key='d:'+minor['MAC'], ip='192.0.2.34', at=22)
                 if len(windows) == 2 and lease and fault != 'no repeat':
                     addr.update(since=22, at=28 if fault == 'stale' else 42)
+                if restoring:
+                    if fault == 'restart profile':
+                        return {'devices': []}
+                    addr['at'] = 41 if fault == 'restart at' else 42
+                    if fault != 'missing since':
+                        addr['since'] = 23 if fault == 'changed since' else 22
                 if len(windows) == 3 and fault != 'old address':
                     addr['at'] = 42
                     if fault == 'owner':
@@ -110,12 +145,15 @@ class Minor(unittest.TestCase):
                                     'first': 22, 'addresses': [addr]}]}
             if method == 'events.list':
                 events = [dict(kind='system.storage', level='info', key='save')]
-                if fault == 'warning' and len(windows) == 3:
+                if (fault == 'warning' and len(windows) == 3) or (restoring and fault == 'restart warning'):
                     events.append(dict(kind='system.storage', level='warning', key='devices'))
                 return {'events': events}
             if method == 'system.status':
                 interval = 5 if fault == 'policy' and len(windows) == 3 else 2
-                return dict(last=30+10*len(windows), profile='lite', interval=interval, saveMinutes=10)
+                if restoring and fault == 'restart policy':
+                    interval = 5
+                end = 53 if g.authorize.call_count == 4 else 40 if restarted else 30 + 10*len(windows)
+                return dict(last=end, profile='lite', interval=interval, saveMinutes=10)
             if method == 'traffic.diagnostics':
                 wan = dict(seconds=10, down=2+len(windows), up=0)
                 data = dict(difference=dict(seconds=10), meters={'wan': wan})
@@ -126,7 +164,19 @@ class Minor(unittest.TestCase):
         g.api.side_effect = api
         g.query.side_effect = query
         def shell(cmd):
-            nonlocal lease
+            nonlocal lease, restarted
+            self.assertLess(len(cmd.encode()) + 90, 512)
+            if cmd == '/etc/init.d/wrtflow restart':
+                self.assertFalse(lease)
+                self.assertFalse(restarted)
+                self.assertEqual(len(windows), 2)
+                self.assertEqual(sum(c.args[0] == 'devices.update' for c in g.api.call_args_list), 2)
+                restarted = True
+            if restarted and len(windows) == 2:
+                if fault == 'restart damaged' and '.damaged' in cmd:
+                    return 'damaged'
+                if fault == 'restart uci' and cmd.endswith('uci export wrtflow | sha256sum'):
+                    return 'c'*64 + '  -'
             if cmd == minor['LEASE']:
                 lease = True
             if cmd == minor['REMOVE_LEASE']:
@@ -146,6 +196,8 @@ class Minor(unittest.TestCase):
                 return b + '\n' + ('missing' if fault == 'no save' else e)
             self.assertNotIn('.apk-new', cmd)
             if cmd == 'date +%s':
+                if restarted:
+                    return '43' if len(windows) == 2 else '53'
                 return '42' if lease and len(windows) == 2 else str(20+10*len(windows))
             return 'h-original'
 
@@ -154,17 +206,22 @@ class Minor(unittest.TestCase):
         with patch.dict(minor['exercise'].__globals__, replace=swap):
             minor['exercise'](g)
         self.assertEqual([c.args[1:] for c in swap.call_args_list],
-                         [('2.0.0-r1', 10), ('2.0.0-r2', 11), ('2.0.0-r1', 12)])
+                         [('2.0.0-r1', 10), ('2.0.0-r2', 11), ('2.0.0-r1', 14)])
+        self.assertTrue(restarted)
+        g.shell.assert_any_call('test ! -e /proc/12')
+        self.assertEqual(g.authorize.call_count, 4)
+        self.assertEqual(g.effective.call_count, 4)
         self.assertEqual([c.args for c in g.query.call_args_list],
                          [(20, 30), (10, 20), (30, 40), (10, 20), (20, 30),
-                          (40, 50), (10, 20), (20, 30), (30, 40)])
+                          (10, 20), (20, 30), (30, 40),
+                          (43, 53), (10, 20), (20, 30), (30, 40)])
         g.uninstall.assert_not_called()
         self.assertFalse(lease)
         updates = [c.args for c in g.api.call_args_list if c.args[0] == 'devices.update']
         self.assertEqual(updates, [('devices.update', {'keys': ['d:'+minor['MAC']],
                                                       'profile': minor['PROFILE']}, True)] * 2)
         self.assertEqual(sum(call.args[0].endswith('uci export wrtflow | sha256sum')
-                             for call in g.shell.call_args_list), 4)
+                             for call in g.shell.call_args_list), 5)
 
     def test_snapshot_shell(self):
         # Exercise the exact shell quoting and the console framing budget.

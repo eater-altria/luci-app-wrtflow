@@ -213,6 +213,7 @@ def verify_snapshot(g, digests, previous, at):
         extra, _ = read_snapshot(g, 'devices-extra', digests[1])
         key = 'd:' + MAC
         rows = base[key]['Addresses']
+        assert extra['evidence'].keys() <= base.keys()
         entries = extra['evidence'][key]['a']
         assert extra['base'] == digest and 0 < len(entries) <= len(rows) <= 8
         last = 0
@@ -224,6 +225,12 @@ def verify_snapshot(g, digests, previous, at):
             row = rows[i-1]
             if row.get('ip') == IP and row.get('key') == key and row.get('at') == at:
                 assert type(row['at']) is int and type(entry['s']) is int and entry['s'] == previous
+                samples = entry.get('p', [])
+                assert isinstance(samples, list) and len(samples) <= 4
+                prior = previous
+                for stamp in samples:
+                    assert type(stamp) is int and prior < stamp < at
+                    prior = stamp
                 found = True
         assert found
     except (AssertionError, ValueError, KeyError, TypeError, AttributeError, RuntimeError, zlib.error):
@@ -266,6 +273,33 @@ def active_uci(g):
     digest = g.shell('uci export wrtflow >/dev/null && uci export wrtflow | sha256sum')
     assert digest and digest.split()[0] != hashlib.sha256(b'').hexdigest(), 'empty UCI export'
     return digest
+
+
+def verify_retained(g, pid, uci, original, windows):
+    assert active_uci(g) == uci, 'UCI changed'
+    assert life['v1_hashes'](g) == original
+    for window in windows:
+        life['verify_range'](g, window)
+    assert g.running() == pid, 'unexpected service replacement'
+
+
+def restart_r2(g, pid, first, since, at):
+    # Only the installed daemon can prove the full evidence was accepted.
+    g.shell('/etc/init.d/wrtflow restart')
+    new = g.running()
+    assert new != pid, 'r2 process not replaced'
+    g.shell(f'test ! -e /proc/{pid}')
+    g.authorize()
+    assert g.effective() == '/usr/lib/wrtflow/.wrtflow-v2/wrtflow'
+    verify_system(g.api('system.status'))
+    check_private_state(g)
+    device = profile(g)
+    assert device and PROFILE.items() <= device['profile'].items(), 'profile lost after restart'
+    assert device['first'] == first, 'device discovery time changed after restart'
+    row = address(g, device)
+    assert row['at'] == at, 'address time lost after restart'
+    assert type(row.get('since')) is int and row['since'] == since, 'address since lost after restart'
+    return new
 
 
 def exercise(g):
@@ -319,14 +353,15 @@ def exercise(g):
             assert device['first'] == first, 'device discovery time changed'
             assert address(g, device).get('at') == observed, 'saved address lost'
             if version == R2:
-                observed = save_evidence(g, observed)
+                since = observed
+                observed = save_evidence(g, since)
                 check_private_state(g)
-        assert active_uci(g) == uci, 'UCI changed'
-        assert life['v1_hashes'](g) == original
-        for window in windows:
-            life['verify_range'](g, window)
+        verify_retained(g, pid, uci, original, windows)
         windows.append(fresh)
-        assert g.running() == pid
+        if version == R2:
+            pid = restart_r2(g, pid, first, since, observed)
+            verify_retained(g, pid, uci, original, windows)
+            print('PASS r2 restart and evidence restore', flush=True)
         print('PASS', version, 'history windows', len(windows), 'new sample', fresh, flush=True)
 
 
