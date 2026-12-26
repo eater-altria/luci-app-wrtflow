@@ -1,0 +1,555 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"os"
+	"path/filepath"
+	"slices"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+type storageConfig struct {
+	Days        int    `json:"days"`
+	LimitMiB    int    `json:"limitMiB"`
+	BackupDir   string `json:"backupDir"`
+	BackupMount string `json:"backupMount"`
+	BackupHours int    `json:"backupHours"`
+	BackupCount int    `json:"backupCount"`
+}
+
+type backupEntry struct {
+	Name  string `json:"name"`
+	Kind  string `json:"kind"`
+	Bytes int64  `json:"bytes"`
+	At    int64  `json:"at"`
+}
+
+type diskStatus struct {
+	Path          string        `json:"path"`
+	Bytes         int64         `json:"bytes"`
+	Limit         int64         `json:"limit"`
+	Earliest      int64         `json:"earliest"`
+	EstimatedDays *float64      `json:"estimatedDays"`
+	Written       int64         `json:"writtenBytes"`
+	LastSave      int64         `json:"lastSave"`
+	Problem       string        `json:"problem"`
+	Busy          bool          `json:"busy"`
+	LastOp        string        `json:"lastOp"`
+	LastResult    string        `json:"lastResult"`
+	LastAt        int64         `json:"lastAt"`
+	Backups       []backupEntry `json:"backups"`
+	NextBackup    int64         `json:"nextBackup"`
+}
+
+type diskJob struct {
+	op, name string
+	config   *storageConfig
+	at       int64
+}
+
+// Only the disk worker accesses Store and its mount identities. No disk I/O
+// occurs in sampling, public reads or while holding the history lock.
+type diskWorker struct {
+	server      *Server
+	r           *Runtime
+	sys         *systemService
+	store       *Store
+	state       *stateStore
+	defaults    storageConfig
+	options     atomic.Pointer[storageConfig]
+	mu          sync.Mutex
+	status      diskStatus
+	jobs        chan diskJob
+	loaded      bool
+	lastCompact int64
+	guards      map[string]*Store
+	rebase      atomic.Bool
+}
+
+func validMount(dir, mount string) bool {
+	if mount == "" {
+		return true
+	}
+	return len(mount) <= 240 && filepath.Clean(mount) == mount && strings.HasPrefix(mount, "/mnt/") && strings.HasPrefix(dir+"/", mount+"/") && !strings.ContainsAny(mount, "\x00\n\r")
+}
+
+func (d *diskWorker) backupMount(c *storageConfig) string {
+	if c.BackupDir == "" || c.BackupDir == d.store.dir {
+		return d.store.expectedMount()
+	}
+	guard := Store{dir: c.BackupDir, mountPoint: c.BackupMount}
+	return guard.expectedMount()
+}
+
+func (d *diskWorker) validate(raw json.RawMessage) (any, error) {
+	c := d.defaults
+	if decodeArgs(raw, &c) != nil || c.Days < 1 || c.Days > 36500 || c.LimitMiB < 1 || c.LimitMiB > 4096 ||
+		c.BackupHours < 0 || c.BackupHours > 8760 || c.BackupCount < 1 || c.BackupCount > 32 ||
+		!validMount(c.BackupDir, c.BackupMount) || len(c.BackupDir) > 240 || c.BackupDir != "" && !validStorage(c.BackupDir) {
+		return nil, errInvalid
+	}
+	return c, nil
+}
+
+func (d *diskWorker) module() Module {
+	return Module{Validate: d.validate, Apply: func(r *Runtime, v any) {
+		c := v.(storageConfig)
+		d.options.Store(&c)
+		d.mu.Lock()
+		d.status.Limit = int64(c.LimitMiB) * MiB
+		d.status.NextBackup = 0
+		if c.BackupHours > 0 {
+			d.status.NextBackup = r.now().Unix() + int64(c.BackupHours)*hour
+		}
+		d.mu.Unlock()
+	}, Read: d.read, Write: d.write}
+}
+
+func (d *diskWorker) info() diskStatus {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.status
+}
+
+func (d *diskWorker) read(ctx context.Context, r *Runtime, op string, raw json.RawMessage) (any, error) {
+	if op != "status" {
+		return nil, errMethod
+	}
+	if decodeArgs(raw, &struct{}{}) != nil {
+		return nil, errInvalid
+	}
+	st := d.info()
+	d.server.RLock()
+	st.Earliest = d.server.h.first()
+	d.server.RUnlock()
+	if st.Bytes > 0 && st.LastSave > st.Earliest && st.Earliest > 0 {
+		days := min(float64(d.options.Load().Days), float64(st.LastSave-st.Earliest)/float64(day)*float64(st.Limit)/float64(st.Bytes))
+		st.EstimatedDays = &days
+	}
+	return st, nil
+}
+
+func (d *diskWorker) write(ctx context.Context, r *Runtime, op string, raw json.RawMessage) (any, error) {
+	var name string
+	switch op {
+	case "restore", "delete":
+		var q struct {
+			Name    string `json:"name"`
+			Confirm string `json:"confirm"`
+		}
+		if decodeArgs(raw, &q) != nil || q.Confirm != op || len(q.Name) > 100 {
+			return nil, errInvalid
+		}
+		name = q.Name
+		if _, _, err := d.resolve(d.options.Load(), name); err != nil {
+			return nil, errInvalid
+		}
+	case "maintain":
+		var q struct {
+			Confirm string `json:"confirm"`
+		}
+		if decodeArgs(raw, &q) != nil || q.Confirm != op {
+			return nil, errInvalid
+		}
+	case "backup":
+		if decodeArgs(raw, &struct{}{}) != nil {
+			return nil, errInvalid
+		}
+	default:
+		return nil, errMethod
+	}
+	if !d.sys.clock.Load() || d.rebase.Load() {
+		return nil, errors.New("clock_unstable")
+	}
+	if !d.queue(op, name, r.now().Unix()) {
+		return nil, errors.New("busy")
+	}
+	return map[string]bool{"accepted": true}, nil
+}
+
+// A single outstanding task prevents repeated clicks from triggering multiple
+// restores. Capture the policy at enqueue time, including its backup directory.
+func (d *diskWorker) queue(op, name string, now int64) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.status.Busy {
+		return false
+	}
+	select {
+	case d.jobs <- diskJob{op, name, d.options.Load(), now}:
+		d.status.Busy = true
+		d.status.LastOp, d.status.LastAt, d.status.LastResult = op, now, "running"
+		return true
+	default:
+		return false
+	}
+}
+
+func (d *diskWorker) directories(c *storageConfig) map[string]string {
+	dest := c.BackupDir
+	if dest == "" {
+		dest = d.store.dir
+	}
+	dirs := map[string]string{"manual": dest, "scheduled": filepath.Join(dest, "scheduled", "wrtflow")}
+	if dest != d.store.dir {
+		dirs["local"] = d.store.dir
+	}
+	return dirs
+}
+
+func (d *diskWorker) resolve(c *storageConfig, name string) (dir, file string, err error) {
+	kind, base, ok := strings.Cut(name, "/")
+	dir = d.directories(c)[kind]
+	if !ok || dir == "" || !backupName.MatchString(base) || len(base) > 80 {
+		return "", "", errInvalid
+	}
+	return dir, base, nil
+}
+
+// Never create a missing path merely to list, remove or restore a backup.
+func (d *diskWorker) checkSource(dir string) error {
+	if dir == d.store.dir {
+		return d.store.check()
+	}
+	fi, err := os.Lstat(dir)
+	if err != nil {
+		return err
+	}
+	if d.guards == nil {
+		d.guards = map[string]*Store{}
+	}
+	if d.guards[dir] == nil || d.guards[dir].mountPoint != d.store.backupMountPoint {
+		d.guards[dir] = &Store{dir: dir, identity: fi, mountPoint: d.store.backupMountPoint}
+	}
+	return d.guards[dir].check()
+}
+
+func (d *diskWorker) inventory(c *storageConfig) ([]backupEntry, error) {
+	d.store.backupMountPoint = d.backupMount(c)
+	var problem error
+	files := []backupEntry{}
+	dirs := d.directories(c)
+	for path := range d.guards {
+		if path != dirs["manual"] && path != dirs["scheduled"] {
+			delete(d.guards, path)
+		}
+	}
+	for kind, dir := range dirs {
+		if err := d.checkSource(dir); err != nil {
+			if !os.IsNotExist(err) {
+				problem = err
+			}
+			continue
+		}
+		f, err := os.Open(dir)
+		if err != nil {
+			problem = err
+			continue
+		}
+		entries, err := f.ReadDir(16385)
+		f.Close()
+		if err != nil && len(entries) == 0 && !errors.Is(err, io.EOF) {
+			problem = err
+			continue
+		}
+		if len(entries) > 16384 {
+			problem = errors.New("backup_directory_limit")
+			continue
+		}
+		for _, item := range entries {
+			if !backupName.MatchString(item.Name()) || item.Type()&os.ModeSymlink != 0 {
+				continue
+			}
+			fi, err := item.Info()
+			if err != nil || !fi.Mode().IsRegular() {
+				continue
+			}
+			at, err := strconv.ParseInt(strings.Split(item.Name(), "-")[1], 10, 64)
+			if err != nil || at <= 0 {
+				continue
+			}
+			files = append(files, backupEntry{Name: kind + "/" + item.Name(), At: at, Bytes: fi.Size(), Kind: kind})
+		}
+	}
+	sort.Slice(files, func(i, j int) bool {
+		if files[i].At == files[j].At {
+			return files[i].Name > files[j].Name
+		}
+		return files[i].At > files[j].At
+	})
+	return files, problem
+}
+
+func (d *diskWorker) rotate(c *storageConfig) error {
+	list, err := d.inventory(c)
+	if err != nil {
+		return err
+	}
+	count := 0
+	for _, e := range list {
+		if e.Kind == "scheduled" {
+			count++
+			if count > c.BackupCount {
+				if err := d.remove(c, e.Name); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func (d *diskWorker) remove(c *storageConfig, name string) error {
+	dir, base, err := d.resolve(c, name)
+	if err != nil {
+		return err
+	}
+	if err = d.checkSource(dir); err != nil {
+		return err
+	}
+	path := filepath.Join(dir, base)
+	fi, err := os.Lstat(path)
+	if err != nil || !fi.Mode().IsRegular() {
+		return errInvalid
+	}
+	if err = os.Remove(path); err != nil {
+		return err
+	}
+	return syncDirectory(dir)
+}
+
+func (s *Server) freeze() *History {
+	s.Lock()
+	defer s.Unlock()
+	return s.h.checkpoint()
+}
+
+// Swap a validated disk snapshot in one short transaction. Never attribute a
+// frame twice when sampling continued during a restore or delayed mount.
+func (s *Server) install(h *History, cutoff, now int64) {
+	s.Lock()
+	defer s.Unlock()
+	old := s.h
+	lo := max(cutoff, h.last())
+	old.visit(lo, now+1, func(f Frame) {
+		if f.Start < lo || f.End > now || f.Start < h.last() {
+			return
+		}
+		var missing bool
+		for _, v := range f.Values {
+			if v.Key == "wan" {
+				continue
+			}
+			if _, ok := h.entities[v.Key]; !ok && len(h.entities) >= maxEntities {
+				missing = true
+				break
+			}
+			if e, ok := old.entities[v.Key]; ok {
+				h.entities[v.Key] = e
+			}
+		}
+		if missing {
+			h.limited = true
+			return
+		}
+		h.insert(len(h.tiers)-1, f, old.peaks[f.Start])
+		h.age(f.End)
+	})
+	s.h = h
+	s.cached = nil
+}
+
+func (d *diskWorker) load(c *storageConfig, now int64) error {
+	d.store.limit = int64(c.LimitMiB) * MiB
+	h := newHistory(c.Days)
+	budget := profiles[d.sys.options.Load().Profile]
+	h.setBudget(budget.Readings, budget.Frames)
+	if err := d.store.load(h, now); err != nil {
+		return err
+	}
+	d.server.install(h, 0, d.r.now().Unix())
+	d.loaded = true
+	return nil
+}
+
+func (d *diskWorker) save(c *storageConfig, now int64, compact bool) (int64, error) {
+	d.store.limit = int64(c.LimitMiB) * MiB
+	frozen := d.server.freeze()
+	err := d.store.save(frozen, now, compact)
+	if err == nil && compact {
+		d.lastCompact = now / day
+	}
+	return frozen.last(), err
+}
+
+func (d *diskWorker) synchronize(err error) {
+	d.server.Lock()
+	d.store.status(&d.server.status, err)
+	d.server.Unlock()
+}
+
+func (d *diskWorker) refresh(c *storageConfig, now int64) {
+	files, err := d.inventory(c)
+	if len(files) > 512 {
+		files = slices.Clone(files[:512])
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	st := &d.status
+	st.Path, st.Bytes, st.Limit, st.Written, st.LastSave = d.store.dir, d.store.usage, d.store.limit, d.store.writtenBytes, d.store.saved
+	st.Problem = d.server.currentStatus().StoreError
+	if err != nil && st.Problem == "" {
+		st.Problem = "backup_unavailable"
+	}
+	st.Backups = files
+	if c.BackupHours > 0 && c == d.options.Load() {
+		for _, item := range files {
+			if item.Kind == "scheduled" && item.At <= now {
+				st.NextBackup = item.At + int64(c.BackupHours)*hour
+				break
+			}
+		}
+	}
+}
+
+func (d *diskWorker) execute(j diskJob) error {
+	c, now := j.config, d.r.now().Unix()
+	if !d.sys.clock.Load() {
+		return errors.New("clock_unstable")
+	}
+	d.store.backupMountPoint = d.backupMount(c)
+	if d.rebase.Swap(false) || !d.loaded {
+		if err := d.load(c, now); err != nil {
+			d.loaded = false
+			d.synchronize(err)
+			return err
+		}
+	}
+	if j.op == "reload" {
+		d.synchronize(nil)
+		return nil
+	}
+	if j.op == "delete" {
+		return d.remove(c, j.name)
+	}
+	cutoff, err := d.save(c, now, j.op == "maintain" || d.lastCompact != now/day)
+	if err == nil && j.op == "save" && d.state != nil {
+		err = d.state.save(d.r, "")
+	}
+	d.synchronize(err)
+	if err != nil {
+		return err
+	}
+	switch j.op {
+	case "backup", "scheduled":
+		dest := d.directories(c)["manual"]
+		if j.op == "scheduled" {
+			dest = d.directories(c)["scheduled"]
+		}
+		if _, err = d.store.backup(dest, now); err != nil {
+			return err
+		}
+		if j.op == "scheduled" {
+			return d.rotate(c)
+		}
+	case "restore":
+		dir, base, e := d.resolve(c, j.name)
+		if e != nil {
+			return e
+		}
+		if e = d.checkSource(dir); e != nil {
+			return e
+		}
+		next, e := d.store.restore(filepath.Join(dir, base), now)
+		if e != nil {
+			if _, pending := os.Lstat(filepath.Join(d.store.dir, journal)); pending == nil {
+				d.loaded = false
+				d.synchronize(e)
+			}
+			return e
+		}
+		d.server.install(next, cutoff, d.r.now().Unix())
+		d.synchronize(nil)
+	}
+	return nil
+}
+
+func (d *diskWorker) perform(j diskJob) {
+	err := d.execute(j)
+	now := d.r.now().Unix()
+	if d.loaded {
+		d.refresh(d.options.Load(), now)
+	}
+	d.mu.Lock()
+	prior := d.status.Problem
+	d.status.Busy = false
+	d.status.LastAt = now
+	d.status.LastResult = "ok"
+	if err != nil {
+		d.status.LastResult = "failed"
+		if !d.loaded {
+			d.status.Problem = "unavailable"
+		}
+	}
+	if j.op == "scheduled" && j.config == d.options.Load() {
+		d.status.NextBackup = now + int64(j.config.BackupHours)*hour
+		if err != nil {
+			d.status.NextBackup = now + 3600
+		}
+	}
+	d.mu.Unlock()
+	if err != nil {
+		if prior != "unavailable" || j.op != "save" {
+			d.r.Emit("system.storage", j.op, "存储操作未完成，请检查路径、容量、挂载和归档完整性", "warning")
+		}
+	} else if j.op != "save" && j.op != "reload" {
+		d.r.Emit("system.storage", j.op, "存储操作已完成", "info")
+	}
+}
+
+func (d *diskWorker) run(ctx context.Context, done chan<- struct{}) {
+	defer close(done)
+	tick := time.NewTicker(time.Second)
+	defer tick.Stop()
+	last := time.Now()
+	for {
+		select {
+		case <-ctx.Done():
+			select {
+			case j := <-d.jobs:
+				d.perform(j)
+			default:
+			}
+			if d.sys.clock.Load() {
+				d.perform(diskJob{op: "save", config: d.options.Load(), at: d.r.now().Unix()})
+			}
+			return
+		case job := <-d.jobs:
+			d.perform(job)
+			if job.op == "save" {
+				last = time.Now()
+			}
+		case <-tick.C:
+			if !d.sys.clock.Load() {
+				continue
+			}
+			st := d.info()
+			now := d.r.now().Unix()
+			if d.rebase.Load() || !d.loaded && now-st.LastAt >= 60 {
+				d.queue("reload", "", now)
+			} else if time.Since(last) >= time.Duration(d.sys.options.Load().SaveMinutes)*time.Minute {
+				d.queue("save", "", now)
+			} else if st.NextBackup > 0 && st.NextBackup <= now {
+				d.queue("scheduled", "", now)
+			}
+		}
+	}
+}

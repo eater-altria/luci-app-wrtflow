@@ -119,6 +119,8 @@ type Runtime struct {
 	events    []Event
 	seq       uint64
 	notices   chan Event
+	backlog   []Event
+	dropped   uint64
 	changed   chan struct{}
 	modules   map[string]Module
 	order     []string
@@ -207,9 +209,15 @@ func (r *Runtime) Emit(kind, key, message, level string) {
 	r.events = append(r.events, e)
 	close(r.changed)
 	r.changed = make(chan struct{})
-	select {
-	case r.notices <- e:
-	default:
+	// A fresh neighbour dump can report the entire network in one round.
+	// Keep the common path small, in order, and never block an observer.
+	if len(r.backlog) == 0 && len(r.notices) < cap(r.notices) {
+		r.notices <- e
+	} else if len(r.backlog) < 2048 {
+		r.backlog = append(r.backlog, e)
+	} else {
+		r.dropped++
+		r.signals["runtime"] = map[string]float64{"eventDrops": float64(r.dropped)}
 	}
 	r.mu.Unlock()
 }
@@ -241,6 +249,16 @@ func (r *Runtime) run(ctx context.Context) *sync.WaitGroup {
 			case <-ctx.Done():
 				return
 			case e := <-r.notices:
+				r.mu.Lock()
+				if len(r.backlog) > 0 {
+					r.notices <- r.backlog[0]
+					r.backlog[0] = Event{}
+					r.backlog = r.backlog[1:]
+					if len(r.backlog) == 0 {
+						r.backlog = nil
+					}
+				}
+				r.mu.Unlock()
 				for _, k := range r.order {
 					if fn := r.modules[k].Event; fn != nil {
 						fn(r, e)

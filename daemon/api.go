@@ -38,13 +38,14 @@ var methodPattern = regexp.MustCompile(`^[a-z]{1,24}\.[a-z][a-zA-Z0-9_]{0,31}$`)
 var codePattern = regexp.MustCompile(`^[a-z][a-z0-9_]{0,47}$`)
 
 type gateway struct {
-	r      *Runtime
-	config *settings
-	state  *stateStore
-	manage sync.Mutex
-	group  sync.WaitGroup
-	life   context.Context
-	stream chan struct{}
+	r           *Runtime
+	config      *settings
+	state       *stateStore
+	manage      sync.Mutex
+	group       sync.WaitGroup
+	life        context.Context
+	stream      chan struct{}
+	readerLimit func() int
 }
 
 func errorCode(err error) string {
@@ -204,6 +205,8 @@ func (g *gateway) reply(c net.Conn, write bool) {
 	}
 	end := time.Now().Add(ttl)
 	c.SetDeadline(end)
+	stop := context.AfterFunc(g.life, func() { c.SetDeadline(time.Now()) })
+	defer stop()
 	// Exactly one complete newline-delimited frame per connection.
 	raw, err := bufio.NewReader(io.LimitReader(c, maxRequest+1)).ReadBytes('\n')
 	if err != nil || !json.Valid(raw) {
@@ -224,11 +227,12 @@ func (g *gateway) accept(l net.Listener, write bool, n int) {
 		if err != nil {
 			return
 		}
-		select {
-		case slots <- struct{}{}:
+		allowed := write || g.readerLimit == nil || len(slots) < g.readerLimit()
+		if allowed && len(slots) < cap(slots) {
+			slots <- struct{}{}
 			g.group.Add(1)
 			go func() { defer g.group.Done(); defer func() { <-slots }(); g.reply(c, write) }()
-		default:
+		} else {
 			c.SetWriteDeadline(time.Now().Add(100 * time.Millisecond))
 			_, _ = io.WriteString(c, "{\"version\":1,\"error\":\"busy\"}\n")
 			c.Close()
