@@ -14,3 +14,50 @@
 | J | 安装、升级、保留配置、启停、自启、卸载、回滚、重复构建 | 独立镜像、包内容检查、脚本和历史回归 |
 
 基线为 Apple M4，Go 1.26.12，原有 `go test -race ./...` 与 `go vet ./...` 通过。原 90 天、48 列模拟查询三次为 4.76、4.82、4.81 ms/op，每次分配 38,448 字节。
+
+## 在干净的开发机上复现
+
+所有命令从项目根目录运行。请在单独工作副本中顺序执行。制包、浏览器和性能脚本共用 `build/` 和 `.work/`。准备镜像时联网，实际测试只使用回环、临时目录和隔离客机。不要将脚本中的测试接口改成家庭路由器地址。
+
+### 环境与输入
+
+安装 Go 1.23 或更新版本、Node.js 22、npm、Python 3.9+、Chrome、curl、shasum、Git、cpio、bsdtar、find、`qemu-system-x86_64` 与 `qemu-system-aarch64`。如果系统默认 tar 是 GNU tar，另装 bsdtar。ARM64 macOS 可使用 HVF，其他宿主使用 TCG。实际版本及测量条件见[测试报告](TEST_REPORT.md)。
+
+```sh
+npm ci
+python3 tools/package-fetch.py
+python3 tools/router-inputs.py --fetch-images
+```
+
+- `package-fetch.py` 按 [清单](tools/package-images.json)获取两份 Alpine 输入和一份 OpenWrt 24.10.4 根文件系统。
+- `router-inputs.py` 按 [生命周期脚本](tests/router-lifecycle.py)中的摘要准备 ImmortalWrt 25.12.2 的 [ARM64](https://downloads.immortalwrt.org/releases/25.12.2/targets/armsr/armv8/) 和 [x86-64](https://downloads.immortalwrt.org/releases/25.12.2/targets/x86/64/) 两套 `generic-kernel.bin`、`generic-ext4-rootfs.img.gz`。允许从可信镜像手动下载，保留包含版本和平台前缀的原文件名，放到 `.work/vm/`。内容仍须通过固定 SHA-256 校验。
+- 默认升级夹具来自本地 Git 对象 `8339e9c`。在包含该对象的完整仓库运行 `sh tools/verify.sh legacy`。若使用源码压缩包，请另外准备可信原版源码目录，依次执行 `ARCH=aarch64_generic sh tools/legacy-package.sh /path/to/v1` 和 `ARCH=x86_64 sh tools/legacy-package.sh /path/to/v1`。不得用 2.x 源码修改版本号代替原版。详见[旧包重建](contracts/legacy-package.md)。
+- 如已有经过校验的原版发布包，可在下方 `router` 或 `all` 命令前设置 `PREVIOUS_DIR=dist`，跳过重建。目录中需同时有 `luci-app-wrtflow-1.1.0-r3.aarch64_generic.apk` 和 `luci-app-wrtflow-1.1.0-r3.x86_64.apk`。默认目录是 `.work/legacy/`。不要信任未知来源的包和配套摘要。
+
+### 验收入口
+
+准备好输入后可运行 `sh tools/verify.sh all`，也可依次执行以下各项。
+
+```sh
+sh tools/verify.sh backend
+sh tools/verify.sh browser
+sh tools/verify.sh package
+sh tools/verify.sh router
+sh tools/verify.sh bench
+```
+
+| 阶段 | 验收条件和输出 |
+| --- | --- |
+| backend | 启用 `wrtflow_integration` 与竞态检测，核对 `.work/checks/go.list` 和 `go.jsonl`。仅有 6 个依赖缩限的用例允许首次跳过。改用 Go overlay 跑齐容量、冲突中断和版本保护。另跑质量、网络、传输及 HTTP 负例 |
+| browser | 原版网页、功能模块、外壳交互、全平台布局、实际写入、跨标签和首屏判定。`.work/platform/` 下的 `matrix.json`、`contrast.json`、`actions.json` 和截图供复核。合成样本由本地 Go 服务提供 |
+| package | 两种架构各构建两次 APK 和 IPK 并比较哈希。测试真实包管理器的安装、升级、配置保留和卸载。最后重新构建 ARM64，`build/arch` 必须为 `aarch64_generic`。`.work/checks/current.sha256` 绑定两份 APK 和网络测试用守护程序 |
+| router | 预检两套固件、两个旧包、两个新包与本地 ARM64 程序。两个架构均跑新装、带数据在线升级、重启、挂载和回退。ARM64 另测 256 MiB 下的传输、身份、双出口、双栈、VLAN、回流、卸载、排除规则和五种回环探测。`--speed` 仅用于无网卡客机 |
+| bench | 固定查询、空闲写、活动写、每 15 分钟保存和四档规模。保存 `.work/checks/scale.jsonl` 和 `.work/browser-benchmark.json`，确认四档恢复成功和全部已发起的页面均有结果 |
+
+**独立的宿主转发诊断** 使用 `python3 tests/router-transport-http.py --ram 256 --single-forward`。它保留原始同一个 QEMU 监听端口的并发验收，连接丢失即失败。该路径与双转发、同一个客机 HTTP 服务的回环并发分别报告。处理失败时，先区分静态请求、业务请求、会话和客机进程证据。详见[传输契约](contracts/router-transport.md)。
+
+### 验收范围
+
+- 10 个页面和 9 个详情、展开、确认状态分别在 8 档宽度与两种配色运行。除自动检查外，复核图表缺测、热图强度、键盘焦点、窄屏排序与操作反馈。多标签及动态刷新另行跑，热图颜色与可访问性名称对照时暂停页面刷新。
+- 历史文件损坏、目录同步失败、挂载更换、进程中断通过故障注入验证。实际电源中断、硬件卸载、真实拨号和家用设备休眠另由目标环境验收。
+- 外部通知和集成用本地协议接收器验证，不向真实第三方投递。用户暂缓 128 MiB 专项，保留既有测试记录。当前的 256 MiB 客机结果不可推断 128 MiB 表现。

@@ -19,7 +19,7 @@ The local build is `2.0.0-r1`. Choose APK for apk-tools or IPK for opkg and matc
 
 The **网络总览** dashboard links to devices, interfaces and history. Use **流量分析** for aligned period comparisons, rankings, billing cycles, heatmaps, bandwidth percentiles and exports. Missing samples break the curve. Estimates depend on coverage. The WAN, device, proxy, speed test and service views overlap. Never add them together. Reconciliation uses common coverage and can show a negative difference. Offloading may bypass some counters.
 
-**网络服务** separates inbound DNAT from hairpin traffic. Configure a single backend address, protocol and port or enable discovery of UCI redirects. The original [relay settings](docs/relay.png) remain available for reverse proxies that create a new connection. Such rules may count the router's own requests to the same backend. They do not open ports.
+**网络服务** separates inbound DNAT from hairpin traffic. Enter a name, protocol, external port, backend address and backend port, or enable discovery of UCI redirects. A rule maps one external port to one backend port, which may differ. The original [relay settings](docs/relay.png) remain available for reverse proxies that create a new connection. Such rules may count the router's own requests to the same backend. They do not open ports.
 
 **网络质量** records WAN events and supports optional ICMP, TCP, DNS, HTTP and HTTPS probes. Active testing, speed tests, remote notifications and integrations are off by default. **告警中心** handles alerts. **外部集成** offers Prometheus, MQTT / Home Assistant, Nikki, InfluxDB and event webhooks. Nikki's live connection totals can decrease when connections close.
 
@@ -27,7 +27,7 @@ The standard profile samples every five seconds and saves every fifteen minutes.
 
 ## Build and test
 
-Use Node.js 22, npm, Go and Python 3 on the build host. The router needs no Node.js runtime, container or external database.
+Use Node.js 22, npm, Go 1.23 or later and Python 3.9 or later on the build host. The router needs no Node.js runtime, container or external database.
 
 ```sh
 npm ci
@@ -36,7 +36,7 @@ sh tools/build.sh
 FORMAT=ipk sh tools/package.sh
 ```
 
-For APK and IPK together, prepare [pinned images and QEMU](contracts/package.md) with `python3 tools/package-fetch.py` and run `APK_VM=1 FORMAT=both sh tools/package.sh` after the build. Output goes to `dist/`. Rebuild with `ARCH=x86_64` for x86-64.
+For APK and IPK together, install QEMU, bsdtar, cpio and find on the build host. Cache the [pinned images](contracts/package.md) with `python3 tools/package-fetch.py` and run `APK_VM=1 FORMAT=both sh tools/package.sh` after the build. Output goes to `dist/`. Rebuild with `ARCH=x86_64` for x86-64.
 
 `npm run preview` starts a loopback-only demo with synthetic data. Run `sh tools/verify.sh host` with Chrome installed, then see the [test matrix](TEST_MATRIX.md) for firmware checks and reproducible builds. Never include private network identifiers, access tokens or cookies in bug reports.
 
