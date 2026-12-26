@@ -82,7 +82,13 @@ func recordBoot(r *Runtime, path string) {
 		// cursors are in Unix microseconds. The date ceiling leaves room
 		// for repeated restarts and subsequent events below JS precision.
 		const maxBootCursor = 7258118400 * 1000000 // 2200-01-01 UTC
-		if decodeArgs(raw, &p) == nil && len(p.Digest) == len(digest) && p.After > 0 && p.After <= maxBootCursor {
+		limit := uint64(maxBootCursor)
+		// A prior durable event can be right at the calendar boundary.
+		// The next process still reserves a cursor range above that event.
+		if n := len(r.events); n > 0 {
+			limit = max(limit, r.events[n-1].ID+1<<16)
+		}
+		if decodeArgs(raw, &p) == nil && len(p.Digest) == len(digest) && p.After > 0 && p.After <= limit && p.After < 1<<53-1<<41 {
 			// A clock correction can put the fresh wall-based cursor
 			// behind an interrupted start. Reserve the old cursor before
 			// replay so another interruption cannot duplicate the event.

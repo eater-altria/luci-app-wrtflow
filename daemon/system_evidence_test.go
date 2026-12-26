@@ -229,3 +229,42 @@ func TestInvalidRebootJournalPreservesEventHistory(t *testing.T) {
 		}
 	}
 }
+
+func TestRecoveredBootCanAdvancePastCalendarCeiling(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "id")
+	const a = "99183031-6956-46ff-bddc-a8eb93af459b"
+	const b = "91ae6e68-c4d9-4ce6-8797-c9ce8b569fa5"
+	receipt := func(id string, after uint64) {
+		t.Helper()
+		digest := sha256.Sum256([]byte(id))
+		if e := os.WriteFile(path, []byte(id), 0600); e != nil {
+			t.Fatal(e)
+		}
+		ss := &stateStore{dir: dir}
+		if e := ss.write("boot", pendingReboot{digest[:], after}); e != nil {
+			t.Fatal(e)
+		}
+	}
+	resume := func() *Runtime {
+		r := isolatedRuntime()
+		r.state = &stateStore{dir: dir}
+		r.state.load(r)
+		r.seq += 1 << 16
+		recordBoot(r, path)
+		return r
+	}
+	receipt(a, 7258118400000000)
+	first := resume()
+	first.Emit("system.start", "", "start", "info")
+	if err := first.state.save(first, ""); err != nil {
+		t.Fatal(err)
+	}
+	receipt(b, first.seq+1<<16)
+	for i := 0; i < 2; i++ {
+		got := resume().Events()
+		if len(got) != 3 || got[0].Kind != "system.reboot" || got[2].Kind != "system.reboot" || !validEvents(got) {
+			t.Fatal(got)
+		}
+	}
+}
