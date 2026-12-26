@@ -21,6 +21,7 @@ import (
 
 const MiB = 1 << 20
 const reserve = 12 * MiB
+const shardWidth = 5 * minute
 
 type Store struct {
 	dir              string
@@ -56,11 +57,13 @@ func fileName(start, width int64) string {
 	p := "h"
 	if width == day {
 		p = "d"
+	} else if width == shardWidth {
+		p = "p"
 	}
 	return fmt.Sprintf("%s-%010d.wfg", p, start)
 }
 
-var segmentName = regexp.MustCompile(`^[dh]-[0-9]{10}\.wfg$`)
+var segmentName = regexp.MustCompile(`^[dhp]-[0-9]{10}\.wfg$`)
 
 // Only consider our exact file names. Keep UCI, the web page and the history
 // in independent locations so package removal cannot erase user history.
@@ -90,6 +93,8 @@ func (s *Store) files() ([]segment, error) {
 		width := hour
 		if name[0] == 'd' {
 			width = day
+		} else if name[0] == 'p' {
+			width = shardWidth
 		}
 		if t%width != 0 {
 			continue
@@ -298,7 +303,7 @@ func (s *Store) write(h *History, start, width int64) error {
 	path := filepath.Join(s.dir, fileName(start, width))
 	from := start
 	// Keep the durable prefix even if memory pressure evicted it.
-	if width == hour {
+	if width != day {
 		from = max(start, s.saved)
 		if _, err := os.Lstat(filepath.Join(s.dir, fileName(start/day*day, day))); err == nil {
 			return errors.New("daily history conflict")
@@ -335,7 +340,7 @@ func (s *Store) write(h *History, start, width int64) error {
 		if from >= start+width {
 			return
 		}
-		if width == hour && f.Start < from && from > start {
+		if width != day && f.Start < from && from > start {
 			conflict = true
 			return
 		}
@@ -366,7 +371,7 @@ func (s *Store) write(h *History, start, width int64) error {
 		}
 		return nil
 	}
-	if width == hour {
+	if width != day {
 		sort.Slice(a.Frames, func(i, j int) bool { return a.Frames[i].Start < a.Frames[j].Start })
 		for i := 1; i < len(a.Frames); i++ {
 			if a.Frames[i].Start < a.Frames[i-1].End {
@@ -414,8 +419,8 @@ func (s *Store) write(h *History, start, width int64) error {
 		return err
 	}
 	s.writtenBytes += int64(buf.Len())
-	if err = s.syncHistory(); err != nil && width == hour {
-		end := min(h.last(), start+hour)
+	if err = s.syncHistory(); err != nil && width != day {
+		end := min(h.last(), start+width)
 		s.retry = &renameReceipt{path, end, sha256.Sum256(buf.Bytes())}
 		h.uncertain.Store(end)
 	}
@@ -444,7 +449,7 @@ func (s *Store) prune(h *History, now int64, compact bool) error {
 				done[f.start] = true
 			}
 			d := f.start / day * day
-			if f.width != hour || d >= before || d+day <= now-h.retention {
+			if f.width == day || d >= before || d+day <= now-h.retention {
 				continue
 			}
 			if deferred[d] {
@@ -507,16 +512,31 @@ func (s *Store) save(h *History, now int64, compact bool) error {
 	}
 	last := h.last()
 	if last > s.saved {
-		start := max(h.first(), s.saved) / hour * hour
-		for ; start < last; start += hour {
-			if start+hour <= h.first() {
-				continue
+		files, err := s.files()
+		if err != nil {
+			return err
+		}
+		split := map[int64]bool{}
+		for _, f := range files {
+			if f.width == shardWidth {
+				split[f.start/hour*hour] = true
 			}
-			if err := s.write(h, start, hour); err != nil {
+		}
+		for start := max(h.first(), s.saved) / hour * hour; start < last; start += hour {
+			if !split[start] {
+				err = s.write(h, start, hour)
+				if err == nil {
+					s.saved = min(last, start+hour)
+					h.durable.Store(s.saved)
+					continue
+				}
+				if !errors.Is(err, errSegmentLimit) {
+					return err
+				}
+			}
+			if err = s.saveShards(h, start, last); err != nil {
 				return err
 			}
-			s.saved = min(last, start+hour)
-			h.durable.Store(s.saved)
 		}
 	}
 	return s.prune(h, now, compact)
@@ -574,16 +594,6 @@ func encodeSegment(a storedArchive, width, limit int64) (bytes.Buffer, error) {
 				continue
 			}
 		}
-		n := 0
-		for _, f := range a.Frames {
-			n += len(f.Values)
-		}
-		if n > 120000 && step < width {
-			continue
-		}
-		if n > 180000 {
-			break
-		}
 		for k, v := range a.Peaks {
 			if len(v) == 0 {
 				delete(a.Peaks, k)
@@ -607,4 +617,30 @@ func encodeSegment(a storedArchive, width, limit int64) (bytes.Buffer, error) {
 		}
 	}
 	return buf, errSegmentLimit
+}
+
+// A full hourly file remains an immutable prefix. Subsequent writes in that
+// hour use independently synced five-minute shards, including after restart.
+func (s *Store) saveShards(h *History, start, last int64) error {
+	prefix := filepath.Join(s.dir, fileName(start, hour))
+	if _, err := os.Lstat(prefix); err == nil {
+		a, err := readArchive(segment{prefix, start, hour, 0})
+		if err != nil {
+			return err
+		}
+		if a.Frames[len(a.Frames)-1].End > s.saved {
+			return errors.New("shard prefix conflict")
+		}
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	end := min(last, start+hour)
+	for t := max(start, s.saved) / shardWidth * shardWidth; t < end; t += shardWidth {
+		if err := s.write(h, t, shardWidth); err != nil {
+			return err
+		}
+		s.saved = min(end, t+shardWidth)
+		h.durable.Store(s.saved)
+	}
+	return nil
 }
