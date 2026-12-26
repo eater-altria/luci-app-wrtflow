@@ -1,0 +1,333 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import { readFile } from 'node:fs/promises'
+import { build } from 'esbuild'
+import { chromium } from 'playwright-core'
+
+test('settings in an offline browser', async (t) => {
+  const source = (
+    await build({
+      entryPoints: ['web/features/settings.js'],
+      bundle: true,
+      globalName: 'settings',
+      write: false
+    })
+  ).outputFiles[0].text
+  const browser = await chromium.launch({
+    channel: process.env.CHROME_CHANNEL || 'chrome',
+    args: ['--disable-background-networking']
+  })
+  t.after(() => browser.close())
+  const page = await browser.newPage({
+    offline: true,
+    locale: 'zh-CN',
+    timezoneId: 'Asia/Shanghai',
+    reducedMotion: 'reduce'
+  })
+  const errors = []
+  page.on('pageerror', (e) => errors.push(e.message))
+  page.setDefaultTimeout(3500)
+  await page.setContent(
+    '<!doctype html><html lang="zh-CN"><head><title>设置</title></head><body><main><div class="container"><h1>系统设置</h1><div id="feature"></div></div></main></body></html>'
+  )
+  for (const path of ['web/style.css', 'web/features/settings.css'])
+    await page.addStyleTag({ content: await readFile(path, 'utf8') })
+  await page.addScriptTag({ content: source })
+  await page.addScriptTag({ path: 'node_modules/axe-core/axe.min.js' })
+  await page.evaluate(() => {
+    window.cfg = {
+      system: { profile: 'standard', interval: 5, saveMinutes: 15, downMbps: 400, upMbps: 0 },
+      storage: {
+        days: 90,
+        limitMiB: 128,
+        backupDir: '/mnt/private/wrtflow',
+        backupHours: 24,
+        backupCount: 4
+      }
+    }
+    window.sys = {
+      profile: 'standard',
+      now: 2000,
+      started: 1000,
+      last: 1998,
+      clockStable: true,
+      budgets: {
+        standard: { heapMiB: 52, readers: 4, readings: 320000, frames: 14000 },
+        advanced: { heapMiB: 160, readers: 8, readings: 1150000, frames: 36000 }
+      },
+      issues: [{ message: '<img src=x>private', advice: '检查' }]
+    }
+    window.disk = {
+      path: '/mnt/private/wrtflow',
+      bytes: 1000,
+      limit: 5000,
+      estimatedDays: 20,
+      earliest: 1000,
+      lastSave: 1980,
+      busy: false,
+      lastOp: 'backup',
+      lastResult: 'ok',
+      lastAt: 100,
+      backups: [
+        { name: 'private/a.wfb', at: 101, kind: 'manual', bytes: 500 },
+        { name: 'local/b.wfb', at: 99, kind: 'local', bytes: 450 }
+      ]
+    }
+    window.writes = []
+    window.saves = []
+    window.ctx = {
+      signal: new AbortController().signal,
+      writable: true,
+      privacy: false,
+      go: (v) => (window.dest = v),
+      read: async (method) => {
+        if (method === 'system.status') return structuredClone(sys)
+        if (method !== 'storage.status' || window.failRead) throw Error('unavailable')
+        return structuredClone(disk)
+      },
+      config: async (key) => structuredClone(cfg[key]),
+      save: async (key, data) => {
+        saves.push([key, data])
+        if (window.failSave) throw Error('private')
+        return (cfg[key] = data)
+      },
+      write: async (op, args) => {
+        writes.push([op, args])
+        return { accepted: true }
+      },
+      refresh: (fn) => {
+        window.update = fn
+      }
+    }
+    window.dispose = settings.mount(document.querySelector('#feature'), ctx)
+  })
+  const loc = (s) => page.locator(s)
+  const click = (s) => page.click(s)
+  const count = () => page.evaluate(() => writes.length)
+  const update = () => page.evaluate(() => update())
+  const confirm = async (op) => {
+    await click('[data-op=' + op + ']')
+    await click('[data-confirm]')
+  }
+  const feedback = () => page.innerText('[data-feedback]')
+  await page.waitForSelector('[data-budget] dl')
+  await t.test('responsive layout and escaped status under light and dark themes', async () => {
+    assert.equal(await loc('#feature img').count(), 0)
+    assert.match(await page.innerText('[data-system]'), /<img/)
+    assert.equal(await loc('progress').getAttribute('value'), '20')
+    assert.equal(await loc('.ws-uci').getAttribute('href'), '/cgi-bin/luci/admin/status/wrtflow/settings')
+    await click('[data-dest=integrations]')
+    assert.equal(await page.evaluate(() => window.dest), 'integrations')
+    await page.evaluate(() => window.scrollTo(0, 0))
+    for (const width of [320, 375, 390, 768, 899, 900, 1024, 1440]) {
+      await page.setViewportSize({ width, height: 850 })
+      for (const colorScheme of ['light', 'dark']) {
+        await page.emulateMedia({ colorScheme })
+        const issues = await page.evaluate(() => [
+          document.documentElement.scrollWidth - innerWidth,
+          ...Array.from(document.querySelectorAll('.ws-fields label span'))
+            .filter((el) => {
+              const range = document.createRange()
+              range.selectNodeContents(el.lastChild)
+              return range.getClientRects().length !== 1 || el.scrollWidth > el.clientWidth
+            })
+            .map((el) => el.textContent),
+          ...Array.from(
+            document.querySelectorAll('#feature input,#feature select,#feature button,#feature a')
+          )
+            .filter(
+              (el) => el.offsetWidth && innerWidth < 900 && (el.offsetWidth < 44 || el.offsetHeight < 44)
+            )
+            .map((el) => el.outerHTML)
+        ])
+        assert.deepEqual(issues, [0], String(width))
+        if (width === 390 || width === 1440) {
+          if (process.env.SETTINGS_SCREENSHOTS)
+            await page.screenshot({ path: 'build/settings-' + width + '-' + colorScheme + '.png' })
+          const violations = await page.evaluate(async () =>
+            (
+              await window.axe.run({
+                runOnly: { type: 'tag', values: ['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa'] }
+              })
+            ).violations.map((v) => [v.id, v.nodes[0].target, v.nodes[0].failureSummary])
+          )
+          assert.deepEqual(violations, [])
+        }
+      }
+    }
+  })
+  await t.test('profile preview, dirty form and independent saves', async () => {
+    await page.selectOption('[name=profile]', 'advanced')
+    assert.match(await page.innerText('[data-budget]'), /160 MiB/)
+    await page.fill('[name=interval]', '16')
+    await click('[data-config=system] button')
+    assert.equal(await page.evaluate(() => saves.length), 0)
+    await page.fill('[name=interval]', '1')
+    await page.fill('[name=upMbps]', '12.5')
+    await update()
+    assert.equal(await page.inputValue('[name=interval]'), '1')
+    await click('[data-config=system] button')
+    assert.deepEqual(await page.evaluate(() => saves[0]), [
+      'system',
+      { profile: 'advanced', interval: 1, saveMinutes: 15, downMbps: 400, upMbps: 12.5 }
+    ])
+    for (const path of ['/root/wrtflow', '/mnt/../wrtflow', '/mnt//wrtflow', '/tmp/wrong']) {
+      await page.fill('[name=backupDir]', path)
+      await click('[data-config=storage] button')
+      assert.equal(await page.evaluate(() => saves.length), 1)
+    }
+    await page.fill('[name=backupDir]', '/usr/lib/disk/wrtflow')
+    await page.fill('[name=days]', '36500')
+    await page.fill('[name=backupHours]', '0')
+    await page.evaluate(() => (window.failSave = true))
+    await click('[data-config=storage] button')
+    assert.match(await page.innerText('[data-config=storage] [role=status]'), /未确认/)
+    assert.equal(await page.inputValue('[name=days]'), '36500')
+    await page.evaluate(() => (window.failSave = false))
+    await click('[data-config=storage] button')
+    assert.deepEqual(await page.evaluate(() => saves.at(-1)), [
+      'storage',
+      {
+        days: 36500,
+        limitMiB: 128,
+        backupDir: '/usr/lib/disk/wrtflow',
+        backupMount: '',
+        backupHours: 0,
+        backupCount: 4
+      }
+    ])
+  })
+  await t.test('optional cold-start mount covers only complete ancestor paths', async () => {
+    const save = () => click('[data-config=storage] button')
+    const mount = '[name=backupMount]'
+    const dir = '[name=backupDir]'
+    const before = await page.evaluate(() => saves.length)
+    assert.equal(await page.inputValue(mount), '')
+    await page.fill(mount, '/mnt/nas')
+    await save()
+    assert.equal(await page.evaluate(() => saves.length), before)
+    await page.fill(dir, '/mnt/nas/archive/wrtflow')
+    for (const path of [
+      '/mnt/na',
+      '/mnt/nas/',
+      '/mnt/nas/archive/wrtflow',
+      '/mnt/nas/../nas',
+      '/tmp/nas'
+    ]) {
+      await page.fill(mount, path)
+      await save()
+      assert.equal(await page.evaluate(() => saves.length), before)
+    }
+    await page.fill(mount, '/mnt/nas')
+    await save()
+    assert.equal(await page.evaluate(() => saves.at(-1)[1].backupMount), '/mnt/nas')
+    await page.evaluate(() => {
+      ctx.privacy = true
+    })
+    await update()
+    assert.equal(await page.inputValue(mount), '')
+    await page.evaluate(() => {
+      ctx.privacy = false
+    })
+    await update()
+    assert.equal(await page.inputValue(mount), '/mnt/nas')
+    await page.fill(dir, '/mnt/nas/wrtflow')
+    await page.fill(mount, '')
+    await save()
+    assert.equal(await page.evaluate(() => saves.at(-1)[1].backupMount), '')
+  })
+  await t.test('accepted jobs require a new result and block duplicate writes', async () => {
+    await click('[data-op=backup]')
+    assert.deepEqual(await page.evaluate(() => writes[0]), ['storage.backup', {}])
+    assert.match(await feedback(), /核对/)
+    assert.ok(await loc('[data-op=backup]').isDisabled())
+    await page.evaluate(() => Object.assign(disk, { busy: true, lastResult: 'running' }))
+    await update()
+    assert.ok(await loc('[data-op=restore]').isDisabled())
+    await page.evaluate(() => Object.assign(disk, { busy: false, lastResult: 'ok', lastAt: 110 }))
+    await page.waitForFunction(() =>
+      document.querySelector('[data-feedback]').textContent.includes('已完成')
+    )
+  })
+  await t.test('selection, cancellation, restore failure, confirmed deletion and maintenance', async () => {
+    await page.selectOption('[data-backups]', '1')
+    await click('[data-op=restore]')
+    assert.match(await page.innerText('[data-choice]'), /local\/b.wfb/)
+    await click('[data-cancel]')
+    assert.equal(await count(), 1)
+    await confirm('restore')
+    assert.deepEqual(await page.evaluate(() => writes.at(-1)), [
+      'storage.restore',
+      { name: 'local/b.wfb', confirm: 'restore' }
+    ])
+    await page.evaluate(() => Object.assign(disk, { lastOp: 'restore', lastResult: 'failed', lastAt: 120 }))
+    await update()
+    assert.match(await feedback(), /失败/)
+    await confirm('delete')
+    assert.deepEqual(await page.evaluate(() => writes.at(-1)), [
+      'storage.delete',
+      { name: 'local/b.wfb', confirm: 'delete' }
+    ])
+    await page.evaluate(() => disk.backups.pop())
+    await update()
+    assert.match(await feedback(), /已完成/)
+    await click('[data-op=restore]')
+    await page.evaluate(() => (disk.backups = []))
+    await update()
+    assert.equal(await loc('dialog').isVisible(), false)
+    assert.equal(await count(), 3)
+    await confirm('maintain')
+    assert.deepEqual(await page.evaluate(() => writes.at(-1)), [
+      'storage.maintain',
+      { confirm: 'maintain' }
+    ])
+    await page.evaluate(() => Object.assign(disk, { lastOp: 'maintain', lastAt: 130, lastResult: 'ok' }))
+    await update()
+    assert.match(await feedback(), /已完成/)
+  })
+  await t.test('unconfirmed writes and hidden directory drafts', async () => {
+    await page.evaluate(() => {
+      ctx.write = async () => ({ accepted: false })
+    })
+    await click('[data-op=backup]')
+    assert.match(await feedback(), /未能确认/)
+    await page.fill('[name=backupDir]', '/mnt/private/draft/wrtflow')
+    await page.fill('[name=backupMount]', '/mnt/private')
+    await page.evaluate(() => (ctx.privacy = true))
+    await update()
+    assert.equal(await page.inputValue('[name=backupDir]'), '')
+    assert.equal(await page.inputValue('[name=backupMount]'), '')
+    await page.evaluate(() => (ctx.privacy = false))
+    await update()
+    assert.equal(await page.inputValue('[name=backupDir]'), '/mnt/private/draft/wrtflow')
+    assert.equal(await page.inputValue('[name=backupMount]'), '/mnt/private')
+  })
+  await t.test('read failure, privacy and revocation', async () => {
+    await page.evaluate(() => (window.failRead = true))
+    await update()
+    assert.ok(await loc('[data-op=backup]').isDisabled())
+    assert.match(await page.innerText('[data-storage]'), /无法读取/)
+    await page.evaluate(() => {
+      window.failRead = false
+      ctx.privacy = true
+      disk.backups = [{ name: 'private.wfb', kind: 'local' }]
+    })
+    await update()
+    assert.doesNotMatch(await page.innerHTML('#feature'), /private|usr\/lib\/disk/)
+    assert.equal(await page.inputValue('[name=backupDir]'), '')
+    assert.equal(await page.inputValue('[name=backupMount]'), '')
+    assert.ok(await loc('[data-op=restore]').isDisabled())
+    await page.evaluate(() => {
+      ctx.privacy = false
+      ctx.writable = false
+    })
+    await update()
+    assert.ok(await loc('[name=days]').isDisabled())
+    assert.ok(await loc('[name=profile]').isDisabled())
+    assert.ok(await loc('[data-op=backup]').isDisabled())
+    assert.equal(await count(), 4)
+    await page.evaluate(() => dispose())
+    assert.equal(await loc('.ws-settings').count(), 0)
+  })
+  assert.deepEqual(errors, [])
+})

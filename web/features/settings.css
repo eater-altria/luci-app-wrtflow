@@ -1,0 +1,271 @@
+.ws-settings {
+  display: grid;
+  gap: var(--gap);
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+}
+.ws-settings .ws-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--gap);
+}
+.ws-settings .panel {
+  padding: var(--pad);
+}
+.ws-settings form {
+  display: flex;
+  flex-direction: column;
+}
+.ws-settings fieldset {
+  border: 0;
+  padding: 0;
+  margin: 0 0 1rem;
+  min-width: 0;
+}
+.ws-settings h2,
+.ws-settings .ws-uci {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+}
+.ws-settings h2 .icon,
+.ws-settings .ws-links .icon:first-child {
+  color: var(--accent-text);
+}
+.ws-settings .ws-row,
+.ws-settings .ws-top,
+.ws-settings .ws-highlight {
+  display: flex;
+  gap: 0.625rem;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+}
+.ws-settings .ws-top p,
+.ws-settings .ws-row p,
+.ws-settings [role="status"] {
+  flex: 1 1 10rem;
+}
+.ws-settings p,
+.ws-settings [role="status"],
+.ws-settings dt,
+.ws-settings .ws-highlight span {
+  color: var(--muted);
+  font-size: 0.875rem;
+  line-height: 1.55;
+}
+.ws-settings p:not(:empty) {
+  margin: 0.625rem 0;
+}
+.ws-settings .ws-top p:not(:empty) {
+  margin: 0;
+}
+.ws-settings .ws-highlight {
+  margin: 1rem 0 0.5rem;
+}
+.ws-settings .ws-highlight strong {
+  font-size: 1.65rem;
+  font-weight: 650;
+  letter-spacing: -0.03em;
+}
+.ws-settings progress {
+  display: block;
+  width: 100%;
+  height: 0.625rem;
+  accent-color: var(--accent-fill);
+  border-radius: 1rem;
+  overflow: hidden;
+  border: 0;
+  background: var(--track);
+}
+.ws-settings progress::-webkit-progress-bar {
+  background: var(--track);
+}
+.ws-settings progress::-webkit-progress-value {
+  background: var(--accent-fill);
+  border-radius: 1rem;
+}
+.ws-settings dl,
+.ws-settings .ws-fields,
+.ws-settings .ws-links {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.875rem;
+  margin: 1rem 0 0;
+}
+.ws-settings dl div {
+  min-width: 0;
+}
+.ws-settings dd {
+  margin: 0.2rem 0 0;
+  font-size: 1rem;
+  font-weight: 550;
+}
+.ws-settings [data-budget] dl {
+  padding: 0.875rem 1rem;
+  border-radius: var(--radius-md);
+  background: var(--chip);
+}
+.ws-settings [data-last] dl {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 11rem), 1fr));
+}
+.ws-settings .ws-alert {
+  background: var(--warning-bg);
+  color: var(--warning);
+  border-radius: var(--radius-sm);
+  padding: 0.75rem;
+}
+.ws-settings label {
+  display: grid;
+  gap: 0.375rem;
+  min-width: 0;
+  font-weight: 500;
+}
+.ws-settings fieldset > label {
+  margin-top: 1rem;
+}
+.ws-settings label span,
+.ws-settings select,
+.ws-settings [data-dir] input {
+  background: var(--chip);
+  min-width: 0;
+  border-radius: var(--radius-sm);
+  padding: 0 0.75rem;
+  min-height: 44px;
+}
+.ws-settings label span {
+  white-space: nowrap;
+  display: flex;
+  align-items: center;
+  gap: 0.25rem;
+  font-size: 0.8125rem;
+  color: var(--muted);
+}
+.ws-settings input,
+.ws-settings select {
+  font-size: 1rem;
+  width: 100%;
+  color: var(--ink);
+  min-width: 0;
+  min-height: 44px;
+}
+.ws-settings label span input {
+  flex: 1;
+  width: 0;
+}
+.ws-settings input:invalid {
+  color: var(--danger);
+}
+.ws-settings select {
+  cursor: pointer;
+}
+.ws-settings form .ws-row {
+  margin-top: auto;
+}
+.ws-settings button,
+.ws-settings a {
+  min-height: 44px;
+  min-width: 44px;
+  font-size: 0.9375rem;
+}
+.ws-settings button:not(.primary),
+.ws-settings .ws-uci {
+  color: var(--accent-text);
+  background: var(--chip);
+  border-radius: var(--radius-sm);
+  padding: 0.5rem 0.875rem;
+}
+.ws-settings .ws-uci {
+  background: none;
+  padding: 0.25rem 0;
+  justify-content: flex-start;
+  margin-top: 0.5rem;
+}
+.ws-settings .ws-links {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 14rem), 1fr));
+}
+.ws-settings .ws-links button {
+  justify-content: flex-start;
+  color: var(--ink);
+  gap: 0.625rem;
+}
+.ws-settings .ws-links .icon:last-child {
+  margin-left: auto;
+  width: 1rem;
+  color: var(--muted);
+}
+.ws-settings .ws-picker {
+  display: flex;
+  align-items: flex-end;
+  gap: 0.75rem;
+  flex-wrap: wrap;
+  margin-top: 1.25rem;
+}
+.ws-settings .ws-picker label {
+  flex: 1 1 18rem;
+}
+.ws-settings .ws-clean {
+  border-top: 1px solid var(--line);
+  padding-top: 1rem;
+  margin-top: 1.25rem;
+}
+.ws-settings button.ws-danger,
+.ws-settings .ws-danger {
+  color: var(--danger);
+}
+.ws-settings [data-feedback]:not(:empty) {
+  padding: 0.75rem 1rem;
+  border-radius: var(--radius-sm);
+  background: var(--selected);
+  color: var(--selection-text);
+}
+.ws-settings dialog {
+  overflow-wrap: anywhere;
+}
+.ws-settings dialog strong {
+  font-size: 0.9375rem;
+}
+.ws-settings .dialog-actions {
+  flex-wrap: wrap;
+}
+@media (hover: hover) {
+  .ws-settings button:not(:disabled):not(.primary):hover {
+    background: var(--selected);
+  }
+  .ws-settings .ws-uci:hover {
+    text-decoration: underline;
+  }
+}
+@media (max-width: 48rem), (min-width: 56.25rem) and (max-width: 65.75rem) {
+  .ws-settings .ws-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+@media (max-width: 40rem) {
+  .ws-settings .ws-picker label {
+    flex-basis: 100%;
+  }
+  .ws-settings .ws-picker button {
+    flex: 1 1 auto;
+  }
+  .ws-settings .ws-highlight strong {
+    font-size: 1.4rem;
+  }
+  .ws-settings .ws-fields {
+    gap: 0.75rem;
+  }
+  .ws-settings .ws-top p {
+    flex-basis: 8rem;
+  }
+  .ws-settings .ws-uci {
+    text-align: left;
+  }
+}
+@media (max-width: 23.75rem) {
+  .ws-settings .ws-fields {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .ws-settings .ws-row button {
+    width: 100%;
+  }
+}
