@@ -162,3 +162,39 @@ func TestDeviceUnknownDiscoveryAfterRollback(t *testing.T) {
 		t.Fatal(d)
 	}
 }
+
+func TestDeviceRollbackBeforeSample(t *testing.T) {
+	for _, merged := range []bool{false, true} {
+		r, b, _ := deviceFixture()
+		a, c := Value{deviceA, Bytes{10, 0}}, Value{deviceB, Bytes{20, 0}}
+		b.sample(r, deviceTick(1995, a, c))
+		if merged {
+			deviceGroupOp(t, b, r, "merge")
+		}
+		b.sample(r, deviceTick(2000, a, c))
+		read := func(op, raw string) deviceView {
+			t.Helper()
+			data, err := b.read(context.Background(), r, op, json.RawMessage(raw))
+			if err != nil {
+				t.Fatal(err)
+			}
+			m := data.(map[string]any)
+			if op == "detail" {
+				return m["device"].(deviceView)
+			}
+			return m["devices"].([]deviceView)[0]
+		}
+		for _, at := range []int64{1999, 1000} {
+			r.now = func() time.Time { return time.Unix(at, 0) }
+			for _, v := range []deviceView{read("list", `{"limit":1}`), read("detail", `{"key":"`+deviceA+`","zone":"UTC","from":900,"to":1000}`)} {
+				if v.State != "unknown" || v.Continuous != 0 || v.Online != 5 || v.Known != 5 || v.First > at || v.Last > at {
+					t.Errorf("merged=%v at=%d %+v", merged, at, v)
+				}
+			}
+		}
+		r.now = func() time.Time { return time.Unix(2000, 0) }
+		if v := read("list", "{}"); v.State != "online" || v.Continuous != 5 || b.prev != 2000 {
+			t.Fatal("read mutated sampling state", v)
+		}
+	}
+}

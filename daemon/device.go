@@ -354,6 +354,12 @@ func (b *deviceBook) page(now int64, rich, compact bool, offset, limit int) ([]d
 		if d.Union != nil {
 			v.deviceClock = *d.Union
 		}
+		// A read may see a clock rollback before the sampler resets its baseline.
+		// Only invalidate the projection, preserving both raw and merged clocks.
+		if now < b.prev {
+			v.State = "unknown"
+			v.Continuous = 0
+		}
 		if rich {
 			v.Revision = d.revision()
 			v.Vendor = deviceVendor(k)

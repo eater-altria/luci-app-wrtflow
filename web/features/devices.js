@@ -312,8 +312,13 @@ export function mount(root, ctx) {
   // While awaiting the acknowledgement the server may already expose the
   // submitted profile. Do not rebase this editor on an intermediate poll.
   let pendingEditor
+  // A transport failure can occur after commit. Protect submitted fields
+  // even when later edits happen to equal the pre-submit baseline.
+  const unconfirmed = new Map()
   const propOf = (field) => (field.type === 'checkbox' ? 'checked' : 'value')
-  const dirty = (field) => baseline.has(field.name) && field[propOf(field)] !== baseline.get(field.name)
+  const dirty = (field) =>
+    unconfirmed.has(field.name) ||
+    (baseline.has(field.name) && field[propOf(field)] !== baseline.get(field.name))
   function syncEditor(d) {
     if (pendingEditor) return
     latest = d
@@ -327,6 +332,7 @@ export function mount(root, ctx) {
       edit.innerHTML = editor(d)
       if (wasOpen) edit.querySelector('details').open = true
       baseline.clear()
+      unconfirmed.clear()
     }
     conflicts = []
     if (!detached)
@@ -335,6 +341,12 @@ export function mount(root, ctx) {
           prop = propOf(field)
         const remote =
           k === 'tags' ? formatTags(d.profile.tags) : (d.profile[k] ?? (prop === 'checked' ? false : ''))
+        const attempt = unconfirmed.get(k)
+        if (attempt) {
+          if (!d.revision || d.revision === attempt.revision) continue
+          if (remote === attempt.saved) baseline.set(k, remote)
+          if (remote === baseline.get(k) || remote === field[prop]) unconfirmed.delete(k)
+        }
         if (!dirty(field) || field[prop] === remote) {
           if (field[prop] !== remote) field[prop] = remote
           baseline.set(k, remote)
@@ -473,6 +485,7 @@ export function mount(root, ctx) {
     detached = false
     conflicts = []
     baseline.clear()
+    unconfirmed.clear()
     pendingEditor = undefined
     selected.clear()
     warn('')
@@ -618,8 +631,21 @@ export function mount(root, ctx) {
       } catch (err) {
         if (err?.message !== 'state_not_saved') {
           if (!canWrite()) return
+          const uncertain =
+            submitted &&
+            pendingEditor === submitted &&
+            !['device_changed', 'invalid_arguments', 'forbidden', 'busy'].includes(err?.message)
           pendingEditor = undefined
-          if (err?.message === 'device_changed') {
+          if (uncertain) {
+            for (const k of submitted.keys()) {
+              unconfirmed.set(k, {
+                revision: expected[primary],
+                saved: k === 'tags' ? formatTags(profile.tags) : profile[k]
+              })
+            }
+            ctx.toast('未收到保存确认，已保留草稿。请核对档案后再提交。')
+            await refresh()
+          } else if (err?.message === 'device_changed') {
             ctx.toast('档案已变化，请核对后重新提交。')
             await refresh()
           } else ctx.toast('保存失败，请检查字段长度、选择数量或写入权限。')
@@ -636,6 +662,7 @@ export function mount(root, ctx) {
       if (!canWrite()) return
       if (submitted && pendingEditor === submitted && keys[0] === primary) {
         for (const [k, value] of submitted) {
+          unconfirmed.delete(k)
           const field = edit.querySelector(`[name="${k}"]`)
           // Keep a subsequent edit dirty even if it restores the old value.
           const saved = k === 'tags' ? formatTags(profile.tags) : profile[k]
@@ -676,7 +703,7 @@ export function mount(root, ctx) {
     for (const field of edit.querySelectorAll('[name]')) {
       const k = field.name
       const value = field.type === 'checkbox' ? field.checked : field.value
-      if (value === baseline.get(k)) continue
+      if (value === baseline.get(k) && !(overwrite && unconfirmed.has(k))) continue
       submitted.set(k, value)
       profile[k] = k === 'tags' ? tags(value) : typeof value === 'string' ? value.trim() : value
     }
@@ -701,6 +728,7 @@ export function mount(root, ctx) {
     if (btn.hasAttribute('data-discard')) {
       if (!busy && latest && window.confirm('确定放弃当前草稿并载入最新档案？')) {
         baseline.clear()
+        unconfirmed.clear()
         syncEditor(latest)
         refresh()
       }
@@ -757,6 +785,7 @@ export function mount(root, ctx) {
     detached = false
     conflicts = []
     baseline.clear()
+    unconfirmed.clear()
     pendingEditor = undefined
     selected.clear()
     rows = []

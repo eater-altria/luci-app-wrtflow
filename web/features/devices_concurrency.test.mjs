@@ -40,48 +40,61 @@ test('device edits in two browser sessions against the Go preview', async (t) =>
     await p.waitForResponse((r) => method(r) === 'devices.detail')
     await p.waitForResponse((r) => method(r) === 'alerts.history')
   }
-  await t.test(
-    'a post-submit edit equal to the old baseline survives polling and acknowledgement',
-    async () => {
-      await open(a, 4)
-      let release, arrived
-      const gate = new Promise((resolve) => {
-        release = resolve
-      })
-      const ready = new Promise((resolve) => {
-        arrived = resolve
-      })
-      await a.route(
-        '**/manage',
-        async (route) => {
-          const response = await route.fetch()
-          arrived()
-          await gate
-          await route.fulfill({ response })
-        },
-        { times: 1 }
-      )
-      const note = '[name=note]'
-      const saved = a.waitForResponse((r) => r.url().endsWith('/manage'))
-      await a.fill(note, 'draft-A')
-      await a.click('.dv-edit form button')
-      let during
-      try {
-        await ready
-        await a.fill(note, '')
+  for (const lost of [false, true])
+    await t.test(
+      'a post-submit edit equal to the old baseline survives polling and ' +
+        (lost ? 'lost acknowledgement' : 'acknowledgement'),
+      async () => {
+        await open(a, 4)
+        let release, arrived
+        const gate = new Promise((resolve) => {
+          release = resolve
+        })
+        const ready = new Promise((resolve) => {
+          arrived = resolve
+        })
+        await a.route(
+          '**/manage',
+          async (route) => {
+            const response = await route.fetch()
+            arrived()
+            await gate
+            if (lost) await route.abort('failed')
+            else await route.fulfill({ response })
+          },
+          { times: 1 }
+        )
+        const note = '[name=note]'
+        let writes = 0
+        const count = (r) => {
+          if (r.url().endsWith('/manage')) writes++
+        }
+        a.on('request', count)
+        const saved = lost
+          ? a.waitForEvent('requestfailed', (r) => r.url().endsWith('/manage'))
+          : a.waitForResponse((r) => r.url().endsWith('/manage'))
+        await a.fill(note, 'draft-A')
+        await a.click('.dv-edit form button')
+        let during
+        try {
+          await ready
+          await a.fill(note, '')
+          await poll(a)
+          during = await a.inputValue(note)
+        } finally {
+          release()
+        }
+        if (lost) await saved
+        else assert.ok((await (await saved).json()).data)
         await poll(a)
-        during = await a.inputValue(note)
-      } finally {
-        release()
+        assert.equal(writes, 1)
+        a.off('request', count)
+        assert.deepEqual([during, await a.inputValue(note)], ['', ''])
+        assert.ok((await submit(a)).data)
+        await open(b, 4)
+        assert.equal(await b.inputValue(note), '')
       }
-      assert.ok((await (await saved).json()).data)
-      await poll(a)
-      assert.deepEqual([during, await a.inputValue(note)], ['', ''])
-      assert.ok((await submit(a)).data)
-      await open(b, 4)
-      assert.equal(await b.inputValue(note), '')
-    }
-  )
+    )
   await t.test('a dirty field survives refresh without overriding a saved change', async () => {
     await Promise.all(pages.map((p) => open(p, 1)))
     await a.fill('[name=note]', 'draft A')
@@ -252,6 +265,40 @@ test('device management regressions', async (t) => {
           .map((n) => n.querySelector('strong').textContent)
       )
     assert.deepEqual(dates, ['—', '—'])
+  })
+  await t.test('an uncertain write followed by a different remote edit requires confirmation', async () => {
+    await p.evaluate(async () => {
+      await start(true)
+      ctx.write = async (_, args) => {
+        writes.push(args)
+        if (writes.length === 1) {
+          await new Promise((resolve) => (window.failWrite = resolve))
+          throw Error('timeout')
+        }
+      }
+    })
+    await p.click('.dv-edit summary')
+    await p.fill('[name=note]', 'first write')
+    await p.click('form button')
+    await p.fill('[name=note]', '')
+    await p.evaluate(() => failWrite())
+    await p.waitForFunction(() => messages.length > 0)
+    await p.evaluate(async () => {
+      await poll()
+      const old = rows[0]
+      rows[0] = { ...old, revision: 'remote', profile: { ...old.profile, note: 'someone else' } }
+      await poll()
+      rows[0] = old
+    })
+    assert.equal(await p.inputValue('[name=note]'), '')
+    assert.ok(await p.isDisabled('form button'))
+    assert.match(await p.innerText('.dv-conflict'), /someone else/)
+    p.once('dialog', (d) => d.accept())
+    await p.click('[data-overwrite]')
+    assert.deepEqual(await p.evaluate(() => writes.map((w) => [w.profile.note, w.expected[rows[0].key]])), [
+      ['first write', 'v0'],
+      ['', 'remote']
+    ])
   })
   await t.test('tag boundaries survive editor round trip', async () => {
     await p.evaluate(() => start(true))
