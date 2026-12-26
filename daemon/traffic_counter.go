@@ -8,6 +8,11 @@ import (
 	"time"
 )
 
+// clockGuard accepts wall intervals through 3*sampleSeconds and a 1.5s
+// difference between monotonic and wall time. Apply the same outer bound
+// to counter reads. The guard still decides whether a frame is admitted.
+const maxCounterElapsed = time.Duration(3*sampleSeconds)*time.Second + 1500*time.Millisecond
+
 // MaxMbps is a physical per-direction ceiling, never an observed average.
 type counterLimit struct {
 	Bits    int    `json:"bits"`
@@ -24,11 +29,12 @@ func (l counterLimit) delta(old, cur uint64, elapsed time.Duration) (uint64, boo
 		}
 		return cur - old, true
 	}
-	if !l.valid() || elapsed <= 0 || elapsed > 15*time.Second {
+	if !l.valid() || elapsed <= 0 || elapsed > maxCounterElapsed {
 		return 0, false
 	}
-	// Rounded up to a millisecond. At 1 Tbps for 15s the product fits uint64.
-	cap := uint64((elapsed+time.Millisecond-1)/time.Millisecond) * l.MaxMbps * 125
+	// At 1 Mbps each byte takes 8000 ns. Round up only the
+	// final fractional byte. Scheduling tolerance adds no rate allowance.
+	cap := (uint64(elapsed)*l.MaxMbps + 7999) / 8000
 	d := cur - old
 	if l.Bits == 32 {
 		if old > math.MaxUint32 || cur > math.MaxUint32 || cap > math.MaxUint32 {
@@ -43,11 +49,6 @@ func (l counterLimit) delta(old, cur uint64, elapsed time.Duration) (uint64, boo
 }
 
 func nftDelta(old, cur uint64, elapsed time.Duration) (uint64, bool) {
-	// Reads may occur in the same scheduler tick. Allow a millisecond of
-	// timestamp quantisation but never infer a wrap without a baseline.
-	if elapsed <= 0 {
-		return 0, false
-	}
 	return (counterLimit{64, 1000000}).delta(old, cur, elapsed)
 }
 
