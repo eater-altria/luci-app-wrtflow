@@ -395,7 +395,7 @@ export function table(s, d) {
     'aria-label',
     s.privacy ? '搜索显示名称' : isLink ? '搜索接口名称' : '搜索设备名称、IP 或 MAC'
   )
-  const showRate = s.range !== 'custom' && !s.paused && d.currentSeconds
+  const showRate = s.range !== 'custom' && !s.paused
   const headers = [
     ['name', isLink ? '接口名称' : '设备名称'],
     ['down', '下载流量'],
@@ -444,9 +444,10 @@ export function table(s, d) {
     const meter = isLink
       ? '<span class="status-dot ' + (r.present ? '' : 'idle') + '"></span><small>' + state + '</small>'
       : bar + '<small>' + portion + '</small>'
+    const seconds = r.currentSeconds ?? d.currentSeconds
     const direction = (key) =>
       format(r[key]) +
-      (showRate ? '<small>' + format(r.recent[key] / d.currentSeconds, true, s.bits) + '</small>' : '')
+      (showRate && seconds > 0 ? '<small>' + format(r.recent[key] / seconds, true, s.bits) + '</small>' : '')
     const key = esc(r.key)
     return (
       '<tr data-target="' +

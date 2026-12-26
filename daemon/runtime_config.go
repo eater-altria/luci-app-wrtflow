@@ -9,9 +9,9 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 	"sync"
+	"unicode"
 )
 
 const (
@@ -444,7 +444,7 @@ func (ss *stateStore) load(r *Runtime) {
 		if err == nil && key == "events" {
 			var events []Event
 			if err = json.Unmarshal(data, &events); err == nil {
-				if len(events) > 256 || !sort.SliceIsSorted(events, func(i, j int) bool { return events[i].ID < events[j].ID }) {
+				if !validEvents(events) {
 					err = errInvalid
 				} else if len(events) > 0 {
 					r.events = events
@@ -466,6 +466,34 @@ func (ss *stateStore) load(r *Runtime) {
 	for _, key := range failed {
 		r.Emit("system.storage", key, "状态文件损坏或版本未知，已跳过", "warning")
 	}
+}
+
+func validEvents(events []Event) bool {
+	var prev uint64
+	if len(events) > 256 {
+		return false
+	}
+	for _, e := range events {
+		if e.ID <= prev || e.ID > 1<<53-1<<20 || e.At < 0 || len(e.Kind) > 256 || len(e.Key) > 256 || len(e.Message) > 256 {
+			return false
+		}
+		prev = e.ID
+	}
+	return true
+}
+
+// Use the same equivalence classes as encoding/json, including non-ASCII
+// spellings of otherwise ASCII keys (for example the long form of s).
+func foldJSONKey(name string) string {
+	return strings.Map(func(r rune) rune {
+		for {
+			next := unicode.SimpleFold(r)
+			if next <= r {
+				return next
+			}
+			r = next
+		}
+	}, name)
 }
 
 // Inspect keys before Unmarshal or masking can erase repeated object members.
@@ -497,7 +525,7 @@ func uniqueJSON(raw []byte) bool {
 				if err != nil || !ok {
 					return false
 				}
-				name = strings.ToLower(name)
+				name = foldJSONKey(name)
 				if keys[name] {
 					return false
 				}

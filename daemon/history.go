@@ -427,7 +427,8 @@ type Query struct {
 type Row struct {
 	Entity
 	Bytes
-	Recent Bytes `json:"recent"`
+	Recent         Bytes   `json:"recent"`
+	CurrentSeconds float64 `json:"currentSeconds"`
 }
 type Status struct {
 	Router        string   `json:"router"`
@@ -539,13 +540,21 @@ func (h *History) queryContext(ctx context.Context, q Query, status Status, now 
 			r.ClientSeconds += z - a
 		}
 		var selected, selectedRecent Bytes
+		var elapsed float64
 		recent := f.End == last && q.To >= last && now >= last && now-last <= sampleSeconds*3 && f.End-f.Start <= sampleSeconds*3
 		if recent {
-			r.CurrentSeconds = float64(f.End - f.Start)
+			elapsed = float64(f.End - f.Start)
 			// A short rollup can end at the live sample's timestamp but
 			// contains more bytes than that sample alone.
 			if t := h.latestTiming; t.start == f.Start && t.end == f.End && t.seconds > 0 {
-				r.CurrentSeconds = t.seconds
+				elapsed = t.seconds
+			}
+			if f.Clients {
+				for key, row := range rows {
+					if row.Role == "device" && (idx == nil || idx.first[key] < f.End) {
+						row.CurrentSeconds = elapsed
+					}
+				}
 			}
 		}
 		for _, v := range f.Values {
@@ -561,6 +570,7 @@ func (h *History) queryContext(ctx context.Context, q Query, status Status, now 
 				row.add(clipped)
 				if recent {
 					row.Recent.add(v.Bytes)
+					row.CurrentSeconds = elapsed
 				}
 			}
 			if (v.Key == q.Target && q.Target != "devices") || (q.Target == "devices" && strings.HasPrefix(v.Key, "d:")) {
@@ -574,6 +584,7 @@ func (h *History) queryContext(ctx context.Context, q Query, status Status, now 
 		}
 		if recent {
 			r.Recent = selectedRecent
+			r.CurrentSeconds = elapsed
 		}
 		r.Covered += z - a
 		begin := a

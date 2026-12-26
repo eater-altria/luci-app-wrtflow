@@ -264,7 +264,9 @@ func (r *Runtime) run(ctx context.Context) *sync.WaitGroup {
 				return
 			case e := <-r.notices:
 				r.mu.Lock()
-				if len(r.backlog) > 0 {
+				// The sender can refill the freed slot before we acquire mu.
+				// In that case the next receive will make room for the backlog.
+				if len(r.backlog) > 0 && len(r.notices) < cap(r.notices) {
 					r.notices <- r.backlog[0]
 					r.backlog[0] = Event{}
 					r.backlog = r.backlog[1:]
