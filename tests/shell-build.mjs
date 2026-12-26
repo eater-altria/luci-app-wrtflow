@@ -17,7 +17,12 @@ await writeFile(
   `
 export function mount(root,ctx){
   root.innerHTML='<input aria-label="test"><output></output>'
-  ctx.refresh(()=>root.querySelector('output').textContent=ctx.to-ctx.from)
+  window.qualityContext=ctx
+  ctx.refresh(async()=>{
+    if(ctx.target==='expired')await ctx.read('quality.summary')
+    else if(ctx.target==='caught')await ctx.read('quality.summary').catch(()=>{})
+    else root.querySelector('output').textContent=ctx.to-ctx.from
+  })
   ctx.signal.onabort=()=>window.aborted=true
   return ()=>window.cleaned=true
 }`

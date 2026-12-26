@@ -13,6 +13,7 @@ const origin = 'http://127.0.0.1:' + server.address().port
 const browser = await chromium.launch({ channel: process.env.CHROME_CHANNEL || 'chrome' })
 const errors = []
 try {
+  const regressions = []
   const p = await browser.newPage({
     viewport: { width: 1440, height: 900 },
     reducedMotion: 'reduce',
@@ -118,6 +119,24 @@ try {
   }
   assert.match(await exported('svg'), /<svg xmlns=/)
   assert.ok(JSON.parse(await exported('json')).series.length)
+  await p.evaluate(() => {
+    const plot = document.getElementById('plot-area')
+    const marker = plot.querySelector('.event-marker').getBoundingClientRect()
+    plot.dispatchEvent(new PointerEvent('pointermove', { clientX: marker.x + 1 }))
+  })
+  assert.match(await p.getAttribute('#plot-area', 'aria-valuetext'), /断网/)
+  await p.click('.sidebar [data-action=preferences]')
+  await p.click('[data-option=privacy]')
+  await p.click('#preferences .primary')
+  const markerText = await p.evaluate(() =>
+    ['plot-area', 'tooltip', 'event-list'].map((id) => document.getElementById(id).outerHTML).join('')
+  )
+  if (markerText.includes('断网')) regressions.push('M5 event text retained')
+  for (const kind of ['svg', 'json'])
+    assert.doesNotMatch(await exported(kind), /断网|iPhone|192\.168|02:00:00:00/)
+  await p.click('.sidebar [data-action=preferences]')
+  await p.click('[data-option=privacy]')
+  await p.click('#preferences .primary')
   const go = (v) => p.click('#navigation [data-view=' + v + ']')
   await p.route('**/session', (r) => r.fulfill({ json: { version: 1, error: 'unavailable' } }), {
     times: 1
@@ -143,9 +162,13 @@ try {
     window.updateDevices({ visible: keys, pinned: [keys[1]], names: { [keys[1]]: 'Alias' } })
   })
   assert.equal(await p.locator('#rows tr').count(), 2)
+  if ((await p.innerText('#count')) !== '2')
+    regressions.push('L2 filtered ' + (await p.innerText('#count')))
   assert.match(await p.innerText('#rows tr:first-child'), /Alias/)
   await p.fill('#search', 'Alias')
   assert.equal(await p.locator('#rows tr').count(), 1)
+  if ((await p.innerText('#count')) !== '1 / 2')
+    regressions.push('L2 search ' + (await p.innerText('#count')))
   await p.click('.sidebar [data-action=preferences]')
   for (const key of ['privacy', 'bits', 'down', 'hour12']) await p.click('[data-option=' + key + ']')
   await p.click('#preferences .primary')
@@ -166,6 +189,35 @@ try {
   await p.waitForSelector('#dashboard[aria-busy=false]')
   assert.ok(await p.isVisible('#rows'))
   assert.equal(await p.isVisible('#device-extension'), false)
+  for (const target of ['expired', 'caught']) {
+    const page = await browser.newPage()
+    page.setDefaultTimeout(3000)
+    page.on('pageerror', (e) => errors.push(e.message))
+    let reads = 0
+    await page.route('**/session', (r) =>
+      r.fulfill({ json: { version: 1, data: { writable: true, token: 'fixture' } } })
+    )
+    await page.route('**/api', (r) => {
+      reads++
+      return r.fulfill({ json: { version: 1, error: 'session' } })
+    })
+    await page.goto(origin + '/#quality/' + target)
+    await page.fill('#feature input', 'sensitive draft')
+    assert.equal(await page.evaluate(() => window.qualityContext.writable), true)
+    await page.click('[data-range=hour]')
+    await page.waitForFunction(() => document.querySelector('#skeleton').hidden)
+    if (
+      !(await page.isVisible('#error [data-action=login]')) ||
+      (await page.isVisible('#feature input')) ||
+      !(await page.evaluate(() => window.aborted && window.cleaned && !window.qualityContext.writable))
+    )
+      regressions.push('M3 ' + target)
+    await page.evaluate(() => window.dispatchEvent(new Event('online')))
+    await page.waitForTimeout(200)
+    if (reads !== 1) regressions.push('M3 retry ' + target)
+    await page.close()
+  }
+  assert.deepEqual(regressions, [])
   assert.deepEqual(errors, [])
   console.log('feature lifecycle, device filters, chart interaction and exports passed')
 } finally {
