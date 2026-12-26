@@ -1,0 +1,84 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"strings"
+	"testing"
+)
+
+func TestRevisionBindsMaskedSavesAndConfirmations(t *testing.T) {
+	a, _ := isolatedService(t)
+	call := func(method, args string, write bool) apiResponse {
+		t.Helper()
+		q := fmt.Sprintf(`{"version":1,"method":%q,"args":%s}`, method, args)
+		buf := a.api.response(context.Background(), []byte(q), write)
+		if strings.Contains(string(buf), "private-") {
+			t.Fatal("secret returned")
+		}
+		var out apiResponse
+		if err := json.Unmarshal(buf, &out); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	read := func(s string) string {
+		t.Helper()
+		out := call(s, `{}`, false)
+		if out.Error != "" {
+			t.Fatal(out.Error)
+		}
+		rev, _ := out.Data.(map[string]any)["revision"].(string)
+		return rev
+	}
+	mod := func(host string) string {
+		t.Helper()
+		reply := call("config.set", fmt.Sprintf(`{"module":"integrations","config":{"mqtt":{"id":"boxA","url":"mqtt://private-%s.invalid:1883","enabled":true}}}`, host), true)
+		if reply.Error != "" {
+			t.Fatal(reply.Error)
+		}
+		rev, _ := reply.Data.(map[string]any)["revision"].(string)
+		return rev
+	}
+	first := mod("a")
+	second := mod("b")
+	if first == "" || second == first || read("integrations.summary") != second {
+		t.Fatal("revision not bound to the broker")
+	}
+	for _, revision := range []string{"", first} {
+		change := fmt.Sprintf(`{"module":"integrations","config":{"mqtt":{"enabled":true,"url":"********","id":"boxA","cleanup":true}},"revision":%q}`, revision)
+		if out := call("config.set", change, true); out.Error != "config_changed" {
+			t.Fatalf("stale save accepted: %+v", out)
+		}
+		if out := call("integrations.confirmCleanup", fmt.Sprintf(`{"ref":"abc","confirm":"verified","revision":%q}`, revision), true); out.Error != "config_changed" {
+			t.Fatal(out.Error)
+		}
+	}
+	if read("integrations.summary") != second {
+		t.Fatal("stale request changed version")
+	}
+	change := fmt.Sprintf(`{"module":"integrations","config":{"mqtt":{"enabled":true,"url":"********","id":"boxA","cleanup":true}},"revision":%q}`, second)
+	if out := call("config.set", change, true); out.Error != "" {
+		t.Fatal(out.Error)
+	}
+	if read("integrations.summary") == second {
+		t.Fatal("revision did not advance")
+	}
+	storage := read("storage.status")
+	cfg := call("config.get", `{"module":"storage"}`, false).Data.(map[string]any)
+	if storage == "" || cfg["revision"] != storage {
+		t.Fatal("storage inventory not bound to settings")
+	}
+	if out := call("config.set", `{"module":"storage","config":{"days":42}}`, true); out.Error != "" {
+		t.Fatal(out.Error)
+	}
+	if storage == read("storage.status") {
+		t.Fatal("stale storage version")
+	}
+	for _, op := range []string{"maintain", "backup", "restore", "delete"} {
+		if out := call("storage."+op, fmt.Sprintf(`{"revision":%q}`, storage), true); out.Error != "config_changed" {
+			t.Fatal(op, out.Error)
+		}
+	}
+}

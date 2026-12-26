@@ -157,7 +157,39 @@ func (g *gateway) call(ctx context.Context, q apiRequest, write bool) (any, erro
 	if handler == nil {
 		return nil, errMethod
 	}
+	guarded := q.Method == "integrations.summary" || q.Method == "storage.status"
+	var revision string
+	if guarded && g.config != nil {
+		revision = g.config.revision(name)
+	}
+	if write && (name == "storage" || q.Method == "integrations.confirmCleanup") {
+		var a map[string]json.RawMessage
+		if json.Unmarshal(q.Args, &a) != nil || g.config == nil {
+			return nil, errInvalid
+		}
+		if _, ok := a["revision"]; ok || name == "integrations" {
+			if json.Unmarshal(a["revision"], &revision) != nil || revision == "" || revision != g.config.revision(name) {
+				return nil, errors.New("config_changed")
+			}
+			delete(a, "revision")
+			q.Args, _ = json.Marshal(a)
+		}
+	}
 	out, err := handler(ctx, g.r, op, q.Args)
+	if err == nil && guarded && g.config != nil {
+		// A revision crossing a read invalidates the entire result. Never
+		// pair a stale inventory with a newly fetched editor or vice versa.
+		if revision != g.config.revision(name) {
+			return nil, errors.New("config_changed")
+		}
+		switch v := out.(type) {
+		case diskStatus:
+			v.Revision = revision
+			out = v
+		case map[string]any:
+			v["revision"] = revision
+		}
+	}
 	if err == nil && write && mod.Snapshot != nil && g.state != nil {
 		if g.state.save(g.r, name) != nil {
 			g.r.Emit("system.storage", name, "操作已在内存生效，状态尚未写入", "warning")

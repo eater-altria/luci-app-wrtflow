@@ -46,6 +46,7 @@ type diskReceipt struct {
 }
 
 type diskStatus struct {
+	Revision      string        `json:"revision,omitempty"`
 	JobID         string        `json:"jobId"`
 	Jobs          []diskReceipt `json:"jobs"`
 	LegacyBytes   int64         `json:"legacyBytes,omitempty"`

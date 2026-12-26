@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"compress/gzip"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -24,11 +26,12 @@ const (
 var errSync = errors.New("config_sync_uncertain")
 
 type settings struct {
-	write   func(string, []byte) error
-	mu      sync.RWMutex
-	dir     string
-	runtime *Runtime
-	values  map[string]json.RawMessage
+	write     func(string, []byte) error
+	mu        sync.RWMutex
+	dir       string
+	runtime   *Runtime
+	values    map[string]json.RawMessage
+	revisions map[string]string
 }
 
 type privateRecord struct {
@@ -241,7 +244,7 @@ func secretJSON(input, previous json.RawMessage, hide bool) (json.RawMessage, er
 // Corrupt settings fail closed per module. Never overwrite the unreadable
 // record on startup or let a bad optional module take down traffic collection.
 func openSettings(dir string, r *Runtime) *settings {
-	c := &settings{write: writePrivate, dir: dir, runtime: r, values: map[string]json.RawMessage{}}
+	c := &settings{write: writePrivate, dir: dir, runtime: r, values: map[string]json.RawMessage{}, revisions: map[string]string{}}
 	for _, key := range r.order {
 		m := r.modules[key]
 		if m.Validate == nil {
@@ -273,6 +276,7 @@ func openSettings(dir string, r *Runtime) *settings {
 			continue
 		}
 		c.values[key] = canonical
+		c.revisions[key] = configNonce()
 		if m.Apply != nil {
 			m.Apply(r, value)
 		}
@@ -281,8 +285,44 @@ func openSettings(dir string, r *Runtime) *settings {
 }
 
 type configRequest struct {
-	Module string          `json:"module"`
-	Config json.RawMessage `json:"config,omitempty"`
+	Module   string          `json:"module"`
+	Config   json.RawMessage `json:"config,omitempty"`
+	Revision string          `json:"revision,omitempty"`
+}
+
+// Revision IDs are local to one process and convey nothing about secrets.
+func configNonce() string {
+	var nonce [16]byte
+	if _, err := rand.Read(nonce[:]); err != nil {
+		return ""
+	}
+	return hex.EncodeToString(nonce[:])
+}
+
+func (c *settings) revision(module string) string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.revisions[module]
+}
+
+func needsRevision(obj any) bool {
+	switch v := obj.(type) {
+	case []any:
+		for _, x := range v {
+			if needsRevision(x) {
+				return true
+			}
+		}
+	case map[string]any:
+		for k, x := range v {
+			if strings.EqualFold(k, "cleanup") && x == true || needsRevision(x) {
+				return true
+			}
+		}
+	case string:
+		return v == mask
+	}
+	return false
 }
 
 func (c *settings) handle(write bool, args json.RawMessage) (any, error) {
@@ -303,12 +343,21 @@ func (c *settings) handle(write bool, args json.RawMessage) (any, error) {
 	}
 	current := c.values[req.Module]
 	if write {
+		if req.Revision != "" && req.Revision != c.revisions[req.Module] {
+			return nil, errors.New("config_changed")
+		}
 		if len(req.Config) > maxConfig {
 			return nil, errInvalid
 		}
 		clear, err := secretJSON(req.Config, current, false)
 		if err != nil {
 			return nil, err
+		}
+		if req.Revision == "" && (req.Module == "alerts" || req.Module == "quality" || req.Module == "integrations") {
+			var raw any
+			if json.Unmarshal(req.Config, &raw) != nil || needsRevision(raw) {
+				return nil, errors.New("config_changed")
+			}
 		}
 		value, err := m.Validate(clear)
 		if err != nil {
@@ -322,6 +371,10 @@ func (c *settings) handle(write bool, args json.RawMessage) (any, error) {
 			return nil, err
 		}
 		if !bytes.Equal(current, buf) {
+			revision := configNonce()
+			if revision == "" {
+				return nil, errors.New("unavailable")
+			}
 			disk, err := json.Marshal(privateRecord{1, buf})
 			if err != nil {
 				return nil, errInvalid
@@ -332,6 +385,7 @@ func (c *settings) handle(write bool, args json.RawMessage) (any, error) {
 			}
 			current = buf
 			c.values[req.Module] = buf
+			c.revisions[req.Module] = revision
 			if m.Apply != nil {
 				m.Apply(c.runtime, value)
 			}
@@ -348,7 +402,7 @@ func (c *settings) handle(write bool, args json.RawMessage) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	return map[string]any{"config": public}, nil
+	return map[string]any{"config": public, "revision": c.revisions[req.Module]}, nil
 }
 
 // The state files contain no module preferences or notification credentials.
