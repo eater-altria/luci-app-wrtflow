@@ -463,9 +463,14 @@ func (s *Server) installWithPolicy(h *History, cutoff, now int64, d *diskWorker)
 		s.applyBudget(d.sys.options.Load().Profile, d.options.Load().Days)
 	}
 	old.visit(lo, now+1, func(f Frame) {
-		if f.Start < lo || f.End > now || f.Start < h.last() {
+		start := max(lo, f.Start, h.last())
+		if f.End <= start || f.End > now {
 			return
 		}
+		// A late mount can bisect a live sample. Keep its unclaimed part
+		// using the same cumulative integer rounding as history queries.
+		original := f
+		f = clip(f, start, f.End)
 		missing := map[string]bool{}
 		for _, v := range f.Values {
 			if v.Key == "wan" {
@@ -482,7 +487,7 @@ func (s *Server) installWithPolicy(h *History, cutoff, now int64, d *diskWorker)
 				h.entities[v.Key] = e
 			}
 		}
-		p := old.peaks[f.Start]
+		p := within(old.peaks[original.Start], f)
 		if len(missing) > 0 {
 			h.limited = true
 			retained := make([]Value, 0, len(f.Values))
@@ -507,8 +512,10 @@ func (s *Server) installWithPolicy(h *History, cutoff, now int64, d *diskWorker)
 		}
 		h.insert(len(h.tiers)-1, f, p)
 		h.age(f.End)
-		if f.End == old.latestTiming.end {
-			h.latestTiming = old.latestTiming
+		if timing := old.latestTiming; original.Start == timing.start && f.End == timing.end {
+			timing.start = f.Start
+			timing.seconds *= float64(f.End-f.Start) / float64(original.End-original.Start)
+			h.latestTiming = timing
 		}
 	})
 	s.h = h

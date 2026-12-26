@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func recoveryRecord(t *testing.T, dir string, start int64, version int, down uint64) string {
@@ -23,6 +24,40 @@ func recoveryRecord(t *testing.T, dir string, start int64, version int, down uin
 	checkedF01(t, os.WriteFile(p+".new", buf.Bytes(), 0600))
 	checkedF01(t, os.Rename(p+".new", p))
 	return p
+}
+func recoveryService(t *testing.T, c serviceOptions) *service {
+	a, e := newService(context.Background(), c, func() time.Time { return time.Unix(t0+3*day, 0) })
+	checkedF01(t, e)
+	a.startHistory()
+	return a
+}
+func TestDelayedJournalOverlapsLiveSample(t *testing.T) {
+	_, c := isolatedService(t)
+	recoveryRecord(t, c.history, t0, 2, 111)
+	s := Store{dir: c.history, limit: 16 * MiB}
+	p, e := s.backup("", t0+30)
+	checkedF01(t, e)
+	checkedF01(t, os.Rename(p, filepath.Join(c.history, journal)))
+	checkedF01(t, os.Rename(c.history, c.history+".off"))
+	checkedF01(t, os.Symlink(c.history+".off", c.history))
+	a := recoveryService(t, c)
+	if a.disk.loaded {
+		t.Fatal("expected unavailable")
+	}
+	a.server.publish(a.r, serviceFrame(t0+3), 5, true)
+	a.server.publish(a.r, serviceFrame(t0+8), 5, true)
+	checkedF01(t, os.Remove(c.history))
+	checkedF01(t, os.Rename(c.history+".off", c.history))
+	d := a.disk
+	d.perform(diskJob{op: "reload", config: d.options.Load()})
+	d.perform(diskJob{op: "save", config: d.options.Load()})
+	b := recoveryService(t, c)
+	for _, x := range []*service{a, b} {
+		q := mustQuery(t, x.r.History(), Query{t0, t0 + 13, "wan"}, t0+3*day)
+		if q.Total.Down != 991 || q.Covered != 13 {
+			t.Error(x.disk.info().LastResult, q.Total, q.Covered)
+		}
+	}
 }
 func TestBackupOverwrittenInPlace(t *testing.T) {
 	for _, op := range []string{"restore", "delete"} {
