@@ -76,6 +76,13 @@ func TestRevisionBindsMaskedSavesAndConfirmations(t *testing.T) {
 	if read("integrations.summary") == second {
 		t.Fatal("revision did not advance")
 	}
+	for _, method := range []string{"alerts.status", "alerts.history", "quality.summary"} {
+		module, _, _ := strings.Cut(method, ".")
+		get := call("config.get", fmt.Sprintf(`{"module":%q}`, module), false)
+		if rev := read(method); rev == "" || get.Data.(map[string]any)["revision"] != rev {
+			t.Fatalf("%s not bound to displayed settings", method)
+		}
+	}
 	storage := read("storage.status")
 	cfg := call("config.get", `{"module":"storage"}`, false).Data.(map[string]any)
 	if storage == "" || cfg["revision"] != storage {

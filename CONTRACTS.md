@@ -54,3 +54,4 @@ LuCI 经 ubus 回退读取时，保留 request 输入和 response 字符串。�
 - 设备批量操作允许附带 expected，以逻辑设备键映射到编辑开始时的设备版本。设备模块生成不含个人信息的版本串，只在档案字段或成员关系变化时改变，普通采样不改变版本。任意目标版本不符时，以 device_changed 拒绝整个批次。既有无版本脚本仍可直接提交。写入已在内存生效但状态未写入时返回 state_not_saved，页面主动重读并提示风险。
 - devices.list 允许 limit 和 offset 分页，省略时保留全部设备的读法。分页时返回 total，列表编辑器不依赖一次响应容纳所有设备的完整长备注。响应过大必须明确报错。设备页不得静默丢弃草稿。
 - storage.status 中 earliest 反映磁盘清理后仍保留的最早历史，memoryEarliest 为当前可查询历史。lastBackupSuccess 和 lastBackupFailure 记录本次运行中当前目标的最近结果时间。backupProblem 区分 manual、scheduled、both 和 inventory。信号 backup.failed 计入 system.storeFailed。
+- alerts.status、alerts.history 和 quality.summary 与 integrations.summary 一样，返回查询期间保持一致的模块 revision。状态查询跨越配置变更时返回 config_changed。

@@ -157,7 +157,8 @@ func (g *gateway) call(ctx context.Context, q apiRequest, write bool) (any, erro
 	if handler == nil {
 		return nil, errMethod
 	}
-	guarded := q.Method == "integrations.summary" || q.Method == "storage.status"
+	guarded := q.Method == "integrations.summary" || q.Method == "storage.status" ||
+		q.Method == "alerts.status" || q.Method == "alerts.history" || q.Method == "quality.summary"
 	var revision string
 	if guarded && g.config != nil {
 		var err error
@@ -200,6 +201,11 @@ func (g *gateway) call(ctx context.Context, q apiRequest, write bool) (any, erro
 		case diskStatus:
 			v.Revision = revision
 			out = v
+		case alertSnapshot:
+			out = struct {
+				alertSnapshot
+				Revision string `json:"revision"`
+			}{v, revision}
 		case map[string]any:
 			v["revision"] = revision
 		}
