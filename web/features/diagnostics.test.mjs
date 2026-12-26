@@ -168,9 +168,15 @@ test('traffic trend, gaps, paging, services and accessible mobile layout', async
     for (const flag of [false, true]) {
       await page.evaluate(async (value) => {
         payload.issues = [{ code: 'stale', message: '当前采样缺失', advice: '等待采样' }]
+        payload.telemetry.wans = [{ name: 'wan', device: 'eth1', known: true, up: value }]
+        payload.telemetry.rules = value
         payload.hardwareOffload = payload.telemetry.softwareOffload = value
         await reloadTraffic()
       }, flag)
+      const status = page.locator('[data-live] section').first()
+      assert.match(await status.innerText(), /wan · eth1\s+未知/)
+      assert.match(await status.innerText(), /终端规则未知/)
+      assert.doesNotMatch(await status.innerText(), /已连接|未连接|已加载|未就绪/)
       assert.match(await page.locator('[data-live]').innerText(), /软件卸载配置未知.*硬件卸载配置未知/)
     }
     await page.evaluate(async () => {
@@ -178,6 +184,8 @@ test('traffic trend, gaps, paging, services and accessible mobile layout', async
       payload.hardwareOffload = payload.telemetry.softwareOffload = false
       await reloadTraffic()
     })
+    assert.match(await page.locator('[data-live]').innerText(), /wan · eth1\s+已连接/)
+    assert.match(await page.locator('[data-live]').innerText(), /终端规则已加载/)
     assert.match(await page.locator('[data-live]').innerText(), /软件卸载配置已关闭.*硬件卸载配置已关闭/)
     assert.equal(await page.evaluate(() => savedRevision), 'original')
     assert.equal(await chart.count(), 0)

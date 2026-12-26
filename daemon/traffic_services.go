@@ -37,14 +37,7 @@ func discoverServices(data []byte) ([]serviceSpec, int, error) {
 }
 func (counts *serviceCounts) discover(data []byte) ([]serviceSpec, error) {
 	var doc struct {
-		Values map[string]struct {
-			Name, Target string
-			Enabled      json.RawMessage
-			IP           string `json:"dest_ip"`
-			Port         string `json:"dest_port"`
-			External     string `json:"src_dport"`
-			Proto        any
-		}
+		Values map[string]json.RawMessage `json:"values"`
 	}
 	if json.Unmarshal(data, &doc) != nil || doc.Values == nil {
 		return nil, errInvalid
@@ -58,27 +51,47 @@ func (counts *serviceCounts) discover(data []byte) ([]serviceSpec, error) {
 	seen := map[string]bool{}
 
 	for _, k := range keys {
-		v := doc.Values[k]
-		if v.Target != "" && !strings.EqualFold(v.Target, "DNAT") {
+		// Decode status first. Disabled sections may contain unsupported
+		// option types and must not affect other candidates or diagnostics.
+		raw := doc.Values[k]
+		var status struct {
+			Enabled json.RawMessage `json:"enabled"`
+		}
+		if len(raw) == 0 || raw[0] != '{' || json.Unmarshal(raw, &status) != nil {
+			counts.invalid++
 			continue
 		}
-		// An omitted UCI option defaults to enabled. Reject malformed values
-		// per redirect before they can reserve a name or a candidate slot.
-		if len(v.Enabled) > 0 {
-			flag := string(v.Enabled)
-			if v.Enabled[0] == '"' {
-				if err := json.Unmarshal(v.Enabled, &flag); err != nil {
+		if flag := status.Enabled; len(flag) > 0 {
+			var value string
+			if flag[0] == '"' {
+				if json.Unmarshal(flag, &value) != nil {
 					counts.invalid++
 					continue
 				}
+			} else {
+				value = string(flag)
 			}
-			enabled, valid := trafficUCIFlag(flag)
+			enabled, valid := trafficUCIFlag(value)
 			if !valid {
 				counts.invalid++
 			}
 			if !enabled {
 				continue
 			}
+		}
+		var v struct {
+			Name, Target string
+			IP           string `json:"dest_ip"`
+			Port         string `json:"dest_port"`
+			External     string `json:"src_dport"`
+			Proto        any
+		}
+		if json.Unmarshal(raw, &v) != nil {
+			counts.invalid++
+			continue
+		}
+		if v.Target != "" && !strings.EqualFold(v.Target, "DNAT") {
+			continue
 		}
 		// Bound endpoint validation and name sanitisation independently of
 		// repeated protocol tokens in a single UCI redirect.

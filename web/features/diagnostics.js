@@ -381,7 +381,7 @@ function report({ telemetry: t, issues, meters, history, difference, hardwareOff
   const links = (t.wans || [])
     .map(
       (w, i) =>
-        `<li>${ctx.privacy ? '外网 ' + (i + 1) : esc(w.name) + ' · ' + esc(w.device)}　${!w.known ? '未知' : w.up ? '已连接' : '未连接'}</li>`
+        `<li>${ctx.privacy ? '外网 ' + (i + 1) : esc(w.name) + ' · ' + esc(w.device)}　${stale || !w.known ? '未知' : w.up ? '已连接' : '未连接'}</li>`
     )
     .join('')
   const rows = Object.entries(labels)
@@ -392,7 +392,7 @@ function report({ telemetry: t, issues, meters, history, difference, hardwareOff
     })
     .join('')
   return `<section><h3>当前采集状态</h3><ul>${links || '<li>没有外网状态</li>'}</ul>
- <p>内网 ${ctx.privacy ? (t.lans || []).length + ' 个' : (t.lans || []).map(esc).join('、') || '未获取'} · 终端规则${t.rules ? '已加载' : '未就绪'} · 软件卸载配置${setting(t.softwareOffload)} · 硬件卸载配置${setting(hardwareOffload)}。配置开关无法确认实际加速状态。</p>
+ <p>内网 ${ctx.privacy ? (t.lans || []).length + ' 个' : (t.lans || []).map(esc).join('、') || '未获取'} · 终端规则${stale ? '未知' : t.rules ? '已加载' : '未就绪'} · 软件卸载配置${setting(t.softwareOffload)} · 硬件卸载配置${setting(hardwareOffload)}。配置开关无法确认实际加速状态。</p>
  ${issues.map((i) => `<div class="wf-diag-note"><strong>${esc(i.message)}</strong><div>${esc(i.advice)}</div></div>`).join('') || '<p>当前未报告采集异常。</p>'}</section>
  <section><h3>流量与覆盖</h3><div class="wf-diag-grid">${rows || '<p>所选时段暂无计量数据。</p>'}</div></section>
  <section><h3>外网差异</h3><p>外网减去终端和路由器自身流量，仅比较共同覆盖时段。零轴上方为正，下方为负。</p>
