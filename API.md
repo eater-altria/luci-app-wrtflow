@@ -171,6 +171,8 @@ function configConflict(error) {
 
 页面扩展通过 [web/api.js](web/api.js) 调用 `ctx.config(module)` 和 `ctx.save(module, config, revision)`，返回值直接是脱敏配置。用 `ctx.revision(module, original)` 读取原对象版本。保存时优先采用显式版本，其次是传入对象的版本，最后才是页面最近取得的该模块版本。复制或重组对象时显式传原版本。受保护的 `ctx.write` 在参数缺少 revision 时可补入已缓存的版本。独立脚本需自行传递。
 
+配置字段有明确类型。省略字段沿用模块定义的缺省规则，不能用 `null` 将标量或嵌套对象复位，不能将 `null` 作为版本或数组元素。服务端原样返回的空集合若为 `null`，可在该字段仍为空时回传。需要清空列表请显式传 `[]`。字段名按接口文档大小写填写。
+
 #### 凭据保留
 
 [配置处理](daemon/runtime_config.go) 将非空 `url`、`token`、`secret`、`password`、`apiKey` 等私密字段替换为字符串 `********`。原样回传表示保留，空字符串表示清除，启用状态下仍须满足必填项。字段名使用规范大小写。数组按 `id` 与 `kind` 的组合匹配旧项。更换地址不能沿用旧接收端的令牌或密码，缺少可保留值返回 `missing_secret`。不要把掩码作为新凭据提交。
@@ -219,7 +221,7 @@ stream.addEventListener('reset', async () => {
 
 `history.query` 和 `history.dashboard` 均接收 `{from,to,target}`。`to=0` 取最新帧终点，空历史取当前时间。负 from 相对解析后的 to 倒推。要求 `1 ≤ from < to ≤ now + 86400`，跨度最多 93 天，target 最长 64 字节。除 wan、devices 外目标须可解析为实体。失败可返回 `invalid_time` 或 `unknown_target`。
 
-`history.query` 保留原始键。`history.dashboard` 按当前成员关系合并曲线和行，成员键也能查所属逻辑设备。`/data` 使用后者，默认最近 600 秒 WAN，from 最多 11 个字符，to 最多 10 位数字，target 仅允许 wan、devices 或以 `i:`、`d:` 开头且后续仅含英文字母、数字、点、下划线、冒号、短横线的键。
+`history.query` 保留原始键。它兼容旧查询，按完整聚合帧分摊字节与覆盖。核对设备历史请用 `history.dashboard`。即使只选一个未合并的 MAC，若物理首次证据严格落在聚合帧内部，设备视图也只向首次出现后的区间分配字节。明细、分析、告警和诊断终端汇总沿用此切法。诊断的终端覆盖秒数衡量采集链路，可早于首台设备出现。`history.dashboard` 按当前成员关系合并曲线和行，成员键也能查所属逻辑设备。`/data` 使用后者，默认最近 600 秒 WAN，from 最多 11 个字符，to 最多 10 位数字，target 仅允许 wan、devices 或以 `i:`、`d:` 开头且后续仅含英文字母、数字、点、下划线、冒号、短横线的键。
 
 [Result](daemon/history.go) 是一个扁平对象。
 
@@ -391,7 +393,7 @@ async function muteRule(id, seconds) {
 | 写方法 | 参数 | 作用 |
 | --- | --- | --- |
 | `storage.backup` | `{revision}` | 创建历史备份 |
-| `storage.restore` | `{revision,name,ref,confirm:"restore"}` | 先创建回滚备份，再恢复指定历史，保留提交任务后收到的样本 |
+| `storage.restore` | `{revision,name,ref,confirm:"restore"}` | 先创建回滚备份，再恢复指定历史，按预算合入提交后收到、且晚于备份末端的样本 |
 | `storage.delete` | `{revision,name,ref,confirm:"delete"}` | 删除指定备份 |
 | `storage.maintain` | `{revision,confirm:"maintain"}` | 执行维护、压缩与清理 |
 

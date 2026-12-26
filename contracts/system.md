@@ -10,6 +10,6 @@
 
 ## 运行期存储
 
-storage.days 为 1 到 36500，limitMiB 为 1 到 4096，backupHours 为 0 到 8760，backupCount 为 1 到 32。0 小时停用定时备份。手工及恢复前备份独立于定时轮换。状态字段 path、bytes、limit、earliest、estimatedDays、writtenBytes、lastSave、problem、busy、jobId、jobs、lastOp、lastResult、lastAt、backups、nextBackup。每项备份包含 name、ref、at、bytes、kind。name 是服务端标识，不允许传入绝对路径。storage.delete 要求 {name,ref,confirm:"delete"}。所有操作以 {accepted:true,jobId} 确认入队。按 jobId 匹配 jobs 中的最近 8 条管理记录，终态为 ok 或 failed。备份失败不覆盖原始历史。采样与归档并行，恢复时保留提交恢复任务后收到的样本。
+storage.days 为 1 到 36500，limitMiB 为 1 到 4096，backupHours 为 0 到 8760，backupCount 为 1 到 32。0 小时停用定时备份。手工及恢复前备份独立于定时轮换。状态字段 path、bytes、limit、earliest、estimatedDays、writtenBytes、lastSave、problem、busy、jobId、jobs、lastOp、lastResult、lastAt、backups、nextBackup。每项备份包含 name、ref、at、bytes、kind。name 是服务端标识，不允许传入绝对路径。storage.delete 要求 {name,ref,confirm:"delete"}。所有操作以 {accepted:true,jobId} 确认入队。按 jobId 匹配 jobs 中的最近 8 条管理记录，终态为 ok 或 failed。备份失败不覆盖原始历史。采样与归档并行，恢复只合入任务提交后且晚于备份末端的样本，受当前容量、保留期和内存预算约束。
 
 配置和设备状态保存在 /etc/wrtflow.d，历史路径可单独迁移。保留期及配额的初始值读取 UCI，首次通过平台保存存储设置后，采用平台的持久配置。运行档位和采样周期在下个采样轮次生效。独立读、写套接字使用单行 JSON，每次连接一帧，以换行结束。
