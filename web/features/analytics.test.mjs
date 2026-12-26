@@ -101,6 +101,7 @@ test('analytics refresh, privacy and missing overlays with the real host', async
       }
       const current = { from: args.from, to: args.to, covered: 5, resolution: 5, windows: 0 }
       const devices = args.from === 1700001000 ? [device] : []
+      if (window.reverse) devices.unshift({ key: 'd:other', name: 'Other' })
       return {
         current,
         previous: { ...current, ...args.compare },
@@ -139,6 +140,78 @@ test('analytics refresh, privacy and missing overlays with the real host', async
     }, privacy)
     await page.waitForSelector('[data-line]')
   }
+  await t.test('slow polling publishes a result and coalesces queued periods', async () => {
+    await reset()
+    const result = await page.evaluate(async () => {
+      host.dispose()
+      calls.length = 0
+      const tick = (i) =>
+        host.update(
+          app.mount,
+          { from: 1700001000 + i * 5, to: 1700500000 + i * 5, privacy: false },
+          { preempt: false }
+        )
+      const flush = () => new Promise((r) => setTimeout(r, 0))
+      window.block = true
+      await tick(0)
+      const first = release
+      window.block = true
+      const a = tick(1)
+      await flush()
+      const second = release
+      const b = tick(2),
+        c = tick(3)
+      await flush()
+      const before = calls.length
+      window.block = true
+      first()
+      second()
+      await flush()
+      const published = !document.querySelector('.an-results').hidden
+      window.block = false
+      release()
+      await Promise.all([a, b, c])
+      return [before, calls.map((x) => x.from), published]
+    })
+    assert.deepEqual(result, [2, [1700001000, 1700001005, 1700001015], true])
+  })
+  await t.test('ranking focus follows identity through reorder', async () => {
+    await reset()
+    await page.focus('[data-line]')
+    await page.evaluate(async () => {
+      window.reverse = true
+      await update(1000)
+      window.reverse = false
+    })
+    assert.equal(await page.getAttribute(':focus', 'data-line'), '1')
+    await page.focus('[data-device="1"]')
+    await page.evaluate(() => update(1000))
+    assert.equal(await page.getAttribute(':focus', 'data-device'), '0')
+  })
+  await t.test('rolling heatmap follows the exact end within a day', async () => {
+    await reset()
+    await page.click('[data-span="30"]')
+    await page.evaluate(() => host.update(app.mount, { from: 1700001000, to: 1700500300, privacy: false }))
+    assert.deepEqual(await page.evaluate(() => [calls.at(-1).to, !!calls.at(-1).compare]), [
+      1700500300,
+      false
+    ])
+  })
+  await t.test('calendar comparison falls back within the API limit', async () => {
+    await reset()
+    await page.selectOption('[name=period]', 'month')
+    await page.click('.an-action')
+    await page.evaluate(() =>
+      host.update(app.mount, {
+        from: Date.UTC(2023, 2, 30) / 1000,
+        to: Date.UTC(2024, 2, 30) / 1000,
+        privacy: false
+      })
+    )
+    const q = await page.evaluate(() => calls.at(-1))
+    assert.equal(q.compare.to - q.compare.from, 366 * 86400)
+    assert.match(await page.innerText('.an-summary'), /等时长/)
+  })
   await t.test('a delayed second request cannot block the third', async () => {
     await reset()
     const starts = await page.evaluate(async () => {
