@@ -30,3 +30,9 @@
 history.dashboard 的参数与 history.query 相同，返回使用当前设备合并关系的行、当前速率及曲线，供 LuCI /data 使用。按原始键逐项裁剪后再求和，避免不同查询的小数舍入误差。单独的 history.query、裸套接字查询与 CLI query 仍按原始键读取。逻辑组中主键只有在线记录时也能打开详情。合并、拆分不重写存量文件。
 
 Runtime.Checkpoint(name) 允许外部发布模块先同步保存不含秘密的协议状态，防止重启遗留实体。调用方必须先释放模块锁。所有配置写入在合并掩码前递归检查重复字段。事件分发常备 128 项缓冲，突发时额外容纳 2048 项，超出上限记录 runtime.eventDrops。
+
+## 组合回归修订
+
+- History.orderedTiers() 以时间递增顺序提供只读帧切片，先包含等待持久化的受保护分片，再包含常规层。聚合禁止直接遍历 h.tiers。短区间优先用 h.visit，长查询须保留超时和取消检查。
+- 设备页 ctx.from、ctx.to 与已显示的 data.from、data.to 相同。设备更新、合并或拆分成功后调用 ctx.invalidateHistory()，外壳重读当前区间的逻辑排行，保留暂停状态和筛选。该方法不等待刷新完成。
+- storage.status 的每项 backups 增加不透明的 ref。storage.restore 和 storage.delete 需传入该项原始 name、ref 及 confirm，目录、文件身份或清单已变时拒绝执行。每次管理操作返回 {accepted:true,jobId:string}。状态中 jobId 表示最近的任务，jobs 是最近 8 条管理任务的 {jobId,op,result,at} 数组，result 为 running、ok、failed。多会话以 jobId 核对结果，清单缺项不能用来判断操作成功。切换目录后立即清除旧清单，由工作线程重新读取。
