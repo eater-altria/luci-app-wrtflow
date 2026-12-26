@@ -1318,6 +1318,9 @@ body:has(dialog[open]) {
   .select:hover select {
     background: var(--track);
   }
+  .quick button:hover:not(:disabled) {
+    color: var(--ink);
+  }
   .primary:hover:not(:disabled) {
     background: var(--selection-text);
     color: var(--bg-cell);
@@ -2118,6 +2121,16 @@ button.overview-item:hover {
   gap: 0.5rem;
   min-height: 44px;
   cursor: pointer;
+}
+#preferences .date-order {
+  justify-content: space-between;
+  flex-wrap: wrap;
+}
+.date-order select {
+  min-height: 44px;
+  max-width: 100%;
+  padding: 0 0.625rem;
+  background-color: var(--chip);
 }
 #preferences button,
 #preferences input {

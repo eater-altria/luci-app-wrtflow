@@ -9,6 +9,8 @@ export function preferences(p) {
     order,
     hidden: order.filter((id) => Array.isArray(p?.hidden) && p.hidden.includes(id)),
     bits: p?.bits === true,
+    binary: p?.binary === true,
+    dateOrder: ['mdy', 'dmy'].includes(p?.dateOrder) ? p.dateOrder : 'ymd',
     privacy: p?.privacy === true,
     hour12: p?.hour12 === true,
     omitted: Object.keys(columns).filter((id) => Array.isArray(p?.omitted) && p.omitted.includes(id))

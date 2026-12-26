@@ -4,7 +4,19 @@ import * as modules from 'wrtflow:features'
 import { connect, request as readAPI } from './api.js'
 import { views, resolveRoute } from './views.js'
 import { featureHost } from './host.js'
-import { $, setClock, icon, esc, datesFor, stamp, quickDates, csv, rowName, total } from './lib.js'
+import {
+  $,
+  setBinary,
+  setClock,
+  icon,
+  esc,
+  datesFor,
+  stamp,
+  quickDates,
+  csv,
+  rowName,
+  total
+} from './lib.js'
 import { chart, exportPlot } from './chart.js'
 import { nav, summary, distribution, table, devices, interfaces, help, title } from './panels.js'
 
@@ -567,6 +579,7 @@ async function load(interactive = true, explicitRange = false, preempt = explici
     if (info) {
       const nextInfo = await info
       if (request !== controller) return
+      $('summary-error').hidden = !!nextInfo
       if (nextInfo?.events) nextInfo.events = nextInfo.events.map(overviewEvent)
       s.info = nextInfo
       s.events = s.privacy ? [] : nextInfo?.events || []
@@ -639,6 +652,7 @@ function route() {
   failure = false
   $('feature').hidden = !s.external
   $('device-extension').hidden = s.view !== 'devices' || !modules[s.view]
+  $('summary-error').hidden = true
   $('overview-cards').hidden = s.view !== 'overview'
   $('notice').hidden =
     $('detail').hidden =
@@ -665,6 +679,11 @@ function go(view, target) {
   if (hash === location.hash) route()
   else location.hash = hash
 }
+document.querySelector('.skip').addEventListener('click', (e) => {
+  // The fragment is the active route, not a document anchor.
+  e.preventDefault()
+  $('main').focus()
+})
 window.addEventListener('hashchange', route)
 function range(preset, custom) {
   invalidateExport()
@@ -677,15 +696,24 @@ function range(preset, custom) {
   syncState()
   load(true, true)
 }
+function localInput(seconds) {
+  return stamp(seconds, 'input') + (seconds % 60 ? ':' + String(seconds % 60).padStart(2, '0') : '')
+}
 function fillDates(a, b) {
-  $('from').value = stamp(a, 'input')
-  $('to').value = stamp(b, 'input')
+  for (const [field, seconds] of [
+    [$('from'), a],
+    [$('to'), b]
+  ]) {
+    field.value = localInput(seconds)
+    // Preserve the exact occurrence of a repeated local time on a fall-back day.
+    field.dataset.seconds = seconds
+  }
   $('invalid').hidden = true
 }
 function dateDialog() {
   const now = currentTime()
   const [a, b] = (s.paused && s.bounds) || datesFor(s.range, now, s.custom)
-  fillDates(a < 0 ? now + a : a, b || Math.ceil(now / 60) * 60)
+  fillDates(a < 0 ? now + a : a, b || now)
   $('date-note').textContent =
     '按浏览器本地时间查询，最长 ' +
     spanLabel() +
@@ -693,19 +721,28 @@ function dateDialog() {
     (data?.first ? '最早记录为 ' + stamp(data.first, 'export') + '。' : '')
   $('dates').showModal()
 }
+function readLocal(field) {
+  const original = Number(field.dataset.seconds)
+  if (original && localInput(original) === field.value) return original
+  const seconds = +new Date(field.value) / 1000
+  // Date normalizes a spring-forward gap to a different time.
+  return Number.isInteger(seconds) && localInput(seconds) === field.value ? seconds : NaN
+}
 $('date-form').addEventListener('submit', (e) => {
   e.preventDefault()
-  const a = +new Date($('from').value) / 1000
-  const b = +new Date($('to').value) / 1000
+  const a = readLocal($('from'))
+  const b = readLocal($('to'))
   const invalid = $('invalid')
   invalid.textContent =
-    !a || !b || b <= a
-      ? '结束时间应晚于开始时间。'
-      : b - a > maxSpan()
-        ? '请选择 ' + spanLabel() + '以内的时段。'
-        : a > currentTime() || b > currentTime() + 60
-          ? '请选择当前时间之前的时段。'
-          : ''
+    !a || !b
+      ? '本地时间不存在，请检查日期和夏令时切换时段。'
+      : b <= a
+        ? '结束时间应晚于开始时间。'
+        : b - a > maxSpan()
+          ? '请选择 ' + spanLabel() + '以内的时段。'
+          : a > currentTime() || b > currentTime()
+            ? '请选择当前时间之前的时段。'
+            : ''
   invalid.hidden = !invalid.textContent
   if (!invalid.hidden) return
   $('dates').close()
@@ -880,7 +917,8 @@ function saveDisplay() {
 }
 function applyDisplay(prefs) {
   Object.assign(s, preferences(prefs))
-  setClock(s.hour12)
+  setBinary(s.binary)
+  setClock(s.hour12, s.dateOrder)
   for (const id of Object.keys(columns))
     document.querySelector('.ranking').classList.toggle('omit-' + id, s.omitted.includes(id))
 }
@@ -890,7 +928,11 @@ function displayControls() {
   $('settings-options').innerHTML =
     option('privacy', '隐私模式', s.privacy) +
     '<p class="note">隐藏看板和导出中的设备标识，暂停管理写入。切换会关闭当前编辑并丢弃未保存内容。详情链接仍包含原始键。</p>' +
+    option('binary', '使用二进制字节单位（MiB、GiB）', s.binary) +
     option('bits', '速率使用比特每秒', s.bits) +
+    '<label class="date-order">日期格式<select data-option="dateOrder">' +
+    '<option value="ymd">年-月-日</option><option value="mdy">月/日/年</option>' +
+    '<option value="dmy">日/月/年</option></select></label>' +
     option('hour12', '使用 12 小时制', s.hour12) +
     (document.fullscreenEnabled
       ? '<button class="text-button" data-action="fullscreen">' +
@@ -902,6 +944,7 @@ function displayControls() {
     Object.entries(columns)
       .map(([id, label]) => option(id, label, !s.omitted.includes(id)))
       .join('')
+  $('settings-options').querySelector('[data-option=dateOrder]').value = s.dateOrder
 }
 function refreshDisplay(previousPrivacy = s.privacy) {
   applyDisplay(s)
@@ -950,7 +993,8 @@ $('settings-options').onchange = (e) => {
   if (Object.hasOwn(columns, option)) {
     s.omitted = s.omitted.filter((id) => id !== option)
     if (!checked) s.omitted.push(option)
-  } else if (['privacy', 'bits', 'hour12'].includes(option)) s[option] = checked
+  } else if (option === 'dateOrder') s.dateOrder = e.target.value
+  else if (['privacy', 'bits', 'binary', 'hour12'].includes(option)) s[option] = checked
   saveDisplay()
   refreshDisplay(previousPrivacy)
 }

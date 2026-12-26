@@ -74,6 +74,10 @@
       <div id="detail" hidden></div>
 
       <div id="dashboard" aria-busy="true">
+        <div class="banner" id="summary-error" role="status" hidden>
+          <span>网络概况暂时不可用，流量趋势和排行仍可查看。</span>
+          <button data-action="retry">重试</button>
+        </div>
         <section id="overview-cards" aria-label="网络概况" hidden></section>
         <div id="device-extension" hidden></div>
         <div class="visuals">
@@ -189,11 +193,12 @@
       <div class="quick" role="group" aria-label="常用时段">
         <button type="button" data-quick="yesterday">昨天</button>
         <button type="button" data-quick="24h">过去 24 小时</button>
+        <button type="button" data-quick="week">本周</button>
         <button type="button" data-quick="month">本月</button>
         <button type="button" data-quick="all">全部记录</button>
       </div>
-      <label class="date-field">开始时间<input required id="from" type="datetime-local"></label>
-      <label class="date-field">结束时间<input required id="to" type="datetime-local"></label>
+      <label class="date-field">开始时间<input required id="from" type="datetime-local" step="1"></label>
+      <label class="date-field">结束时间<input required id="to" type="datetime-local" step="1"></label>
       <p class="note" id="date-note"></p>
       <p class="invalid" role="alert" hidden id="invalid"></p>
       <div class="dialog-actions">

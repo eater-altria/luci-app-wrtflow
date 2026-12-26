@@ -18,14 +18,20 @@ export const total = (row) => row.down + row.up
 export const size = (row, dir) => (dir === 'all' ? total(row) : row[dir])
 export const rowName = (row) => row?.name || row?.ip || row?.ipv6 || row?.mac?.toUpperCase() || '未知终端'
 export const numeric = (n, places = 2) => Number(n.toFixed(places)).toString()
-export const units = ['B', 'KB', 'MB', 'GB', 'TB', 'PB', 'EB']
+const decimal = ['B', 'KB', 'MB', 'GB', 'TB', 'PB', 'EB']
+const binary = ['B', 'KiB', 'MiB', 'GiB', 'TiB', 'PiB', 'EiB']
+export let units = decimal
+export function setBinary(enabled) {
+  units = enabled ? binary : decimal
+}
 export const bitrateUnits = ['bit', 'Kbit', 'Mbit', 'Gbit', 'Tbit', 'Pbit', 'Ebit']
 
 export function quantity(n, bits = false) {
   let value = Math.max(0, n * (bits ? 8 : 1))
   let i = 0
-  while (value >= 999.95 && i < units.length - 1) {
-    value /= 1000
+  const base = !bits && units === binary ? 1024 : 1000
+  while (value >= base - 0.05 && i < units.length - 1) {
+    value /= base
     i++
   }
   const digits = i === 0 || value >= 100 ? 0 : value >= 10 ? 1 : 2
@@ -38,20 +44,28 @@ export function format(n, rate = false, bits = false) {
 export const percent = (part) => (part > 0 && part < 0.0005 ? '<0.1%' : numeric(100 * part, 1) + '%')
 export const pad = (value) => String(value).padStart(2, '0')
 let hour12 = false
-export function setClock(value) {
+let dateOrder = 'ymd'
+export function setClock(value, order = 'ymd') {
   hour12 = value
+  dateOrder = order
 }
 export function stamp(seconds, fields = 'full') {
   if (!seconds) return '—'
   const d = new Date(seconds * 1000)
-  const md = pad(d.getMonth() + 1) + '/' + pad(d.getDate())
+  const month = pad(d.getMonth() + 1)
+  const day = pad(d.getDate())
+  const md = dateOrder === 'dmy' ? day + '/' + month : month + '/' + day
   const short = hour12 && fields !== 'export' && fields !== 'input'
   const hour = short
     ? (d.getHours() < 12 ? '上午' : '下午') + pad(d.getHours() % 12 || 12)
     : pad(d.getHours())
   const hm = hour + ':' + pad(d.getMinutes())
   const hms = hm + ':' + pad(d.getSeconds())
-  const ymd = d.getFullYear() + '-' + md.replace('/', '-')
+  const ymd = d.getFullYear() + '-' + month + '-' + day
+  if (fields === 'display') {
+    const date = dateOrder === 'ymd' ? ymd : md + '/' + d.getFullYear()
+    return date + ' ' + hms
+  }
   return { md, hm, hms, ymd, full: md + ' ' + hm, export: ymd + ' ' + hms, input: ymd + 'T' + hm }[fields]
 }
 export function duration(sec) {
@@ -81,20 +95,18 @@ export function datesFor(range, now, custom) {
 }
 export function quickDates(range, now, first) {
   const t = new Date(now * 1000)
-  t.setHours(0, 0, 0, 0)
-  const today = +t / 1000
-  const end = Math.ceil(now / 60) * 60
+  const midnight = (day) => +new Date(t.getFullYear(), t.getMonth(), day) / 1000
   switch (range) {
     case 'yesterday':
-      t.setDate(t.getDate() - 1)
-      return [+t / 1000, today]
+      return [midnight(t.getDate() - 1), midnight(t.getDate())]
     case 'all':
-      return [Math.floor((first || now - 600) / 60) * 60, end]
+      return [Math.floor((first || now - 600) / 60) * 60, now]
+    case 'week':
+      return [midnight(t.getDate() - ((t.getDay() + 6) % 7)), now]
     case 'month':
-      t.setDate(1)
-      return [+t / 1000, end]
+      return [midnight(1), now]
     default:
-      return [end - 86400, end]
+      return [now - 86400, now]
   }
 }
 export function deviceIcon(e) {
