@@ -352,18 +352,31 @@ export function distribution(s, d) {
     '</g></svg><div aria-hidden="true" class="ring-label">' +
     mainLabel +
     '</div>'
-  paint($('slices'), list || '<div class="empty">所选时段没有终端流量</div>')
+  const slices = $('slices')
+  paint(slices, list || '<div class="empty">所选时段没有终端流量</div>')
+  // Keep the legend as the single keyboard and navigation target for each device.
+  for (const button of slices.querySelectorAll('button[data-target]')) {
+    button.onfocus = () => select(button.dataset.index)
+    button.onblur = () => select(null)
+    const sector = ring.querySelector(`circle[data-index="${button.dataset.index}"]`)
+    if (!sector) continue
+    sector.style.cursor = 'pointer'
+    sector.onclick = () => button.click()
+  }
   function select(index) {
+    // A repaint can move the pointer over empty SVG space while the legend keeps focus.
+    index ??= slices.querySelector('button:focus')?.dataset.index
     ring
       .querySelectorAll('circle[data-index]')
       .forEach((c) => (c.style.opacity = index == null || c.dataset.index === index ? '1' : '.32'))
     const v = top[index]
     ring.querySelector('.ring-label').innerHTML = v ? label(v.name, v.amount) : mainLabel
   }
-  for (const el of [ring, $('slices')]) {
-    el.onpointerover = el.onfocusin = (e) => select(e.target.closest('[data-index]')?.dataset.index)
-    el.onpointerleave = el.onfocusout = () => select(null)
+  for (const el of [ring, slices]) {
+    el.onpointerover = (e) => select(e.target.closest('[data-index]')?.dataset.index)
+    el.onpointerleave = () => select(null)
   }
+  if (slices.contains(document.activeElement)) select(null)
 }
 
 export function table(s, d) {
@@ -533,6 +546,8 @@ export function relaySummary(d) {
 }
 
 export function help(d) {
+  const period = (value, unit) =>
+    Number.isSafeInteger(value) && value > 0 ? ' ' + value + ' ' + unit : '未知'
   const summary = d?.first
     ? '首条记录 ' +
       stamp(d.first, 'export') +
@@ -547,26 +562,26 @@ export function help(d) {
   $('help').innerHTML = [
     [
       '外网总量',
-      '总览只统计 ' +
-        esc(d?.wan || 'WAN') +
-        ' 的接收和发送字节，包含路由器自身流量。不同网卡可能经过同一批数据，请勿把它们相加。'
+      '总览按选定的 WAN 接口汇总收发流量，包含路由器自身流量。多个接口按链路去重。网卡明细可能重复记录同一批数据，请勿直接相加。'
     ],
     [
       '终端统计',
-      '按 MAC 地址统计经过 ' +
-        esc(d?.lan || '局域网接口') +
-        '、与本地网段以外通信的单播流量。默认排除局域网互传。代理、协议开销和硬件卸载都可能造成差异。'
+      '按 MAC 地址统计选定的多个 LAN 接口上与本地网段以外通信的单播流量，默认排除局域网互传。多个转发端口可分别计量，重复的服务规则会去重。服务流量不能再加到外网总量中。代理、协议开销和硬件卸载都可能造成差异。'
     ],
     ['转发计量', relaySummary(d)],
     [
       '曲线和时段',
-      '实时显示最近 10 分钟。每 5 秒采样，所选时段内的下载和上传相加得到总流量。曲线可切换为分时流量，点速率单位可切换字节和比特。时间采用浏览器时区，1 MB 为 1,000,000 字节。'
+      '实时显示最近 10 分钟。采样间隔' +
+        period(d?.interval, '秒') +
+        '。所选时段的总流量为下载与上传之和。曲线可切换速率和分时流量。字节单位按显示偏好使用十进制或二进制，比特速率使用十进制。时间采用浏览器时区。'
     ],
     [
       '历史记录',
-      '内存保留最近一小时的 5 秒采样。每 15 分钟保存分钟记录，较早的数据按 15 分钟汇总，最多保留 ' +
-        (d?.days || 90) +
-        ' 天。断电可能丢失最近一次保存后的数据。暂停刷新不会停止采集。'
+      '保存间隔' +
+        period(d?.saveMinutes, '分钟') +
+        '，保留期限' +
+        period(d?.days, '天') +
+        '。较早的记录会合并汇总，实际保留时长受存储配额限制。断电可能丢失最近一次保存后的数据。暂停刷新不会停止采集。'
     ],
     ['本机存储', summary]
   ]
