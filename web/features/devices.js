@@ -143,7 +143,21 @@ function bindCurve(content, series, from, to, bits, previous, focused) {
   slider.oninput()
   if (focused) slider.focus({ preventScroll: true })
 }
-function stats({ device: d, periods: p, series, connections }, ctx) {
+function connectionRows({ connections, connectionCount, connectionsTruncated, connectionsIncomplete }) {
+  if (!Array.isArray(connections)) return ''
+  const rows = connections.slice(0, 12)
+  const known = Number.isSafeInteger(connectionCount) && connectionCount >= rows.length
+  const notes = []
+  if (connectionsIncomplete) notes.push('数据不完整')
+  if (connectionsTruncated || connections.length > rows.length || (known && connectionCount > rows.length))
+    notes.push('仅显示 ' + rows.length + ' 条')
+  return (
+    line('已观测双向连接', known ? connectionCount + ' 条' : '总数未知', notes.join(' · ')) +
+    rows.map((x) => line('目标', x)).join('')
+  )
+}
+function stats(data, ctx) {
+  const { device: d, periods: p, series } = data
   const s = p.selected
   const pct = (n) => (Number.isFinite(n) ? n.toFixed(1) + '%' : '—')
   const rate = (n) => format(n, true, ctx.bits)
@@ -190,7 +204,7 @@ function stats({ device: d, periods: p, series, connections }, ctx) {
 ${d.members.length > 1 ? curve(series, ctx.bits) : ''}
 <div class="dv-kpis dv-wide">${peaks + line('双向最高帧均速', s.seconds ? rate(s.peak || 0) : '—', s.peakAt ? '帧起点\n' + when(s.peakAt) : '') + line('终端占比 · 排名', pct(s.sharePct) + ' · ' + (s.rank || '—'))}</div>
 <div class="dv-heading"><h3>在线概况</h3><small>已判定时段在线率 ${d.known ? pct((100 * d.online) / d.known) : '—'}</small></div>
-<div class="dv-kpis">${line('首次发现', when(d.first)) + line('最后发现', when(d.last)) + line('连续在线', duration(d.continuous)) + line('累计在线', duration(d.online))}</div>
+<div class="dv-kpis">${line('首次发现', when(d.first)) + line('最后发现', when(d.last)) + line('最后在线', when(d.lastOnline)) + line('连续在线', duration(d.continuous)) + line('累计在线', duration(d.online))}</div>
 ${ctx.privacy ? '' : section('档案资料', line('设备地址', d.members.map((k) => k.slice(2)).join(' / ')) + line('类型 · 厂商', (kinds[type(d)] || '其他') + ' · ' + (d.vendor || '未识别')) + line('分组 · 标签', [d.group, ...(d.profile.tags || [])].filter(Boolean).join(' · ') || '—') + line('备注', d.profile.note || '—'))}
 ${section(
   '在线时间线',
@@ -206,14 +220,14 @@ ${
         'IP 历史',
         [...(d.addresses || [])]
           .sort((a, b) => b.at - a.at)
-          .map((x) => line(when(x.at), x.ip + ' · ' + x.key.slice(2)))
+          .map((x) =>
+            line(
+              x.since > 0 && x.since < x.at ? when(x.since) + ' 至 ' + when(x.at) : when(x.at),
+              x.ip + ' · ' + x.key.slice(2)
+            )
+          )
           .join('')
-      ) +
-      section(
-        '当前连接',
-        connections?.map((x) => line('目标', x)).join(''),
-        connections ? '暂无可用连接' : '连接跟踪不可用'
-      )
+      ) + section('当前连接', connectionRows(data), '连接跟踪不可用')
 }
 `
 }

@@ -19,24 +19,39 @@ type deviceHint struct {
 	ips         []string
 	reachable   bool
 	connections []string
+	count       int
+	partial     bool
 }
 type deviceHintsCache struct {
 	at          int64
 	hosts       map[string]*deviceHint
 	connections bool
+	incomplete  bool
+	applied     bool
 }
 
-func deviceLines(in io.Reader, fn func([]string)) {
+const deviceReadLimit = 512 << 10
+const deviceConnectionLimit = 12
+
+func deviceLines(in io.Reader, fn func([]string)) bool {
 	if in == nil {
-		return
+		return true
 	}
-	s := bufio.NewScanner(io.LimitReader(in, 512<<10))
+	r := &io.LimitedReader{R: in, N: deviceReadLimit + 1}
+	s := bufio.NewScanner(r)
+	s.Split(func(data []byte, eof bool) (int, []byte, error) {
+		if eof && r.N == 0 && bytes.IndexByte(data, '\n') < 0 {
+			return 0, nil, nil
+		}
+		return bufio.ScanLines(data, eof)
+	})
 	for s.Scan() {
 		fn(strings.Fields(s.Text()))
 	}
+	return s.Err() == nil && r.N > 0
 }
 func deviceSources(now int64, lans []string, leases, neighbors, flows io.Reader) deviceHintsCache {
-	c := deviceHintsCache{now, map[string]*deviceHint{}, flows != nil}
+	c := deviceHintsCache{at: now, hosts: map[string]*deviceHint{}, connections: flows != nil}
 	owners := map[string]string{}
 	add := func(mac, ip, host string, strong bool) {
 		k := "d:" + strings.ToLower(mac)
@@ -47,6 +62,11 @@ func deviceSources(now int64, lans []string, leases, neighbors, flows io.Reader)
 		h := c.hosts[k]
 		if h == nil {
 			if len(c.hosts) >= deviceCapacity {
+				if other := c.hosts[owners[ip]]; other != nil {
+					other.partial = true
+				}
+				owners[ip] = ""
+				c.incomplete = true
 				return
 			}
 			h = &deviceHint{}
@@ -60,12 +80,16 @@ func deviceSources(now int64, lans []string, leases, neighbors, flows io.Reader)
 		}
 		h.reachable = h.reachable || strong
 		if old, ok := owners[ip]; ok && old != k {
+			h.partial = true
+			if other := c.hosts[old]; other != nil {
+				other.partial = true
+			}
 			owners[ip] = ""
 		} else {
 			owners[ip] = k
 		}
 	}
-	deviceLines(leases, func(f []string) {
+	leasesOK := deviceLines(leases, func(f []string) {
 		if len(f) >= 4 {
 			end, e := strconv.ParseInt(f[0], 10, 64)
 			if e == nil && (end == 0 || end > now) {
@@ -73,12 +97,12 @@ func deviceSources(now int64, lans []string, leases, neighbors, flows io.Reader)
 			}
 		}
 	})
-	deviceLines(neighbors, func(f []string) {
+	neighborsOK := deviceLines(neighbors, func(f []string) {
 		if len(f) >= 6 && f[1] == "dev" && slices.Contains(lans, f[2]) && f[3] == "lladdr" && !slices.Contains(f, "FAILED") {
 			add(f[4], f[0], "", slices.Contains(f, "REACHABLE"))
 		}
 	})
-	deviceLines(flows, func(f []string) {
+	flowsOK := deviceLines(flows, func(f []string) {
 		if len(f) < 10 || !slices.Contains(f, "[ASSURED]") {
 			return
 		}
@@ -109,10 +133,15 @@ func deviceSources(now int64, lans []string, leases, neighbors, flows io.Reader)
 		dst = deviceCanonical(dst)
 		h := c.hosts[owners[deviceCanonical(src)]]
 		p, e := strconv.ParseUint(port, 10, 16)
-		if h == nil || dst == "" || e != nil || p == 0 {
+		if h == nil {
 			return
 		}
-		if len(h.connections) < 12 {
+		if dst == "" || e != nil || p == 0 {
+			h.partial = true
+			return
+		}
+		h.count++
+		if len(h.connections) < deviceConnectionLimit {
 			h.connections = append(h.connections, f[i]+" · "+dst+" · "+port)
 		}
 		// Long-lived TCP entries may survive sleep for days.
@@ -120,18 +149,20 @@ func deviceSources(now int64, lans []string, leases, neighbors, flows io.Reader)
 			h.reachable = true
 		}
 	})
+	c.incomplete = c.incomplete || !leasesOK || !neighborsOK || !flowsOK
 	return c
 }
 func deviceLocal(ctx context.Context, lans []string) deviceHintsCache {
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	var neigh bytes.Buffer
+	neighOK := false
 	cmd := exec.CommandContext(ctx, "ip", "neigh", "show")
 	cmd.WaitDelay = time.Second
 	if pipe, e := cmd.StdoutPipe(); e == nil && cmd.Start() == nil {
-		io.CopyN(&neigh, pipe, 512<<10)
+		_, readErr := io.CopyN(&neigh, pipe, deviceReadLimit+1)
 		pipe.Close()
-		cmd.Wait()
+		neighOK = cmd.Wait() == nil && readErr == io.EOF
 	}
 	open := func(path string) io.Reader {
 		f, e := os.Open(path)
@@ -139,13 +170,16 @@ func deviceLocal(ctx context.Context, lans []string) deviceHintsCache {
 			return nil
 		}
 		defer f.Close()
-		v, e := io.ReadAll(io.LimitReader(f, 512<<10))
+		v, e := io.ReadAll(io.LimitReader(f, deviceReadLimit+1))
 		if e != nil {
 			return nil
 		}
 		return bytes.NewReader(v)
 	}
-	return deviceSources(time.Now().Unix(), lans, open("/tmp/dhcp.leases"), &neigh, open("/proc/net/nf_conntrack"))
+	leases := open("/tmp/dhcp.leases")
+	c := deviceSources(time.Now().Unix(), lans, leases, &neigh, open("/proc/net/nf_conntrack"))
+	c.incomplete = c.incomplete || !neighOK || leases == nil
+	return c
 }
 func (b *deviceBook) run(ctx context.Context, r *Runtime) {
 	if r.history != nil {
@@ -180,23 +214,76 @@ func (b *deviceBook) run(ctx context.Context, r *Runtime) {
 		}
 	}
 }
+
+// Preserve the latest observation of each family under churn.
+func (d *deviceRecord) dropOldestAddress() {
+	i := 0
+	if len(d.Addresses) > 2 {
+		v6 := strings.Contains(d.Addresses[0].IP, ":")
+		if !slices.ContainsFunc(d.Addresses[1:], func(a deviceAddress) bool { return strings.Contains(a.IP, ":") == v6 }) {
+			i = 1
+		}
+	}
+	d.Addresses = slices.Delete(d.Addresses, i, i+1)
+}
+
 func (d *deviceRecord) address(k, ip string, now int64) {
-	ip = deviceCanonical(ip)
-	if ip == "" || now <= 0 {
+	d.observeAddresses(k, []string{ip}, now)
+}
+
+// Compare against the previous set per family. Multiple simultaneous
+// IPv6 addresses must not masquerade as a change on each refresh.
+func (d *deviceRecord) observeAddresses(k string, ips []string, now int64) {
+	if now <= 0 || len(ips) == 0 {
 		return
 	}
-	for i, a := range d.Addresses {
-		if a.IP == ip {
-			if a.At >= now {
-				return
+	latest := [2]int64{}
+	family := func(ip string) int {
+		if strings.Contains(ip, ":") {
+			return 1
+		}
+		return 0
+	}
+	for _, a := range d.Addresses {
+		f := family(a.IP)
+		latest[f] = max(latest[f], a.At)
+	}
+	for _, raw := range ips {
+		ip := deviceCanonical(raw)
+		prev := latest[family(ip)]
+		if ip == "" || now < prev {
+			continue
+		}
+		a := deviceAddress{Key: k, IP: ip, At: now}
+		duplicate := false
+		for i, x := range d.Addresses {
+			if x.IP != ip {
+				continue
+			}
+			if x.At == now {
+				duplicate = true
+				break
+			}
+			if x.At != prev {
+				continue
+			}
+			a.Since = x.Since
+			if a.Since == 0 {
+				a.Since = x.At
+			} else {
+				// Keep actual timestamps only. Never infer service ownership between samples.
+				a.Samples = append(slices.Clone(x.Samples[max(0, len(x.Samples)-3):]), x.At)
 			}
 			d.Addresses = slices.Delete(d.Addresses, i, i+1)
 			break
 		}
-	}
-	d.Addresses = append(d.Addresses, deviceAddress{k, ip, now})
-	if len(d.Addresses) > 8 {
-		d.Addresses = d.Addresses[1:]
+		if duplicate {
+			continue
+		}
+		d.Addresses = append(d.Addresses, a)
+		if len(d.Addresses) > 8 {
+			d.dropOldestAddress()
+		}
 	}
 }
 func (b *deviceBook) sample(r *Runtime, s Sample) {
@@ -216,6 +303,9 @@ func (b *deviceBook) sample(r *Runtime, s Sample) {
 			if d.First > now {
 				d.First = 0
 			}
+			if d.LastOnline > now {
+				d.LastOnline = 0
+			}
 			if d.Last > now {
 				d.Last = 0
 			}
@@ -223,7 +313,10 @@ func (b *deviceBook) sample(r *Runtime, s Sample) {
 			if d.Union != nil {
 				d.Union.rollback(now)
 			}
-			d.Addresses = slices.DeleteFunc(d.Addresses, func(a deviceAddress) bool { return a.At > now })
+			for i, a := range d.Addresses {
+				d.Addresses[i] = a.asOf(now)
+			}
+			d.Addresses = slices.DeleteFunc(d.Addresses, func(a deviceAddress) bool { return a.At == 0 })
 			d.active = 0
 			d.state = "unknown"
 		}
@@ -259,8 +352,7 @@ func (b *deviceBook) sample(r *Runtime, s Sample) {
 		for _, v := range s.Values {
 			if v.Down != 0 || v.Up != 0 {
 				if d := get(v.Key, now); d != nil {
-					d.active = now
-					d.observeAt(now)
+					d.confirm(now)
 				}
 			}
 		}
@@ -271,16 +363,17 @@ func (b *deviceBook) sample(r *Runtime, s Sample) {
 				d.Host = h.host
 			}
 			if h.reachable {
-				d.active = max(d.active, b.hints.at)
-				if d.Last > now || d.Last < b.hints.at {
-					d.observeAt(b.hints.at)
-				}
+				d.confirm(b.hints.at)
 			}
 			d.discovered(b.hints.at)
-			for _, ip := range h.ips {
-				d.address(k, ip, b.hints.at)
+			d.Last = max(d.Last, b.hints.at)
+			if !b.hints.applied {
+				d.observeAddresses(k, h.ips, b.hints.at)
 			}
 		}
+	}
+	if hints != nil {
+		b.hints.applied = true
 	}
 	if covered {
 		for k, e := range s.Entities {
@@ -396,9 +489,11 @@ func (d *deviceRecord) discovered(at int64) {
 		d.First = at
 	}
 }
-func (d *deviceRecord) observeAt(at int64) {
+func (d *deviceRecord) confirm(at int64) {
+	d.active = max(d.active, at)
+	d.LastOnline = max(d.LastOnline, at)
 	d.discovered(at)
-	d.Last = at
+	d.Last = max(d.Last, at)
 }
 func (c *deviceClock) rollback(now int64) {
 	c.Continuous = 0

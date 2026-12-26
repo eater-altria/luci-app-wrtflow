@@ -90,7 +90,9 @@ func (b *deviceBook) read(ctx context.Context, r *Runtime, op string, raw json.R
 	owners := map[string]string{}
 	ipOwners := map[string]string{}
 	var connections []string
-	if b.hints.connections && b.hints.at <= now && now-b.hints.at <= 45 {
+	count, associated := 0, 0
+	incomplete := b.hints.incomplete
+	if b.hints.connections && b.hints.at > 0 && b.hints.at <= now && now-b.hints.at <= 45 {
 		connections = []string{}
 	}
 	for _, x := range b.views(now, true) {
@@ -98,7 +100,7 @@ func (b *deviceBook) read(ctx context.Context, r *Runtime, op string, raw json.R
 			owners[k] = x.Key
 		}
 		for _, addr := range x.Addresses {
-			if addr.At < a.From || addr.At > a.To {
+			if addr.At < a.From || (addr.Since == 0 && addr.At > a.To) || addr.Since > a.To {
 				continue
 			}
 			if owner, ok := ipOwners[addr.IP]; ok && owner != x.Key {
@@ -110,9 +112,20 @@ func (b *deviceBook) read(ctx context.Context, r *Runtime, op string, raw json.R
 		if slices.Contains(x.Members, a.Key) {
 			v = x
 			for _, k := range x.Members {
-				if h := b.hints.hosts[k]; connections != nil && h != nil {
-					connections = append(connections, h.connections...)
+				if connections == nil {
+					break
 				}
+				h := b.hints.hosts[k]
+				if h == nil {
+					incomplete = true
+					continue
+				}
+				if h.partial {
+					incomplete = true
+				}
+				associated++
+				count += h.count
+				connections = append(connections, h.connections[:min(len(h.connections), deviceConnectionLimit-len(connections))]...)
 			}
 		}
 	}
@@ -126,9 +139,19 @@ func (b *deviceBook) read(ctx context.Context, r *Runtime, op string, raw json.R
 	starts := map[string]int64{"today": deviceCivilStart(y, m, d, zone), "week": deviceCivilStart(y, m, weekStart, zone), "month": deviceCivilStart(y, m, 1, zone), "history": 0}
 	addresses := map[string][]int64{}
 	for _, addr := range v.Addresses {
-		if ipOwners[addr.IP] == v.Key && addr.At >= a.From && addr.At <= a.To {
-			addresses[addr.IP] = append(addresses[addr.IP], addr.At)
+		if ipOwners[addr.IP] != v.Key {
+			continue
 		}
+		add := func(at int64) {
+			if at >= a.From && at <= a.To {
+				addresses[addr.IP] = append(addresses[addr.IP], at)
+			}
+		}
+		add(addr.Since)
+		for _, at := range addr.Samples {
+			add(at)
+		}
+		add(addr.At)
 	}
 	evidence := map[string]int64{}
 	latest := r.Latest()
@@ -292,7 +315,14 @@ func (b *deviceBook) read(ctx context.Context, r *Runtime, op string, raw json.R
 			series[i] = &rate
 		}
 	}
-	return map[string]any{"serviceEvidence": evidence, "device": v, "periods": periods, "series": series, "connections": connections}, nil
+	result := map[string]any{"serviceEvidence": evidence, "device": v, "periods": periods, "series": series, "connections": []string(nil)}
+	if associated > 0 {
+		result["connections"] = connections
+		result["connectionCount"] = count
+		result["connectionsTruncated"] = count > len(connections)
+		result["connectionsIncomplete"] = incomplete
+	}
+	return result, nil
 }
 
 // Walk offset intervals in UTC order. time.Date in the local zone can choose

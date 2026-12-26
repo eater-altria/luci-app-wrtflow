@@ -35,10 +35,33 @@ type deviceTransition struct {
 	State string `json:"state"`
 }
 type deviceAddress struct {
-	Key string `json:"key"`
-	IP  string `json:"ip"`
-	At  int64  `json:"at"`
+	Key     string  `json:"key"`
+	IP      string  `json:"ip"`
+	At      int64   `json:"at"`
+	Since   int64   `json:"since,omitempty"`
+	Samples []int64 `json:"samples,omitempty"`
 }
+
+// asOf never invents a reading at the rollback boundary. The backing
+// samples are immutable because snapshots may be encoded after unlock.
+func (a deviceAddress) asOf(now int64) deviceAddress {
+	if a.At <= now {
+		return a
+	}
+	if a.Since == 0 || a.Since > now {
+		return deviceAddress{}
+	}
+	for i := len(a.Samples) - 1; i >= 0; i-- {
+		if a.Samples[i] <= now {
+			a.At = a.Samples[i]
+			a.Samples = a.Samples[:i:i]
+			return a
+		}
+	}
+	a.At, a.Since, a.Samples = a.Since, 0, nil
+	return a
+}
+
 type deviceClock struct {
 	Online     int64              `json:"online"`
 	Known      int64              `json:"known"`
@@ -52,6 +75,7 @@ type deviceRecord struct {
 	Text64       bool `json:"text64,omitempty"`
 	Host, Parent string
 	First, Last  int64
+	LastOnline   int64 `json:"lastOnline,omitempty"`
 	Addresses    []deviceAddress
 	Clock        deviceClock
 	Union        *deviceClock `json:"union,omitempty"`
@@ -59,7 +83,8 @@ type deviceRecord struct {
 	active       int64
 }
 type deviceView struct {
-	Revision string `json:"revision"`
+	LastOnline int64  `json:"lastOnline,omitempty"`
+	Revision   string `json:"revision"`
 	DeviceInfo
 	deviceClock
 	Profile   deviceProfile   `json:"profile"`
@@ -186,7 +211,12 @@ func (b *deviceBook) snapshot() any {
 					u := d.Union
 					u.Timeline = u.Timeline[max(0, len(u.Timeline)-limit):]
 				}
-				d.Addresses = d.Addresses[max(0, len(d.Addresses)-limit/2):]
+				for i := range d.Addresses {
+					d.Addresses[i].Samples = nil
+				}
+				for len(d.Addresses) > limit/2 {
+					d.dropOldestAddress()
+				}
 				out[k] = d
 			}
 		}
@@ -222,6 +252,9 @@ func (b *deviceBook) restore(raw json.RawMessage) error {
 		} else if d.First <= 0 || d.Last < d.First || d.Last > 253402300799 {
 			return errInvalid
 		}
+		if d.LastOnline != 0 && (d.LastOnline < d.First || d.LastOnline > d.Last) {
+			return errInvalid
+		}
 		if !deviceValid(d.Profile) || !deviceText(d.Host, 96) || len(d.Addresses) > 8 || !d.Clock.valid(d.Last) || d.Union != nil && !d.Union.valid(d.Last) {
 			return errInvalid
 		}
@@ -232,6 +265,16 @@ func (b *deviceBook) restore(raw json.RawMessage) error {
 			}
 		}
 		for _, a := range d.Addresses {
+			if len(a.Samples) > 4 || a.Since != 0 && (a.Since < d.First || a.Since >= a.At) {
+				return errInvalid
+			}
+			prev := a.Since
+			for _, at := range a.Samples {
+				if prev <= 0 || at <= prev || at >= a.At {
+					return errInvalid
+				}
+				prev = at
+			}
 			if a.Key != k || !deviceIP(a.IP) || a.At <= 0 || a.At < d.First || a.At > 253402300799 {
 				return errInvalid
 			}
@@ -377,6 +420,9 @@ func (b *deviceBook) page(now int64, rich, compact bool, offset, limit int) ([]d
 			if x.First > 0 && x.First <= now && (v.First == 0 || x.First < v.First) {
 				v.First = x.First
 			}
+			if x.LastOnline <= now {
+				v.LastOnline = max(v.LastOnline, x.LastOnline)
+			}
 			if x.Last <= now {
 				v.Last = max(v.Last, x.Last)
 			}
@@ -384,7 +430,8 @@ func (b *deviceBook) page(now int64, rich, compact bool, offset, limit int) ([]d
 				if compact {
 					var latest [2]deviceAddress
 					for _, a := range x.Addresses {
-						if a.At > now {
+						a = a.asOf(now)
+						if a.At == 0 {
 							continue
 						}
 						i := 0
@@ -392,6 +439,7 @@ func (b *deviceBook) page(now int64, rich, compact bool, offset, limit int) ([]d
 							i = 1
 						}
 						if a.At >= latest[i].At {
+							a.Samples = nil
 							latest[i] = a
 						}
 					}
@@ -402,7 +450,7 @@ func (b *deviceBook) page(now int64, rich, compact bool, offset, limit int) ([]d
 					}
 				} else {
 					for _, a := range x.Addresses {
-						if a.At <= now {
+						if a := a.asOf(now); a.At > 0 {
 							v.Addresses = append(v.Addresses, a)
 						}
 					}
