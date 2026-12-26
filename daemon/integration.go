@@ -134,7 +134,11 @@ type intService struct {
 	stop       context.CancelFunc
 	outputs    map[string]*intOutput
 	cleaned    bool
+	reviewRef  string
 	partial    bool
+	unverified bool
+	fresh      bool
+	legacy     []string
 	scope      string
 	revision   uint64
 	archived   map[string]intManifest
@@ -154,6 +158,14 @@ func init() {
 			s.Lock()
 			defer s.Unlock()
 			next := v.(intConfig)
+			// Startup restores state before applying the persisted settings. A user
+			// enabling a previously unconfigured instance has a known empty baseline.
+			if s.status == nil && s.scope == "" {
+				s.fresh = next.MQTT.URL == "" && len(s.legacy) == 0 && !s.partial && !s.unverified
+				if !s.fresh {
+					s.unverified = true
+				}
+			}
 			var boundary uint64
 			if events := r.Events(); len(events) > 0 {
 				boundary = events[len(events)-1].ID
@@ -239,7 +251,7 @@ func init() {
 				for k, o := range s.outputs {
 					outputs[k] = map[string]any{"queued": len(o.queue), "failed": o.failed, "dropped": o.dropped}
 				}
-				return map[string]any{"outputs": outputs, "cleaned": s.cleaned, "cleanupPartial": s.partial, "localRunning": s.local, "status": st, "nikki": s.view, "dropped": s.dropped, "pending": s.pending}, nil
+				return map[string]any{"outputs": outputs, "cleaned": s.cleaned, "cleanupPartial": s.partial || s.unverified, "reviewRef": s.reviewRefLocked(), "localRunning": s.local, "status": st, "nikki": s.view, "dropped": s.dropped, "pending": s.pending}, nil
 			}
 			s.Unlock()
 			if op != "metrics" {
@@ -249,7 +261,7 @@ func init() {
 				return nil, errors.New("disabled")
 			}
 			return intProm(intPoints(r, c)), nil
-		}, Run: s.run, Snapshot: s.snapshot, Restore: s.restore}
+		}, Write: s.confirmCleanup, Run: s.run, Snapshot: s.snapshot, Restore: s.restore}
 	})
 }
 func (s *intService) record(ctx context.Context, name string, ok bool) {

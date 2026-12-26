@@ -33,6 +33,9 @@ func fixtureReview() (intConfig, *Runtime, []intPoint) {
 	return c, r, intPoints(r, c)
 }
 func batchReview(s *intService, c intBroker, p []intPoint, first bool, delay time.Duration) (bool, map[string]string) {
+	return intBatchProgress(s, c, p, first, delay, nil)
+}
+func intBatchProgress(s *intService, c intBroker, p []intPoint, first bool, delay time.Duration, progress map[string]bool) (bool, map[string]string) {
 	a, b := net.Pipe()
 	done := make(chan struct{})
 	topics := map[string]string{}
@@ -55,7 +58,7 @@ func batchReview(s *intService, c intBroker, p []intPoint, first bool, delay tim
 			}
 		}
 	}()
-	ok := s.batch(&intSession{Conn: a}, c, p, first)
+	ok := s.batch(&intSession{Conn: a, confirmed: progress}, c, p, first)
 	a.Close()
 	<-done
 	return ok, topics
@@ -381,6 +384,24 @@ func TestIntegrationCleanupProtocol(t *testing.T) {
 	}
 	v, _ := m.Read(ctx, r, "summary", json.RawMessage("{}"))
 	if v.(map[string]any)["cleaned"] != true {
+		t.Fatal(v)
+	}
+	ref := v.(map[string]any)["reviewRef"]
+	if ref == "" || ref == nil {
+		t.Fatal("missing review reference")
+	}
+	if _, err := m.Write(ctx, r, "confirmCleanup", []byte(`{"ref":"wrong","confirm":"verified"}`)); err == nil {
+		t.Fatal("wrong reference")
+	}
+	raw, _ := json.Marshal(map[string]any{"ref": ref, "confirm": "verified"})
+	if _, err := m.Write(ctx, r, "confirmCleanup", raw); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.Write(ctx, r, "confirmCleanup", raw); err == nil {
+		t.Fatal("replayed review")
+	}
+	v, _ = m.Read(ctx, r, "summary", json.RawMessage("{}"))
+	if v.(map[string]any)["cleanupPartial"] != false || v.(map[string]any)["reviewRef"] != "" {
 		t.Fatal(v)
 	}
 }
