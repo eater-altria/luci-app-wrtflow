@@ -145,3 +145,38 @@ func TestStorageConcurrentSnapshot(t *testing.T) {
 		t.Fatal(s.saved)
 	}
 }
+
+func TestCheckpointInFlight(t *testing.T) {
+	h, s := sampleHistory(), tmpStore(t)
+	h.setBudget(10, 2)
+	h.add(testFrame(t0))
+	frozen := h.checkpoint()
+	f := testFrame(t0 + 5)
+	f.Values[2].Down = 1005
+	h.add(f)
+	h.add(testFrame(t0 + 10))
+	checkedF01(t, s.save(frozen, frozen.last(), false))
+	checkedF01(t, s.save(h.checkpoint(), h.last(), false))
+	loaded := newHistory(90)
+	checkedF01(t, s.load(loaded, h.last()))
+	r := mustQuery(t, loaded, Query{t0, t0 + 15, "wan"}, h.last())
+	if r.Total.Down != 1215 || r.Covered != 15 {
+		t.Fatal(r)
+	}
+}
+func TestCheckpointClockOverlap(t *testing.T) {
+	h, s := sampleHistory(), tmpStore(t)
+	h.add(testFrame(t0 + 600))
+	checkedF01(t, s.save(h, h.last(), false))
+	b := sampleHistory()
+	checkedF01(t, s.load(b, t0+10))
+	b.add(testFrame(t0 + 599))
+	if err := s.save(b, b.last(), false); err == nil || s.saved != 0 {
+		t.Fatal("overlap accepted", err, s.saved)
+	}
+	c := newHistory(90)
+	checkedF01(t, s.load(c, t0+700))
+	if c.first() != t0+600 {
+		t.Fatal(c.first())
+	}
+}

@@ -245,6 +245,7 @@ func (s *Store) load(h *History, now int64) error {
 			s.saved = r.End
 		}
 	}
+	h.durable.Store(s.saved)
 	return nil
 }
 
@@ -254,6 +255,12 @@ func (s *Store) write(h *History, start, width int64) error {
 	from := start
 	// Keep the durable prefix even if memory pressure evicted it.
 	if width == hour {
+		from = max(start, s.saved)
+		if _, err := os.Lstat(filepath.Join(s.dir, fileName(start/day*day, day))); err == nil {
+			return errors.New("daily history conflict")
+		} else if !os.IsNotExist(err) {
+			return err
+		}
 		if _, err := os.Lstat(path); err == nil {
 			old, err := readArchive(segment{path, start, width, 0})
 			if err != nil {
@@ -267,7 +274,7 @@ func (s *Store) write(h *History, start, width int64) error {
 			if a.Entities == nil {
 				a.Entities = map[string]Entity{}
 			}
-			from = a.Frames[len(a.Frames)-1].End
+
 		} else if !os.IsNotExist(err) {
 			return err
 		}
@@ -277,8 +284,13 @@ func (s *Store) write(h *History, start, width int64) error {
 		step = steps[len(h.tiers)-1]
 	}
 	changed := false
+	conflict := false
 	h.visit(from, start+width, func(f Frame) {
 		if from >= start+width {
+			return
+		}
+		if width == hour && f.Start < from && from > start {
+			conflict = true
 			return
 		}
 		changed = true
@@ -290,8 +302,19 @@ func (s *Store) write(h *History, start, width int64) error {
 			}
 		}
 	})
+	if conflict {
+		return errors.New("checkpoint spans durable boundary")
+	}
 	if !changed {
 		return nil
+	}
+	if width == hour {
+		sort.Slice(a.Frames, func(i, j int) bool { return a.Frames[i].Start < a.Frames[j].Start })
+		for i := 1; i < len(a.Frames); i++ {
+			if a.Frames[i].Start < a.Frames[i-1].End {
+				return errors.New("overlapping history")
+			}
+		}
 	}
 	if len(a.Entities) > maxEntities {
 		return errors.New("too many archive entities")
@@ -411,6 +434,7 @@ func (s *Store) save(h *History, now int64, compact bool) error {
 				return err
 			}
 			s.saved = min(last, start+hour)
+			h.durable.Store(s.saved)
 		}
 	}
 	return s.prune(h, now, compact)

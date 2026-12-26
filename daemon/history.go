@@ -6,6 +6,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -170,6 +171,8 @@ func clip(f Frame, a, z int64) Frame {
 }
 
 type History struct {
+	durable                            *atomic.Int64
+	pending                            int64
 	tiers                              [][]Frame
 	entities                           map[string]Entity
 	peaks                              map[int64][]peakRate
@@ -183,7 +186,14 @@ func newHistory(days int) *History {
 	for n < len(steps) && int64(days)*day > ages[n-1] {
 		n++
 	}
-	return &History{tiers: make([][]Frame, n), retention: int64(days) * day, entities: make(map[string]Entity), peaks: make(map[int64][]peakRate), readingLimit: maxReadings, frameLimit: maxFrames}
+	return &History{durable: new(atomic.Int64), tiers: make([][]Frame, n), retention: int64(days) * day, entities: make(map[string]Entity), peaks: make(map[int64][]peakRate), readingLimit: maxReadings, frameLimit: maxFrames}
+}
+
+// checkpoint is called under the sampler write lock. Only the durable
+// watermark is shared with the asynchronous writer.
+func (h *History) checkpoint() *History {
+	h.pending = h.last()
+	return h.snapshot()
 }
 
 func (h *History) snapshot() *History {
@@ -241,7 +251,12 @@ func (h *History) insert(t int, f Frame, p []peakRate) {
 	if len(rows) > 0 {
 		h.readings -= len(rows[from].Values)
 	}
-	rows = roll(rows, h.peaks, f, p, steps[len(h.tiers)-1-t])
+	step := steps[len(h.tiers)-1-t]
+	if f.Start == h.pending || f.Start == h.durable.Load() {
+		rows = append(rows, roll(nil, h.peaks, f, p, step)...)
+	} else {
+		rows = roll(rows, h.peaks, f, p, step)
+	}
 	for _, r := range rows[from:] {
 		h.readings += len(r.Values)
 	}
@@ -271,10 +286,10 @@ func (h *History) trim(now int64) {
 	}
 	for h.readings > h.readingLimit || n > h.frameLimit {
 		h.limited = true
-		// Preserve the newest reading and try coarsening before eviction.
+		// Try coarsening before eviction. Even a lone frame can join a previous bucket.
 		moved := false
 		for t := 1; t < len(h.tiers); t++ {
-			if len(h.tiers[t]) < 2 {
+			if len(h.tiers[t]) == 0 {
 				continue
 			}
 			before := len(h.tiers[t-1])
@@ -364,7 +379,7 @@ func chartStep(span, resolution int64) int64 {
 			return s
 		}
 	}
-	return day * 2
+	return max(day*2, resolution)
 }
 
 func (h *History) query(q Query, status Status, now int64) (Result, error) {
@@ -403,11 +418,20 @@ func (h *History) query(q Query, status Status, now int64) (Result, error) {
 	}
 	h.visit(q.From, q.To, func(f Frame) { r.Resolution = max(r.Resolution, f.End-f.Start) })
 	r.Step = chartStep(hi-lo, r.Resolution)
-	base := lo / r.Step * r.Step
-	r.Series = make([][5]int64, (hi-base+r.Step-1)/r.Step)
-	for i := range r.Series {
-		a := base + int64(i)*r.Step
-		r.Series[i] = [5]int64{max(a, lo), min(a+r.Step, hi), 0, 0, 0}
+	monthly := r.Resolution > 2*day
+	if monthly {
+		r.Step = 31 * day
+	}
+	r.Series = make([][5]int64, 0, (hi-lo)/r.Step+2)
+	for a := lo; a < hi; {
+		z := (a/r.Step + 1) * r.Step
+		if monthly {
+			d := time.Unix(a, 0).UTC()
+			z = time.Date(d.Year(), d.Month()+1, 1, 0, 0, 0, 0, time.UTC).Unix()
+		}
+		z = min(hi, z)
+		r.Series = append(r.Series, [5]int64{a, z})
+		a = z
 	}
 	clients := q.Target == "devices" || strings.HasPrefix(q.Target, "d:")
 	h.visit(q.From, q.To, func(f Frame) {
@@ -446,7 +470,7 @@ func (h *History) query(q Query, status Status, now int64) (Result, error) {
 		r.Covered += z - a
 		begin := a
 		for a < z {
-			p := &r.Series[(a-base)/r.Step]
+			p := &r.Series[sort.Search(len(r.Series), func(i int) bool { return r.Series[i][1] > a })]
 			end := min(z, p[1])
 			b := selected.part(a-begin, end-begin, z-begin)
 			r.Total.add(b)
