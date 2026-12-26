@@ -223,3 +223,29 @@ func BenchmarkStorageQuarterHourCheckpoints(b *testing.B) {
 	}
 	b.ReportMetric(float64(s.writtenBytes)/float64(b.N), "written-B/hour")
 }
+
+func TestRetryAfterDirectorySyncFailure(t *testing.T) {
+	for _, replace := range []bool{false, true} {
+		h, s := sampleHistory(), tmpStore(t)
+		h.add(testFrame(t0))
+		s.syncDir = func(string) error { return os.ErrInvalid }
+		if err := s.save(h.checkpoint(), h.last(), false); err == nil || s.saved != 0 || h.pending.Load() != 0 {
+			t.Fatal(err, s.saved)
+		}
+		s.syncDir = nil
+		h.add(testFrame(t0 + 5))
+		if replace {
+			checkedF01(t, os.WriteFile(filepath.Join(s.dir, fileName(t0, hour)), []byte("replaced"), 0600))
+			if err := s.save(h.checkpoint(), h.last(), false); err == nil || s.saved != 0 {
+				t.Fatal(err, s.saved)
+			}
+			continue
+		}
+		checkedF01(t, s.save(h.checkpoint(), h.last(), false))
+		b := coldF(t, s, h.last())
+		r := mustQuery(t, b, Query{t0, t0 + 10, "wan"}, h.last())
+		if r.Total.Down != 210 || r.Covered != 10 || h.uncertain.Load() != 0 {
+			t.Fatal(r)
+		}
+	}
+}

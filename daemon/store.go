@@ -3,6 +3,9 @@ package main
 import (
 	"bytes"
 	"compress/gzip"
+	"crypto/sha256"
+	"io"
+	"slices"
 
 	"errors"
 	"fmt"
@@ -30,6 +33,8 @@ type Store struct {
 	saved, usage     int64
 	pruned, damaged  bool
 	writtenBytes     int64
+	syncDir          func(string) error
+	retry            *renameReceipt
 }
 
 type storedArchive struct {
@@ -178,6 +183,8 @@ func (s *Store) load(h *History, now int64) error {
 		return err
 	}
 	s.saved = 0
+	s.retry = nil
+	h.uncertain.Store(0)
 	// A completed daily snapshot supersedes the hours even if power failed
 	// before they were unlinked. Never replay any interval twice.
 	days := map[int64]bool{}
@@ -246,6 +253,46 @@ func (s *Store) load(h *History, now int64) error {
 	return nil
 }
 
+type renameReceipt struct {
+	path   string
+	end    int64
+	digest [sha256.Size]byte
+}
+
+func (s *Store) syncHistory() error {
+	if s.syncDir != nil {
+		return s.syncDir(s.dir)
+	}
+	return syncDirectory(s.dir)
+}
+
+func (s *Store) confirmRename(h *History) error {
+	receipt := s.retry
+	if receipt == nil {
+		return nil
+	}
+	f, err := regular(receipt.path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	hash := sha256.New()
+	if _, err = io.Copy(hash, f); err != nil {
+		return err
+	}
+	if !bytes.Equal(hash.Sum(nil), receipt.digest[:]) {
+		return errors.New("checkpoint replaced before sync")
+	}
+	if err = s.syncHistory(); err != nil {
+		return err
+	}
+	s.saved = receipt.end
+	h.durable.Store(s.saved)
+	h.uncertain.Store(0)
+	s.retry = nil
+	return nil
+}
+
 func (s *Store) write(h *History, start, width int64) error {
 	a := storedArchive{archive: archive{Version: 2, Entities: map[string]Entity{}}, Peaks: map[int64][]peakRate{}}
 	path := filepath.Join(s.dir, fileName(start, width))
@@ -280,6 +327,8 @@ func (s *Store) write(h *History, start, width int64) error {
 	if width == day {
 		step = steps[len(h.tiers)-1]
 	}
+	oldFrames := a.Frames
+	matched := false
 	changed := false
 	conflict := false
 	h.visit(from, start+width, func(f Frame) {
@@ -290,8 +339,17 @@ func (s *Store) write(h *History, start, width int64) error {
 			conflict = true
 			return
 		}
-		changed = true
 		r := clip(f, max(from, f.Start), min(start+width, f.End))
+		i := sort.Search(len(oldFrames), func(i int) bool { return oldFrames[i].End > r.Start })
+		if i < len(oldFrames) && oldFrames[i].Start < r.End {
+			old := oldFrames[i]
+			if old.Start != r.Start || old.End != r.End || old.Clients != r.Clients || !slices.Equal(old.Values, r.Values) || !slices.Equal(a.Peaks[r.Start], within(h.peaks[f.Start], r)) {
+				conflict = true
+			}
+			matched = true
+			return
+		}
+		changed = true
 		a.Frames = roll(a.Frames, a.Peaks, r, h.peaks[f.Start], step)
 		for _, v := range r.Values {
 			if v.Key != "wan" {
@@ -303,6 +361,9 @@ func (s *Store) write(h *History, start, width int64) error {
 		return errors.New("checkpoint spans durable boundary")
 	}
 	if !changed {
+		if matched {
+			return s.syncHistory()
+		}
 		return nil
 	}
 	if width == hour {
@@ -353,7 +414,12 @@ func (s *Store) write(h *History, start, width int64) error {
 		return err
 	}
 	s.writtenBytes += int64(buf.Len())
-	return syncDirectory(s.dir)
+	if err = s.syncHistory(); err != nil && width == hour {
+		end := min(h.last(), start+hour)
+		s.retry = &renameReceipt{path, end, sha256.Sum256(buf.Bytes())}
+		h.uncertain.Store(end)
+	}
+	return err
 }
 
 func (s *Store) prune(h *History, now int64, compact bool) error {
@@ -428,12 +494,16 @@ func (s *Store) prune(h *History, now int64, compact bool) error {
 }
 
 func (s *Store) save(h *History, now int64, compact bool) error {
+	defer h.cancelCheckpoint()
 	s.configure(h)
 	if err := s.check(); err != nil {
 		return err
 	}
 	if _, err := os.Lstat(filepath.Join(s.dir, journal)); !os.IsNotExist(err) {
 		return errors.New("restore pending")
+	}
+	if err := s.confirmRename(h); err != nil {
+		return err
 	}
 	last := h.last()
 	if last > s.saved {

@@ -173,7 +173,9 @@ func clip(f Frame, a, z int64) Frame {
 
 type History struct {
 	durable                            *atomic.Int64
-	pending                            int64
+	pending, uncertain                 *atomic.Int64
+	reserve                            []Frame
+	live                               bool
 	tiers                              [][]Frame
 	entities                           map[string]Entity
 	peaks                              map[int64][]peakRate
@@ -196,18 +198,20 @@ func newHistory(days int) *History {
 	for n < len(steps) && int64(days)*day > ages[n-1] {
 		n++
 	}
-	return &History{durable: new(atomic.Int64), tiers: make([][]Frame, n), retention: int64(days) * day, entities: make(map[string]Entity), peaks: make(map[int64][]peakRate), readingLimit: readingBudget(maxReadings), frameLimit: maxFrames}
+	return &History{durable: new(atomic.Int64), pending: new(atomic.Int64), uncertain: new(atomic.Int64), tiers: make([][]Frame, n), retention: int64(days) * day, entities: make(map[string]Entity), peaks: make(map[int64][]peakRate), readingLimit: readingBudget(maxReadings), frameLimit: maxFrames}
 }
 
-// checkpoint is called under the sampler write lock. Only the durable
-// watermark is shared with the asynchronous writer.
+// The live history and its frozen writer share atomic commit boundaries.
 func (h *History) checkpoint() *History {
-	h.pending = h.last()
+	h.pending.Store(h.last())
 	return h.snapshot()
 }
 
+func (h *History) cancelCheckpoint() { h.pending.CompareAndSwap(h.last(), 0) }
+
 func (h *History) snapshot() *History {
 	c := *h
+	c.reserve = slices.Clone(h.reserve)
 	c.entities = maps.Clone(h.entities)
 	c.peaks = maps.Clone(h.peaks)
 	c.tiers = slices.Clone(h.tiers)
@@ -229,6 +233,9 @@ func (h *History) setBudget(readings, frames int) {
 }
 
 func (h *History) first() int64 {
+	if len(h.reserve) > 0 {
+		return h.reserve[0].Start
+	}
 	for _, t := range h.tiers {
 		if len(t) > 0 {
 			return t[0].Start
@@ -262,7 +269,9 @@ func (h *History) insert(t int, f Frame, p []peakRate) {
 		h.readings -= len(rows[from].Values)
 	}
 	step := steps[len(h.tiers)-1-t]
-	if f.Start == h.pending || f.Start == h.durable.Load() {
+	durable := h.durable.Load()
+	protectHour := h.live && f.Start > durable && f.Start%hour == 0
+	if protectHour || f.Start == h.pending.Load() || f.Start == durable || f.Start == h.uncertain.Load() {
 		rows = append(rows, roll(nil, h.peaks, f, p, step)...)
 	} else {
 		rows = roll(rows, h.peaks, f, p, step)
@@ -287,6 +296,9 @@ func (h *History) age(now int64) {
 }
 
 func (h *History) trim(now int64) {
+	for len(h.reserve) > 0 && h.reserve[0].End <= max(h.durable.Load(), now-h.retention) {
+		h.dropReserve()
+	}
 	n := 0
 	for t := range h.tiers {
 		for len(h.tiers[t]) > 0 && h.tiers[t][0].End <= now-h.retention {
@@ -311,7 +323,14 @@ func (h *History) trim(now int64) {
 		if !moved {
 			for t := range h.tiers {
 				if len(h.tiers[t]) > 0 {
-					h.pop(t)
+					f, p := h.pop(t)
+					if h.live && f.End > h.durable.Load() && len(f.Values) <= maxEntities+1 && (f.End%hour == 0 || f.End == h.pending.Load() || f.End == h.uncertain.Load()) {
+						if len(h.reserve) >= 8 {
+							h.dropReserve()
+						}
+						h.reserve = append(h.reserve, f)
+						h.peaks[f.Start] = p
+					}
 					n--
 					break
 				}
@@ -320,10 +339,17 @@ func (h *History) trim(now int64) {
 	}
 }
 
+func (h *History) dropReserve() {
+	delete(h.peaks, h.reserve[0].Start)
+	h.reserve[0] = Frame{}
+	h.reserve = h.reserve[1:]
+}
+
 func (h *History) add(f Frame) bool {
 	if f.Start < h.last() || f.Start >= f.End || f.End-f.Start > sampleSeconds*3 {
 		return false
 	}
+	h.live = true
 	f.Values = slices.Clone(f.Values)
 	sort.Slice(f.Values, func(i, j int) bool { return f.Values[i].Key < f.Values[j].Key })
 	h.insert(len(h.tiers)-1, f, sampleRates(f))
@@ -332,6 +358,11 @@ func (h *History) add(f Frame) bool {
 }
 
 func (h *History) visit(start, end int64, fn func(Frame)) {
+	for _, f := range h.reserve {
+		if f.End > start && f.Start < end {
+			fn(f)
+		}
+	}
 	for _, tier := range h.tiers {
 		i := sort.Search(len(tier), func(i int) bool { return tier[i].End > start })
 		for ; i < len(tier) && tier[i].Start < end; i++ {
