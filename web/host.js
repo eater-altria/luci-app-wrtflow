@@ -7,6 +7,9 @@ export function featureHost(container, connect, report, beginDeviceWrite) {
     page.ctx.writable = false
     page.ctx.data = null
     page.controller.abort()
+    // Revoke the editor and cancel reads immediately. An already dispatched
+    // device mutation still needs its acknowledgement, even across remounts.
+    if (!page.writes) page.transport?.abort()
     page.reader?.abort()
     page.root.remove()
     page.callbacks.clear()
@@ -51,6 +54,8 @@ export function featureHost(container, connect, report, beginDeviceWrite) {
     const root = document.createElement('div')
     const page = (active = {
       controller: new AbortController(),
+      transport: beginDeviceWrite ? new AbortController() : null,
+      writes: 0,
       reader: read ? new AbortController() : null,
       callbacks: new Set(),
       root,
@@ -60,7 +65,7 @@ export function featureHost(container, connect, report, beginDeviceWrite) {
     container.replaceChildren(root)
     page.ready = (async () => {
       try {
-        const api = await connect(signal)
+        const api = await connect(page.transport?.signal ?? signal)
         if (signal.aborted) return
         Object.assign(page.ctx, api, {
           writable: !context.privacy && api.writable === true,
@@ -84,21 +89,27 @@ export function featureHost(container, connect, report, beginDeviceWrite) {
             const reading = method === 'read' && page.reader?.signal
             const finish =
               method === 'write' && args[0]?.startsWith('devices.') && beginDeviceWrite
-                ? beginDeviceWrite()
+                ? beginDeviceWrite(args[1])
                 : null
-            let completed = false
+            if (finish) page.writes++
+            let error, response
             try {
-              const response =
+              response =
                 reading && read ? await read(args[0], args[1], reading) : await api[method](...args)
-              if (reading?.aborted) throw reading.reason
-              completed = true
-              return response
             } catch (err) {
-              if (active === page && err?.message === 'session') report(err)
+              error = err
+              if ((active === page || finish) && err?.message === 'session') report(err)
               throw err
             } finally {
-              finish?.(!completed || signal.aborted)
+              if (finish) {
+                page.writes--
+                if (!page.writes && signal.aborted) page.transport.abort()
+                finish(signal.aborted, error)
+              }
             }
+            if (reading?.aborted) throw reading.reason
+            if (signal.aborted) throw signal.reason
+            return response
           }
         }
         const cleanup = await mount(root, page.ctx)

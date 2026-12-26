@@ -221,6 +221,8 @@ try {
   await historyChanges(regressions)
   await pausedNavigation(regressions)
   await pendingHistory(regressions)
+  await lateCommit(regressions)
+  await explicitPause(regressions)
   await pauseReport(regressions)
   await compactOverview(regressions)
   assert.deepEqual(regressions, [])
@@ -759,5 +761,110 @@ async function pauseReport(regressions) {
   await p.waitForSelector('#feature output:has-text("604800")')
   await p.click('#pause')
   await p.waitForFunction(() => window.reportCtx.paused === false)
+  await p.close()
+}
+
+async function lateCommit(regressions) {
+  const p = await browser.newPage()
+  p.setDefaultTimeout(4000)
+  p.on('pageerror', (e) => errors.push(e.message))
+  const commit = gate()
+  let writes = 0,
+    merged = false,
+    checks = 0
+  await p.route('**/session', (r) =>
+    r.fulfill({ json: { version: 1, data: { writable: true, token: 'fixture' } } })
+  )
+  await p.route('**/api', (r) => {
+    checks++
+    return r.fulfill({ json: { version: 1, data: { device: { revision: checks === 1 ? 'old' : 'new' } } } })
+  })
+  await p.route('**/manage', async (r) => {
+    writes++
+    if (writes > 1) return r.abort()
+    await commit.wait
+    merged = true
+    await r.fulfill({ json: { version: 1, data: {} } })
+  })
+  await p.route('**/data?*', (r) => {
+    const result = fixture(new URL(r.request().url()).searchParams)
+    result.rows = result.rows.slice(0, merged ? 1 : 2)
+    return r.fulfill({ json: result })
+  })
+  await p.goto(origin + '/#devices')
+  await p.waitForFunction(() => window.deviceCtx?.writable)
+  await p.click('#pause')
+  const started = p.waitForRequest('**/manage')
+  await p.evaluate(() => {
+    const old = window.deviceCtx
+    window.oldDevice = old
+    old.write('devices.merge', { keys: old.data.rows.map((r) => r.key) }).catch(() => {})
+  })
+  await started
+  await p.evaluate(preference, { privacy: true })
+  await p.waitForFunction(() => window.deviceCtx.privacy && window.oldDevice.signal.aborted)
+  await p.waitForSelector('#dashboard[aria-busy=false]')
+  assert.equal(await p.locator('#rows tr').count(), 2)
+  if (await p.isEnabled('.export')) regressions.push('H2 provisional history exported')
+  commit.release()
+  await p
+    .waitForFunction(() => document.querySelectorAll('#rows tr').length === 1, {}, { timeout: 1500 })
+    .catch(() => regressions.push('H2 lost late commit'))
+  await p.evaluate(preference, { privacy: false })
+  await p.waitForFunction(() => window.deviceCtx.writable)
+  if ((await p.locator('#rows tr').count()) !== 1 || (await p.isDisabled('.export')))
+    regressions.push('H2 stale after privacy')
+  assert.equal(writes, 1)
+  await p.evaluate(() => {
+    const key = window.deviceCtx.data.rows[0].key
+    return window.deviceCtx
+      .write('devices.split', { keys: [key], expected: { [key]: 'old' } })
+      .catch(() => {})
+  })
+  await p.waitForResponse('**/api', { timeout: 1500 }).catch(() => regressions.push('H2 lost first check'))
+  if (await p.isEnabled('.export')) regressions.push('H2 unknown write exported')
+  await p
+    .waitForFunction(() => !document.querySelector('.export').disabled, {}, { timeout: 3000 })
+    .catch(() => regressions.push('H2 revision recovery'))
+  if (checks !== 2) regressions.push('H2 missing revision checks')
+  assert.equal(writes, 2)
+  await p.evaluate(() => window.deviceCtx.write('devices.split', { keys: ['d:1'] }).catch(() => {}))
+  await p.waitForSelector('#dashboard[aria-busy=false]')
+  assert.equal(await p.isDisabled('.export'), true)
+  assert.match(await p.getAttribute('#sync', 'title'), /未确认/)
+  assert.equal(writes, 3)
+  assert.equal(await p.getAttribute('#pause', 'aria-label'), '恢复刷新')
+  await p.close()
+}
+
+async function explicitPause(regressions) {
+  const p = await browser.newPage()
+  p.setDefaultTimeout(4000)
+  p.on('pageerror', (e) => errors.push(e.message))
+  const pending = gate()
+  let n = 0
+  await p.route('**/session', (r) =>
+    r.fulfill({ json: { version: 1, data: { writable: true, token: 'fixture' } } })
+  )
+  await p.route('**/api', async (r) => {
+    const { args } = JSON.parse(new URLSearchParams(r.request().postData()).get('request'))
+    if (++n === 2) await pending.wait
+    await r.fulfill({ json: { version: 1, data: { name: 'report', current: args } } })
+  })
+  await p.goto(origin + '/#analytics/ranges')
+  await p.waitForSelector('#feature output:has-text("600")')
+  await p.fill('#feature input', 'draft')
+  await Promise.all([p.waitForRequest('**/api'), p.click('[data-range=hour]')])
+  if (!(await p.evaluate(() => window.reportCtx.explicitRange === true)))
+    regressions.push('H1 missing explicit range')
+  await p.click('#pause')
+  pending.release()
+  await p.waitForSelector('#feature output:has-text("3600")')
+  assert.equal(await p.evaluate(() => window.reportCtx.paused), true)
+  await Promise.all([p.waitForResponse('**/api'), p.evaluate(preference, { bits: true })])
+  if (!(await p.evaluate(() => window.reportCtx.explicitRange === false)))
+    regressions.push('H1 explicit preference')
+  assert.equal(await p.inputValue('#feature input'), 'draft')
+  assert.equal(n, 3)
   await p.close()
 }

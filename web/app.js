@@ -113,19 +113,68 @@ function featureError(err) {
 const host = featureHost($('feature'), connect, featureError)
 const extension = featureHost($('device-extension'), connect, featureError, beginDeviceWrite)
 let deviceWrites = 0
+let unverifiedWrite = false
+const writeWarning = '设备写入结果未确认，导出已暂停。请核对档案后重新加载页面。'
 
-function beginDeviceWrite() {
+function reconcileHistory() {
+  invalidateExport()
+  s.historyDirty = true
+  if (!s.external) void load()
+}
+
+// A dropped reply does not establish whether the operation ran. Once a
+// revision changes the old optimistic write cannot commit again (device lock).
+async function verifyDeviceWrite(key, expected) {
+  if (key && expected) {
+    for (const delay of [400, 1200, 3000]) {
+      await new Promise((resolve) => setTimeout(resolve, delay))
+      if (failure === 'session') return
+      const to = currentTime()
+      const check = new AbortController()
+      const timeout = setTimeout(() => check.abort(), 2500)
+      try {
+        const { device } = await readAPI('devices.detail', { key, from: to - 60, to, zone }, check.signal)
+        if (failure === 'session') return
+        if (typeof device?.revision === 'string' && device.revision && device.revision !== expected) {
+          deviceWrites--
+          reconcileHistory()
+          return
+        }
+      } catch (err) {
+        if (err?.message === 'session') return expireSession()
+      } finally {
+        clearTimeout(timeout)
+      }
+    }
+  }
+  if (failure === 'session') return
+  deviceWrites--
+  unverifiedWrite = true
+  reconcileHistory()
+  toast(writeWarning)
+}
+
+function beginDeviceWrite(args) {
+  const key = args?.keys?.[0]
+  const expected = args?.expected?.[key]
   deviceWrites++
   invalidateExport()
   syncState()
-  return (uncertain) => {
+  return (detached, error) => {
+    if (failure === 'session') return
+    if (
+      error &&
+      !['state_not_saved', 'invalid_arguments', 'device_changed', 'forbidden', 'busy'].includes(
+        error.message
+      )
+    ) {
+      void verifyDeviceWrite(key, expected)
+      return
+    }
     deviceWrites--
-    // A lost response can follow a committed write. Only reconcile by reading.
-    // A confirmed write is followed by the editor's invalidateHistory().
-    if (!uncertain || failure === 'session') return
-    invalidateExport()
-    s.historyDirty = true
-    if (!s.external) void load()
+    // Attached editors invalidate history after success (including a failed
+    // persistence step). Detached editors can no longer notify this page.
+    if (detached || (error && error.message !== 'state_not_saved')) reconcileHistory()
   }
 }
 
@@ -176,6 +225,7 @@ function ctx() {
     target: s.target,
     privacy: s.privacy,
     paused: s.paused,
+    explicitRange: false,
     bits: s.bits,
     data,
     go: (...args) => {
@@ -208,7 +258,7 @@ function syncState() {
   btn.setAttribute('aria-label', btn.title)
   const status = $('sync')
   status.classList.toggle('paused', paused)
-  status.classList.toggle('warn', !!failure)
+  status.classList.toggle('warn', !!failure || unverifiedWrite)
   const statusLabel = failure
     ? '更新失败'
     : paused
@@ -219,7 +269,7 @@ function syncState() {
           ? '历史记录'
           : '更新于 ' + stamp(s.external ? currentTime() : data.last || data.now, 'hms')
   $('last-update').textContent = statusLabel
-  status.title = statusLabel
+  status.title = unverifiedWrite ? writeWarning : statusLabel
   btn.hidden = s.range === 'custom'
   btn.disabled = !s.external && container.hidden && !paused
   for (const b of $('presets').querySelectorAll('[data-range]'))
@@ -257,7 +307,7 @@ function schedule() {
   timer = setTimeout(() => load(false), period)
 }
 
-async function load(interactive = true, rangeChanged = false) {
+async function load(interactive = true, explicitRange = false, preempt = explicitRange) {
   if (failure === 'session') return
   clearTimeout(timer)
   controller?.abort()
@@ -266,7 +316,9 @@ async function load(interactive = true, rangeChanged = false) {
   if (s.external) {
     failure = false
     const context = ctx()
+    context.explicitRange = explicitRange
     if (s.view === 'analytics') {
+      s.page.explicitRange = explicitRange
       s.page.from = context.from
       s.page.to = context.to
       if (!s.page.report) showPeriod(context.from, context.to)
@@ -274,9 +326,10 @@ async function load(interactive = true, rangeChanged = false) {
     await host.update(
       modules[s.view],
       context,
-      s.view === 'analytics' ? { read: readAnalytics, preempt: rangeChanged } : undefined
+      s.view === 'analytics' ? { read: readAnalytics, preempt } : undefined
     )
     if (request === controller) {
+      s.page.explicitRange = false
       $('skeleton').hidden = true
       container.setAttribute('aria-busy', 'false')
       controller = null
@@ -343,7 +396,11 @@ async function load(interactive = true, rangeChanged = false) {
     clearTimeout(timeout)
     if (s.view === 'devices' && modules[s.view]) {
       $('device-extension').hidden = false
-      await extension.update(modules[s.view], ctx())
+      await extension.update(
+        modules[s.view],
+        { ...ctx(), explicitRange },
+        { read: readAPI, preempt: false }
+      )
     }
   } catch (err) {
     if (request !== controller) return
@@ -499,6 +556,7 @@ function canExport() {
     !failure &&
     !s.historyDirty &&
     !deviceWrites &&
+    !unverifiedWrite &&
     confirmedVersion === historyVersion &&
     s.route === location.hash &&
     data?.target === s.target
@@ -701,7 +759,7 @@ function refreshDisplay(previousPrivacy = s.privacy) {
   if (s.external) load(false)
   else if (s.view === 'devices' && data?.target === s.target && modules[s.view]) {
     $('device-extension').hidden = false
-    extension.update(modules[s.view], ctx())
+    extension.update(modules[s.view], ctx(), { read: readAPI, preempt: false })
   }
 }
 $('settings-options').onchange = (e) => {
@@ -777,6 +835,10 @@ const actions = {
     extension.setPaused(s.paused)
     if (s.paused) {
       clearTimeout(timer)
+      if (s.view === 'analytics' && s.page.explicitRange) {
+        syncState()
+        return
+      }
       if (
         s.view === 'analytics' &&
         s.page.report &&
@@ -785,7 +847,7 @@ const actions = {
       ) {
         s.page.replay = s.page.report
         syncState()
-        void load(false, true)
+        void load(false, false, true)
         return
       }
       if (controller && s.bounds && !s.external && s.historyDirty) {
