@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"maps"
+	"runtime/debug"
 	"slices"
 	"sort"
 	"strings"
@@ -181,12 +182,21 @@ type History struct {
 	limited                            bool
 }
 
+// A Value and its peak occupy 64 bytes on 64-bit builds. Reserve at
+// least 75% of the runtime budget for frames, snapshots, codecs and GC.
+func readingBudget(requested int) int {
+	if requested <= 0 {
+		requested = maxReadings
+	}
+	return int(min(int64(requested), max(1, debug.SetMemoryLimit(-1)/256)))
+}
+
 func newHistory(days int) *History {
 	n := 3
 	for n < len(steps) && int64(days)*day > ages[n-1] {
 		n++
 	}
-	return &History{durable: new(atomic.Int64), tiers: make([][]Frame, n), retention: int64(days) * day, entities: make(map[string]Entity), peaks: make(map[int64][]peakRate), readingLimit: maxReadings, frameLimit: maxFrames}
+	return &History{durable: new(atomic.Int64), tiers: make([][]Frame, n), retention: int64(days) * day, entities: make(map[string]Entity), peaks: make(map[int64][]peakRate), readingLimit: readingBudget(maxReadings), frameLimit: maxFrames}
 }
 
 // checkpoint is called under the sampler write lock. Only the durable
@@ -214,7 +224,7 @@ func (h *History) setBudget(readings, frames int) {
 	if frames <= 0 {
 		frames = maxFrames
 	}
-	h.readingLimit, h.frameLimit = readings, frames
+	h.readingLimit, h.frameLimit = readingBudget(readings), frames
 	h.trim(h.last())
 }
 

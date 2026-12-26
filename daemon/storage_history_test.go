@@ -1,6 +1,9 @@
 package main
 
-import "testing"
+import (
+	"runtime/debug"
+	"testing"
+)
 
 func TestStorageLongHistory(t *testing.T) {
 	h := newHistory(3000)
@@ -46,5 +49,22 @@ func TestStorageLongHistory(t *testing.T) {
 	copy.setBudget(20, 4)
 	if !copy.limited || copy.readings > 20 || copy.first() != t0 {
 		t.Fatal(copy.readings, copy.first())
+	}
+}
+
+func TestStorageRuntimeBudget(t *testing.T) {
+	defer debug.SetMemoryLimit(debug.SetMemoryLimit(56 * MiB))
+	h := sampleHistory()
+	h.setBudget(maxReadings, maxFrames)
+	if h.readingLimit != 56*MiB/256 {
+		t.Fatal(h.readingLimit)
+	}
+	h.setBudget(200, 40)
+	for i := t0; i < t0+4*hour; i += 5 {
+		h.add(testFrame(i))
+	}
+	r := mustQuery(t, h, Query{t0, t0 + 4*hour, "wan"}, h.last())
+	if r.Covered != 4*hour || r.Total.Down != 2880*105 || h.readings > 200 {
+		t.Fatal(r.Total, r.Covered, h.readings)
 	}
 }
