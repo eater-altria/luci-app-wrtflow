@@ -118,6 +118,9 @@ func (s *Store) backup(dest string, now int64) (string, error) {
 	if _, err = os.Lstat(path); !os.IsNotExist(err) {
 		return "", invalidBackup
 	}
+	if err = target.check(); err != nil {
+		return "", err
+	}
 	if err = os.Rename(out.Name(), path); err != nil {
 		return "", err
 	}

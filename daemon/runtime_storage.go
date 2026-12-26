@@ -323,20 +323,33 @@ func (d *diskWorker) resolve(c *storageConfig, name string) (dir, file string, e
 
 // Never create a missing path merely to list, remove or restore a backup.
 func (d *diskWorker) checkSource(dir string) error {
+	return d.bindDestination(dir, false)
+}
+
+// Only the first explicit write may create an unseen directory. Retain
+// independent pins for the manual directory and its scheduled child, even
+// when writes alternate between them.
+func (d *diskWorker) bindDestination(dir string, create bool) error {
 	if dir == d.store.dir {
 		return d.store.check()
-	}
-	fi, err := os.Lstat(dir)
-	if err != nil {
-		return err
 	}
 	if d.guards == nil {
 		d.guards = map[string]*Store{}
 	}
-	if d.guards[dir] == nil || d.guards[dir].mountPoint != d.store.backupMountPoint {
-		d.guards[dir] = &Store{dir: dir, identity: fi, mountPoint: d.store.backupMountPoint}
+	guard := d.guards[dir]
+	if guard == nil || guard.mountPoint != d.store.backupMountPoint {
+		fi, err := os.Lstat(dir)
+		if err != nil && !(create && os.IsNotExist(err)) {
+			return err
+		}
+		guard = &Store{dir: dir, identity: fi, mountPoint: d.store.backupMountPoint}
 	}
-	return d.guards[dir].check()
+	if err := guard.check(); err != nil {
+		return err
+	}
+	d.guards[dir] = guard
+	d.store.external = guard
+	return nil
 }
 
 // WFB1 ends with the content digest. Binding it to the inode prevents
@@ -405,7 +418,7 @@ func (d *diskWorker) listBackups(c *storageConfig, scheduledOnly bool) ([]backup
 			continue
 		}
 		if err := d.checkSource(dir); err != nil {
-			if !os.IsNotExist(err) {
+			if !os.IsNotExist(err) || d.guards[dir] != nil {
 				problem = err
 			}
 			continue
@@ -691,8 +704,14 @@ func (d *diskWorker) execute(j diskJob) error {
 	switch j.op {
 	case "backup", "scheduled":
 		dest := d.directories(c)["manual"]
+		if err = d.bindDestination(dest, true); err != nil {
+			return err
+		}
 		if j.op == "scheduled" {
 			dest = d.directories(c)["scheduled"]
+			if err = d.bindDestination(dest, true); err != nil {
+				return err
+			}
 		}
 		if _, err = d.store.backup(dest, now); err != nil {
 			return err
@@ -770,13 +789,16 @@ func (d *diskWorker) perform(j diskJob) {
 		recent[0].Result, recent[0].At = d.status.LastResult, now
 		d.status.Jobs = recent
 	}
-	if j.op == "scheduled" && j.config == d.options.Load() {
-		d.status.NextBackup = now + int64(j.config.BackupHours)*hour
+	current := d.options.Load()
+	sameDestination := j.config != nil && current != nil && j.config.BackupDir == current.BackupDir && j.config.BackupMount == current.BackupMount
+	scheduled := j.op == "scheduled" && sameDestination && current.BackupHours > 0
+	if scheduled {
+		d.status.NextBackup = now + int64(current.BackupHours)*hour
 		if err != nil {
 			d.status.NextBackup = now + 3600
 		}
 	}
-	if (j.op == "backup" || j.op == "scheduled") && j.config == d.options.Load() {
+	if (j.op == "backup" && sameDestination) || scheduled {
 		if j.op == "backup" {
 			d.manualFailed = err != nil
 		} else {
