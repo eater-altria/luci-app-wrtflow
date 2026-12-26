@@ -77,6 +77,9 @@ func (s *Store) backup(dest string, now int64) (string, error) {
 			return "", err
 		}
 	}
+	if err = target.reserveBackupEntries(1); err != nil {
+		return "", err
+	}
 	if err = freeSpace(dest, s.usage+int64(len(files))*20+4096); err != nil {
 		return "", err
 	}
@@ -125,6 +128,13 @@ func (s *Store) backup(dest string, now int64) (string, error) {
 		return "", err
 	}
 	return path, syncDirectory(dest)
+}
+
+// Every transient name must fit the inventory on the next cold start.
+// Unlike a segment, a backup does not use a slot in maxSegmentFiles.
+func (s *Store) reserveBackupEntries(slots int) error {
+	budget := maxStorageEntries - slots
+	return scanStorage(s.dir, &budget, func(os.DirEntry) error { return nil })
 }
 func packSegment(w io.Writer, f segment) error {
 	in, err := regular(f.path)
@@ -298,6 +308,10 @@ func (s *Store) restoreReference(path string, now int64, ref string) (*History, 
 	if err != nil {
 		return nil, err
 	}
+	// Private copy (later journal), staging directory and rollback backup.
+	if err = s.reserveBackupEntries(3); err != nil {
+		return nil, err
+	}
 	if err = freeSpace(s.dir, src.Size()); err != nil {
 		return nil, err
 	}
@@ -321,6 +335,19 @@ func (s *Store) restoreReference(path string, now int64, ref string) (*History, 
 	defer os.RemoveAll(stage)
 	if err = s.unpack(out.Name(), stage, now); err != nil {
 		return nil, err
+	}
+	// Reserve expansion before committing the rollback copy or journal.
+	// install removes obsolete names before introducing the replacement.
+	next, err := s.stageStore(stage).files()
+	if err != nil {
+		return nil, err
+	}
+	current, err := s.files()
+	if err != nil {
+		return nil, err
+	}
+	if s.entryCount+1+max(0, len(next)-len(current)) > maxStorageEntries {
+		return nil, errDirectoryLimit
 	}
 	if _, err = s.backup("", now); err != nil {
 		return nil, err
@@ -407,6 +434,9 @@ func (s *Store) recoverRestore(now int64) error {
 	if _, err := os.Lstat(path); os.IsNotExist(err) {
 		return nil
 	} else if err != nil {
+		return err
+	}
+	if err := s.reserveBackupEntries(1); err != nil {
 		return err
 	}
 	stage, err := os.MkdirTemp(s.dir, ".stage-")
