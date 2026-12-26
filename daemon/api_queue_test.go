@@ -116,11 +116,19 @@ func TestEventsReadBudget(t *testing.T) {
 	}
 }
 func TestReadersObserveProfileIncrease(t *testing.T) {
+	t.Run("saved", func(t *testing.T) { checkReaderIncrease(t, false) })
+	t.Run("sync error", func(t *testing.T) { checkReaderIncrease(t, true) })
+}
+func checkReaderIncrease(t *testing.T, failSync bool) {
 	a, _ := isolatedService(t)
 	g := a.api
 	profile := func(name string) {
 		out := g.response(context.Background(), []byte(fmt.Sprintf(`{"version":1,"method":"config.set","args":{"module":"system","config":{"profile":%q}}}`, name)), true)
-		if !bytes.Contains(out, []byte(`"data"`)) {
+		want := "\"data\""
+		if failSync && name == "standard" {
+			want = `"error":"config_sync_uncertain"`
+		}
+		if !bytes.Contains(out, []byte(want)) {
 			t.Fatal(string(out))
 		}
 	}
@@ -146,6 +154,15 @@ func TestReadersObserveProfileIncrease(t *testing.T) {
 			break
 		}
 		time.Sleep(time.Millisecond)
+	}
+	if failSync {
+		save := g.config.write
+		g.config.write = func(key string, v []byte) error {
+			if err := save(key, v); err != nil {
+				return err
+			}
+			return errSync
+		}
 	}
 	profile("standard")
 	fresh := g.enterRead(context.Background())

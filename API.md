@@ -361,11 +361,12 @@ async function acknowledge(id) {
   return manage('alerts.ack', { id, incidentRef: current.incidentRef, revision: activity.revision })
 }
 async function muteRule(id, seconds) {
+  if (!Object.hasOwn(activity.states, id)) throw Error('请先启用该规则并重读状态')
   return manage('alerts.mute', { id, seconds, revision: rules.revision })
 }
 ```
 
-`alerts` 配置含 `maskDevices`（默认 false）、`zone`（默认 Local）、`quiet`（空或 `HH:MM-HH:MM`，可跨午夜）、`rules` 和 `channels`。默认无规则和通知。开启 maskDevices 后通知与 `alert.open`、`alert.recover` 事件隐藏设备 MAC，本地历史、原始发现事件、规则名和组名仍可能包含身份信息。
+`alerts` 配置含 `maskDevices`（默认 false）、`zone`（默认 Local）、`quiet`、`rules` 和 `channels`。默认无规则和通知。免打扰时段 `quiet` 使用 `HH:MM-HH:MM`，起止不能相同，可跨午夜，例如 `22:00-06:00`。空字符串关闭免打扰。单条规则只有启用后才能静默，尚未触发也可静默。开启 maskDevices 后通知与 `alert.open`、`alert.recover` 事件隐藏设备 MAC，本地历史、原始发现事件、规则名和组名仍可能包含身份信息。
 
 - 最多 32 条规则，每项 `id,name,enabled,level,target,any,count,duration,cooldown,conditions`。name 非空且最多 96 字节。id 唯一，1–32 位字母数字、短横线或下划线。level 同事件级别。target 取 wan、设备键或组键。any 默认为 false。连续次数 1–720，持续 0–86400 秒，冷却 0–604800 秒。
 - 每条 1–6 个 `{metric,threshold,direction?,window?}`，按大于等于正阈值匹配，阈值最多 10¹⁸，百分比信号最多 100。支持 `quality.wanDown`、`quality.ipv6Down`、`quality.dnsDown`、`quality.lossPct`、`quality.redials`、`quality.rtt`、`quality.jitter`、`system.storeFailed`、`system.collectorFailed`、`system.storagePct`、offline、device.new、wan.ip、rate、bytes、deviation。布尔与事件阈值为 1。纯全局条件用 wan，offline 指定设备，事件单独成规则并使用 wan、count 1、duration 0。

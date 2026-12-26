@@ -324,6 +324,22 @@ func request(args []string) error {
 	return err
 }
 
+// A trailing line delimiter is transport framing, not part of the JSON
+// budget. Read one extra byte to reject truncated or oversized inputs.
+func readCommandFrame(r io.Reader) ([]byte, error) {
+	b, err := io.ReadAll(io.LimitReader(r, maxRequest+2))
+	if err != nil {
+		return nil, err
+	}
+	if len(b) > 0 && b[len(b)-1] == '\n' {
+		b = b[:len(b)-1]
+	}
+	if len(b) > maxRequest {
+		return nil, errInvalid
+	}
+	return b, nil
+}
+
 func main() {
 	log.SetFlags(0)
 	if len(os.Args) >= 2 {
@@ -344,7 +360,7 @@ func main() {
 				path = adminSocket
 			}
 			var req, resp []byte
-			if req, err = io.ReadAll(io.LimitReader(os.Stdin, maxRequest+1)); err == nil {
+			if req, err = readCommandFrame(os.Stdin); err == nil {
 				if resp, err = rpcExchange(path, req); err == nil {
 					_, err = os.Stdout.Write(append(resp, '\n'))
 				}

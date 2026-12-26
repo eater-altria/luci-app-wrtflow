@@ -13,6 +13,20 @@ import (
 	"time"
 )
 
+func TestCLIFramingBudget(t *testing.T) {
+	raw := "{}" + strings.Repeat(" ", maxRequest-2)
+	for _, s := range []string{raw, raw + "\n"} {
+		if b, err := readCommandFrame(strings.NewReader(s)); err != nil || string(b) != raw {
+			t.Fatal(len(b), err)
+		}
+	}
+	for _, suffix := range []string{" ", " \n", "\n\n", "\n{}"} {
+		if _, err := readCommandFrame(strings.NewReader(raw + suffix)); !errors.Is(err, errInvalid) {
+			t.Fatalf("accepted extra bytes %q", suffix)
+		}
+	}
+}
+
 func testGateway(t *testing.T) *gateway {
 	t.Helper()
 	r := isolatedRuntime()

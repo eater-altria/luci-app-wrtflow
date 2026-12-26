@@ -139,7 +139,7 @@ func (g *gateway) call(ctx context.Context, q apiRequest, write bool) (any, erro
 			return nil, errors.New("forbidden")
 		}
 		out, err := g.config.handleContext(ctx, write, q.Args)
-		if write && err == nil {
+		if write && (err == nil || errors.Is(err, errSync)) {
 			// A profile change may increase the limit while every existing
 			// reader is still busy. Wake queued requests to recheck it.
 			g.readMu.Lock()
