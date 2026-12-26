@@ -165,6 +165,11 @@ func joinQualityState(base, evidence json.RawMessage) (json.RawMessage, error) {
 		extra.PPPoE != nil && len(extra.PPPoE) != len(h.Redials) {
 		return nil, errInvalid
 	}
+	// The last 512 changes and the rolling hour of redials expire
+	// independently. A rollback may also shorten either history. Match
+	// only by the original recovery second, including delayed confirmation.
+	type detailCounts struct{ retained, confirmed int }
+	details := make(map[int64]detailCounts)
 	for i, c := range h.Changes {
 		if c.RedialType != "" {
 			return nil, errInvalid
@@ -176,18 +181,31 @@ func joinQualityState(base, evidence json.RawMessage) (json.RawMessage, error) {
 			}
 			h.Changes[i].RedialType = kind
 		}
+		if c.Kind == "wan.redial" {
+			d := details[c.At]
+			d.retained++
+			if h.Changes[i].RedialType == "pppoe" {
+				d.confirmed++
+			}
+			details[c.At] = d
+		}
 	}
 	for i, b := range h.Redials {
-		if b.PPPoE != 0 {
+		if b.PPPoE != 0 || b.Count < 1 || b.Count > 64 {
 			return nil, errInvalid
 		}
+		count := 0
 		if extra.PPPoE != nil {
-			count := extra.PPPoE[i]
-			if count < 0 || count > b.Count {
-				return nil, errInvalid
-			}
-			h.Redials[i].PPPoE = count
+			count = extra.PPPoE[i]
 		}
+		// Only missing rows could hide additional confirmations. An
+		// observed redial with unknown protocol was never counted as PPPoE.
+		d := details[b.At]
+		missing := b.Count - d.retained
+		if count < d.confirmed || count > d.confirmed+missing {
+			return nil, errInvalid
+		}
+		h.Redials[i].PPPoE = count
 	}
 	var err error
 	h.Points, err = extra.points(h.Points)
