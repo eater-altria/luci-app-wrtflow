@@ -78,7 +78,12 @@ func recordBoot(r *Runtime, path string) {
 	}
 	if !known && err == nil {
 		var p pendingReboot
-		if decodeArgs(raw, &p) == nil && len(p.Digest) == len(digest) && p.After < 1<<53 {
+		if decodeArgs(raw, &p) == nil && len(p.Digest) == len(digest) && p.After < 1<<53-1<<20 {
+			// A clock correction can put the fresh wall-based cursor
+			// behind an interrupted start. Reserve the old cursor before
+			// replay so another interruption cannot duplicate the event.
+			r.seq = max(r.seq, p.After)
+			r.bootCursor = max(r.bootCursor, p.After)
 			if err := p.finish(r); err != nil {
 				warn()
 				return

@@ -146,3 +146,50 @@ func TestRebootJournalSurvivesEitherInterruption(t *testing.T) {
 		}
 	}
 }
+
+// A second process can start after its clock was set back. It must
+// publish above the interrupted process's cursor, even before another
+// crash between the event checkpoint and the final boot receipt.
+func TestRebootJournalRollbackAfterSecondInterruption(t *testing.T) {
+	dir := t.TempDir()
+	const id = "70ed5abd-75f9-45b0-802f-9b7461851847"
+	path := filepath.Join(dir, "id")
+	if err := os.WriteFile(path, []byte(id), 0600); err != nil {
+		t.Fatal(err)
+	}
+	digest := sha256.Sum256([]byte(id))
+	pending := pendingReboot{Digest: digest[:], After: 10000000000}
+	start := func() *Runtime {
+		r := isolatedRuntime()
+		r.state = &stateStore{dir: dir}
+		r.state.load(r)
+		r.seq = max(r.seq+65536, pending.After-3600000000)
+		r.bootCursor = r.seq
+		recordBoot(r, path)
+		return r
+	}
+	ss := &stateStore{dir: dir}
+	if err := ss.write("boot", pending); err != nil {
+		t.Fatal(err)
+	}
+	second := start()
+	if second.seq <= pending.After || second.bootCursor < pending.After {
+		t.Errorf("cursor regressed: %d/%d", second.seq, second.bootCursor)
+	}
+	// Recreate the journal that would remain following the second interruption.
+	if err := (&stateStore{dir: dir}).write("boot", pending); err != nil {
+		t.Fatal(err)
+	}
+	third := start()
+	if got := third.Events(); len(got) != 1 || got[0].Kind != "system.reboot" || !validEvents(got) {
+		t.Errorf("expected one recovered reboot, got %+v", got)
+	}
+	pending.After = 1<<53 - 1
+	if err := (&stateStore{dir: dir}).write("boot", pending); err != nil {
+		t.Fatal(err)
+	}
+	pending.After = 10000000000
+	if r := start(); !validEvents(r.Events()) || r.seq >= 1<<53-1<<20 {
+		t.Fatal("unsafe cursor in receipt was trusted")
+	}
+}
