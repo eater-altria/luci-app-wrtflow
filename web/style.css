@@ -2190,3 +2190,75 @@ button.overview-item:hover {
 #settings-options .note {
   margin: 0 0 0.5rem;
 }
+
+/* Keep the hit area generous while aligning check marks with adjacent type. */
+@media (forced-colors: none) {
+  :is(#feature, #device-extension) input[type="checkbox"] {
+    appearance: none;
+    display: inline-grid;
+    place-items: center;
+    flex: 0 0 44px;
+    height: 44px;
+    width: 44px;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    cursor: pointer;
+    clip-path: none;
+    border-radius: var(--radius-sm);
+  }
+  :is(#feature, #device-extension) input[type="checkbox"]::before,
+  :is(#feature, #device-extension) input[type="checkbox"]::after {
+    content: "";
+    grid-area: 1 / 1;
+  }
+  :is(#feature, #device-extension) input[type="checkbox"]::before {
+    box-sizing: border-box;
+    width: 1.25rem;
+    height: 1.25rem;
+    border: 1.5px solid var(--muted);
+    border-radius: 0.35rem;
+  }
+  :is(#feature, #device-extension) input[type="checkbox"]:checked::before {
+    border-color: var(--accent-fill);
+    background-color: var(--accent-fill);
+  }
+  :is(#feature, #device-extension) input[type="checkbox"]:checked::after {
+    width: 0.34rem;
+    height: 0.68rem;
+    border: solid white;
+    border-width: 0 2px 2px 0;
+    transform: translateY(-0.07rem) rotate(45deg);
+  }
+  :is(#feature, #device-extension) input[type="checkbox"]:focus-visible {
+    outline: 2px solid var(--accent-text);
+    outline-offset: -4px;
+  }
+}
+.timeline .source {
+  max-width: 48%;
+  white-space: normal;
+}
+#source-name {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+@media (max-width: 26rem) {
+  .timeline .panel-heading {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    gap: 0.25rem;
+  }
+  .timeline .source {
+    max-width: 100%;
+    justify-self: start;
+  }
+  #device-extension .dv-toolbar {
+    display: grid;
+    grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr);
+  }
+  #device-extension .dv-toolbar [type="search"] {
+    order: 3;
+    grid-column: 1 / -1;
+  }
+}
