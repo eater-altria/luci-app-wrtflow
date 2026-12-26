@@ -1,9 +1,9 @@
 import { esc, stamp } from '../lib.js'
 
 const metrics = {
-  bytes: '累计流量 · B',
-  rate: '持续带宽 · B/s',
-  deviation: '较前一小时增幅 · %',
+  bytes: '累计流量',
+  rate: '持续带宽',
+  deviation: '小时流量增幅 · %',
   offline: '指定设备离线',
   'device.new': '发现新设备',
   'quality.wanDown': 'WAN 断线',
@@ -53,12 +53,23 @@ const select = (key, label, value, opts) =>
     .join('')}</select></label>`
 const num = (k, l, v, min, max) => input(k, l, v, 'number', `required min="${min}" max="${max}"`)
 const toggle = (v) => select('enabled', '状态', String(!!v), { false: '关闭', true: '启用' })
+const units = { B: 1, KiB: 1024, MiB: 1024 ** 2, GiB: 1024 ** 3, TiB: 1024 ** 4 }
+const isEvent = (k) => ['device.new', 'wan.ip'].includes(k)
+const isTraffic = (k) => ['bytes', 'rate'].includes(k)
 function condition(v = {}) {
+  const size = v.threshold ?? 1
+  const unit =
+    (isTraffic(v.metric) &&
+      Object.keys(units)
+        .reverse()
+        .find((k) => size >= units[k] && Number.isInteger(size / units[k]))) ||
+    'B'
   return `<div class="al-condition al-grid">${select('metric', '指标', v.metric || 'quality.wanDown', metrics)}
- ${input('threshold', '达到阈值', v.threshold ?? 1, 'number', 'required step="any" min="0.000000001" max="1000000000000000000"')}
+ ${input('threshold', '达到阈值', size / units[unit], 'number', 'required step="any" min="0" max="1000000000000000000"')}
+ ${select('unit', '单位', unit, Object.fromEntries(Object.keys(units).map((k) => [k, k])))}
  ${select('direction', '方向', v.direction || 'total', { total: '上下行合计', up: '上行', down: '下行' })}
  ${select('window', '周期', v.window || 'day', { day: '今天', week: '本周', month: '本月', '24h': '滚动 24 小时', '30d': '滚动 30 天' })}
- ${action('removeCondition', '移除条件')}</div>`
+ ${action('removeCondition', '移除条件')}<p class="al-hint"></p></div>`
 }
 function rule(v) {
   return `<details class="al-rule" data-id="${esc(v.id)}" ${v.name ? '' : 'open'}><summary>${esc(v.name || '新规则')}</summary>
@@ -94,9 +105,62 @@ function channel(kind, v = {}) {
 const all = (node, s) => [...node.querySelectorAll(s)]
 const field = (node, k) => node.querySelector('[name="' + k + '"]')
 const value = (node, k) => field(node, k).value
+function adaptRule(row) {
+  const items = all(row, '.al-condition')
+  const pulse = items.some((item) => isEvent(value(item, 'metric')))
+  for (const name of ['target', 'count', 'duration', 'any']) {
+    const input = field(row, name)
+    input.disabled = pulse
+    input.parentElement.hidden = pulse
+  }
+  row.querySelector('[data-action=addCondition]').disabled = pulse || items.length >= 6
+  const parts = items.map((item) => {
+    const metric = field(item, 'metric')
+    for (const option of metric.options) if (isEvent(option.value)) option.disabled = items.length > 1
+    item.querySelector('[data-action=removeCondition]').disabled = items.length === 1
+    const suffix = ['window', 'direction'].flatMap((name) => {
+      const el = field(item, name)
+      return el.disabled ? [] : [el.selectedOptions[0].textContent]
+    })
+    const threshold = field(item, 'threshold')
+    if (!threshold.disabled)
+      suffix.push(
+        '≥ ' +
+          threshold.value +
+          (isTraffic(metric.value) ? ' ' + field(item, 'unit').selectedOptions[0].textContent : '')
+      )
+    return [metrics[metric.value], ...suffix].join(' ')
+  })
+  const summary = row.querySelector('summary')
+  summary.textContent = value(row, 'name').trim() || '新规则'
+  const detail = document.createElement('span')
+  detail.textContent = [
+    value(row, 'enabled') === 'true' ? '启用' : '关闭',
+    levels[value(row, 'level')],
+    pulse ? 'wan' : value(row, 'target'),
+    parts.join(value(row, 'any') === 'true' ? ' 或 ' : ' 且 ')
+  ].join(' · ')
+  summary.append(detail)
+}
 function adapt(node) {
   const k = value(node, 'metric')
+  const unit = field(node, 'unit')
+  for (const opt of unit.options) opt.textContent = opt.value + (k === 'rate' ? '/s' : '')
+  const threshold = field(node, 'threshold')
+  threshold.max = ['quality.lossPct', 'system.storagePct'].includes(k)
+    ? 100
+    : 1e18 / (isTraffic(k) ? units[unit.value] : 1)
+  node.querySelector('.al-hint').textContent = isEvent(k)
+    ? '事件发生即触发，目标为 wan，单独使用。'
+    : {
+        bytes: '每分钟检查一次，按已采集的流量累计。',
+        deviation: '最近一小时与前一小时比较，两段各需至少 90% 的采集覆盖。',
+        rate: '按每次采样计算，可配合连续次数和持续秒数使用。',
+        offline: '请在目标中填写 d: 和设备的小写 MAC 地址。',
+        'quality.lossPct': '按探测失败比例计算，范围为 0 到 100%。'
+      }[k] || '单独使用网络质量或系统条件时，目标填 wan。'
   for (const [name, show] of Object.entries({
+    unit: isTraffic(k),
     direction: ['bytes', 'rate', 'deviation'].includes(k),
     window: k === 'bytes',
     threshold: [
@@ -115,23 +179,29 @@ function adapt(node) {
     el.parentElement.hidden = !show
   }
 }
-function serialize(form) {
+function serialize(form, extensions) {
   const rules = all(form, '.al-rule').map((n) => {
     const conditions = all(n, '.al-condition').map((c) => {
       const metric = value(c, 'metric')
-      const v = { metric, threshold: field(c, 'threshold').disabled ? 1 : Number(value(c, 'threshold')) }
+      const v = {
+        metric,
+        threshold: field(c, 'threshold').disabled
+          ? 1
+          : Number(value(c, 'threshold')) * (isTraffic(metric) ? units[value(c, 'unit')] : 1)
+      }
       for (const key of ['window', 'direction']) if (!field(c, key).disabled) v[key] = value(c, key)
       return v
     })
+    const pulse = isEvent(conditions[0].metric)
     return {
       id: n.dataset.id,
       name: value(n, 'name').trim(),
-      target: value(n, 'target').trim(),
+      target: pulse ? 'wan' : value(n, 'target').trim(),
       enabled: value(n, 'enabled') === 'true',
       level: value(n, 'level'),
-      any: value(n, 'any') === 'true',
-      count: +value(n, 'count'),
-      duration: +value(n, 'duration'),
+      any: !pulse && value(n, 'any') === 'true',
+      count: pulse ? 1 : +value(n, 'count'),
+      duration: pulse ? 0 : +value(n, 'duration'),
       cooldown: +value(n, 'cooldown'),
       conditions
     }
@@ -142,6 +212,13 @@ function serialize(form) {
     for (const k of fields[kind]) obj[k] = value(n, k)
     return obj
   })
+  if (list.length + extensions.length > 6) {
+    for (let i = list.length - 1; i >= 0 && list.length + extensions.length > 6; i--) {
+      const channel = list[i]
+      if (!channel.enabled && fields[channel.kind].every((k) => !channel[k])) list.splice(i, 1)
+    }
+  }
+  list.push(...extensions)
   return { zone: value(form, 'zone').trim(), quiet: value(form, 'quiet').trim(), rules, channels: list }
 }
 export async function mount(root, ctx) {
@@ -158,6 +235,7 @@ export async function mount(root, ctx) {
     reading = false,
     pending = false,
     seq = 0
+  const extensions = () => (saved?.channels || []).filter((c) => !Object.hasOwn(channels, c.kind))
   const names = () => new Map((saved?.rules || []).map((q) => [q.id, q.name]))
   function render(c) {
     if (!ctx.writable || ctx.privacy) {
@@ -175,9 +253,9 @@ export async function mount(root, ctx) {
     ]
     config.innerHTML = `<form novalidate><fieldset><h3>规则与免打扰</h3>
  <div class="al-grid">${input('zone', '时区', c.zone || ctx.zone || 'Local')}${input('quiet', '免打扰时段，如 22:00-07:00', c.quiet || '')}</div>
- <p>目标可填 wan、d: 加小写 MAC 或 g: 加组名。合并后，成员规则统计整台逻辑设备，拆分后跟随原 MAC。离线规则需指定设备。纯网络质量或系统规则使用 wan。新设备与接口地址变化使用 wan，单独设为一次、持续 0 秒。累计和历史条件每分钟检查一次，其他条件随采样检查。</p>
+ <p>目标可填 wan、d: 加小写 MAC 或 g: 加组名。合并后，成员规则统计整台逻辑设备，拆分后跟随原 MAC。含累计或增幅条件的规则每分钟检查一次，其他非事件规则随采样检查。</p>
  <div class="al-rules">${(c.rules || []).map(rule).join('')}</div>${action('add', '添加规则')}
- <h3>通知渠道</h3><p>测试使用上次保存的配置，会立即排队发送。保留星号可沿用原值，清空可删除。通知包含规则名称和目标。</p>
+ <h3>通知渠道</h3>${extensions().length ? '<p>另有 ' + extensions().length + ' 个扩展渠道，保存时保留其设置。</p>' : ''}<p>测试使用上次保存的配置，会立即排队发送。保留星号可沿用原值，清空可删除。通知包含规则名称和目标。</p>
  ${order
    .map((k) =>
      channel(
@@ -188,6 +266,7 @@ export async function mount(root, ctx) {
    .join('')}
  <button class="al-save" type="submit">保存全部设置</button></fieldset></form>`
     all(config, '.al-condition').forEach(adapt)
+    all(config, '.al-rule').forEach(adaptRule)
   }
   async function load() {
     if (!ctx.writable || ctx.privacy) {
@@ -255,7 +334,10 @@ export async function mount(root, ctx) {
     }
   }
   page.onchange = (e) => {
-    if (e.target.name === 'metric') adapt(e.target.closest('.al-condition'))
+    const row = e.target.closest('.al-rule')
+    if (!row) return
+    if (['metric', 'unit'].includes(e.target.name)) adapt(e.target.closest('.al-condition'))
+    adaptRule(row)
   }
   page.onclick = async (e) => {
     const b = e.target.closest('button[data-action]')
@@ -273,6 +355,7 @@ export async function mount(root, ctx) {
       if (rules.children.length >= 32) return ctx.toast('最多 32 条规则')
       rules.insertAdjacentHTML('beforeend', rule({ id: 'r' + Date.now().toString(36) }))
       adapt(rules.lastElementChild.querySelector('.al-condition'))
+      adaptRule(rules.lastElementChild)
       field(rules.lastElementChild, 'name').focus()
       return
     }
@@ -285,11 +368,13 @@ export async function mount(root, ctx) {
       if (list.children.length >= 6) return ctx.toast('每条规则最多 6 个条件')
       list.insertAdjacentHTML('beforeend', condition())
       adapt(list.lastElementChild)
+      adaptRule(row)
       return
     }
     if (k === 'removeCondition') {
       if (all(row, '.al-condition').length === 1) return ctx.toast('请至少保留一个条件')
       b.closest('.al-condition').remove()
+      adaptRule(row)
       return
     }
     busy = true
@@ -317,12 +402,18 @@ export async function mount(root, ctx) {
       invalid.reportValidity()
       return
     }
-    const data = serialize(form)
+    const data = serialize(form, extensions())
+    if (data.channels.length > 6) return ctx.toast('最多保存 6 个渠道，请清空不再使用的渠道')
     for (const [i, q] of data.rules.entries()) {
       let problem = ''
       if (!q.name || new TextEncoder().encode(q.name).length > 96) problem = '名称需填写且不能超过 96 字节'
       const mac = /^d:([a-f0-9]{2}:){5}[a-f0-9]{2}$/.test(q.target)
-      if (!mac && q.target !== 'wan' && !/^g:.+/.test(q.target)) problem = '请填写有效目标'
+      if (
+        !mac &&
+        q.target !== 'wan' &&
+        (!/^g:.+/.test(q.target) || new TextEncoder().encode(q.target.slice(2)).length > 96)
+      )
+        problem = '请填写有效目标'
       if (q.target !== 'wan' && q.conditions.every((c) => /^(quality|system)\./.test(c.metric)))
         problem = '仅使用网络质量或系统指标时，目标须填 wan'
       for (const c of q.conditions) {
@@ -331,6 +422,7 @@ export async function mount(root, ctx) {
           (q.target !== 'wan' || q.count !== 1 || q.duration || q.conditions.length !== 1)
         )
           problem = '事件需单独设置，目标为 wan，连续 1 次，持续 0 秒'
+        if (!(c.threshold > 0 && c.threshold <= 1e18)) problem = '阈值必须大于零，换算后不能超过 10¹⁸'
         if (c.metric === 'offline' && !mac) problem = '离线条件需要指定设备'
         if (['quality.lossPct', 'system.storagePct'].includes(c.metric) && c.threshold > 100)
           problem = '百分比不能超过 100'
