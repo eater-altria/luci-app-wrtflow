@@ -4,6 +4,7 @@ import { chromium } from 'playwright-core'
 import { buildFixture, livePreview } from '../tools/preview-live.mjs'
 import { views } from '../web/views.js'
 
+const contrast = process.env.REVIEW_CONTRAST === '1' ? await import('./platform-contrast.mjs') : null
 const routes = [
   ...views.map(([k]) => k),
   'devices/d:02:20:26:00:00:00',
@@ -203,6 +204,7 @@ try {
             issues.push({ theme, route, width, problem: 'confirmation not visible', box })
         }
         if (!quick && ([320, 1440].includes(width) || process.env.FULL_AXE === '1')) {
+          if (contrast) await p.mouse.move(0, 0)
           if (!(await p.evaluate(() => typeof window.axe === 'object')))
             await p.addScriptTag({ content: axe })
           const { violations, incomplete, passes } = await p.evaluate(async () => {
@@ -251,6 +253,8 @@ try {
             fullPage: true
           })
         }
+        if (contrast && !quick && ([320, 1440].includes(width) || process.env.FULL_AXE === '1'))
+          await contrast.review(p, accessibility.at(-1))
       }
     }
     await context.close()
@@ -273,6 +277,7 @@ console.log(
   'API',
   responses.length
 )
+if (contrast) await contrast.finish(accessibility, dir)
 assert.equal(evidence.length, routes.length * (quick ? 2 : sizes.length) * 2)
 assert.deepEqual(pageErrors, [])
 assert.deepEqual(responses, [])
