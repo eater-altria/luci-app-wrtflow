@@ -4,11 +4,10 @@ import (
 	"bytes"
 	"compress/gzip"
 	"crypto/sha256"
-	"io"
-	"slices"
-
 	"errors"
 	"fmt"
+	"io"
+	"slices"
 
 	"os"
 	"path/filepath"
@@ -37,6 +36,7 @@ type Store struct {
 	writtenBytes                 int64
 	syncDir                      func(string) error
 	retry                        *renameReceipt
+	replay                       *shardReplay
 }
 
 type storedArchive struct {
@@ -192,6 +192,9 @@ func (s *Store) load(h *History, now int64) error {
 	h.sampleDuration = 0
 	h.latestTiming = sampleTiming{}
 	s.retry = nil
+	s.replay = nil
+	h.replayEnd.Store(0)
+	h.shardEnd.Store(0)
 	h.uncertain.Store(0)
 	// A completed daily snapshot supersedes the hours even if power failed
 	// before they were unlinked. Never replay any interval twice.
@@ -199,6 +202,9 @@ func (s *Store) load(h *History, now int64) error {
 	for _, f := range entries {
 		if f.start+f.width <= now-h.retention || days[f.start/day] {
 			continue
+		}
+		if f.width == shardWidth && f.start/hour == now/hour {
+			h.shardEnd.Store(f.start/hour*hour + hour)
 		}
 		if f.start > now {
 			continue
@@ -513,6 +519,15 @@ func (s *Store) save(h *History, now int64, compact bool) error {
 	if err := s.confirmRename(h); err != nil {
 		return err
 	}
+	if r := s.replay; r != nil {
+		if s.saved < r.end {
+			if err := s.writeShards(r.history, r.start, r.end); err != nil {
+				return err
+			}
+		}
+		s.replay = nil
+		h.replayEnd.Store(0)
+	}
 	last := h.last()
 	if last > s.saved {
 		files, err := s.files()
@@ -622,9 +637,47 @@ func encodeSegment(a storedArchive, width, limit int64) (bytes.Buffer, error) {
 	return buf, errSegmentLimit
 }
 
+// If only a prefix reached disk, retry with the exact original frame
+// denominators. A later live rollup can otherwise change integer prefixes.
+type shardReplay struct {
+	history    *History
+	start, end int64
+}
+
+func (s *Store) saveShards(h *History, start, last int64) error {
+	h.shardEnd.Store(start + hour)
+	initial := s.saved
+	end := min(last, start+hour)
+	err := s.writeShards(h, start, end)
+	if err != nil && (s.saved > initial || s.retry != nil) {
+		cut := s.saved
+		if s.retry != nil {
+			cut = s.retry.end
+		}
+		if cut < end {
+			frozen := newHistory(1)
+			frozen.durable = h.durable
+			frozen.uncertain = h.uncertain
+			h.visit(cut, end, func(f Frame) {
+				// Retain only headers and immutable arrays from the incomplete hour.
+				frozen.tiers[2] = append(frozen.tiers[2], f)
+				frozen.peaks[f.Start] = h.peaks[f.Start]
+				for _, v := range f.Values {
+					if v.Key != "wan" {
+						frozen.entities[v.Key] = h.entities[v.Key]
+					}
+				}
+			})
+			h.replayEnd.Store(end)
+			s.replay = &shardReplay{frozen, start, end}
+		}
+	}
+	return err
+}
+
 // A full hourly file remains an immutable prefix. Subsequent writes in that
 // hour use independently synced five-minute shards, including after restart.
-func (s *Store) saveShards(h *History, start, last int64) error {
+func (s *Store) writeShards(h *History, start, last int64) error {
 	prefix := filepath.Join(s.dir, fileName(start, hour))
 	if _, err := os.Lstat(prefix); err == nil {
 		a, err := readArchive(segment{prefix, start, hour, 0})
