@@ -1,4 +1,4 @@
-export function featureHost(container, connect, report) {
+export function featureHost(container, connect, report, beginDeviceWrite) {
   let active
   function dispose() {
     const page = active
@@ -82,14 +82,22 @@ export function featureHost(container, connect, report) {
             // request can still be superseded even if transport cancellation is unavailable.
             if (method === 'read' && args[0] === 'analytics.report') page.reader ??= new AbortController()
             const reading = method === 'read' && page.reader?.signal
+            const finish =
+              method === 'write' && args[0]?.startsWith('devices.') && beginDeviceWrite
+                ? beginDeviceWrite()
+                : null
+            let completed = false
             try {
               const response =
                 reading && read ? await read(args[0], args[1], reading) : await api[method](...args)
               if (reading?.aborted) throw reading.reason
+              completed = true
               return response
             } catch (err) {
               if (active === page && err?.message === 'session') report(err)
               throw err
+            } finally {
+              finish?.(!completed || signal.aborted)
             }
           }
         }
@@ -107,5 +115,10 @@ export function featureHost(container, connect, report) {
     })()
     await page.ready
   }
-  return { dispose, update }
+  function setPaused(paused) {
+    if (!active) return
+    active.ctx.paused = paused
+    if (active.pending) active.pending.paused = paused
+  }
+  return { dispose, update, setPaused }
 }

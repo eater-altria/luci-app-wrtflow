@@ -52,7 +52,7 @@ export function mount(root,ctx){
       const id=++serial
       const {from,to}=ctx
       try{
-        const {name}=await ctx.read('analytics.report',{from,to})
+        const {name}=await ctx.read('analytics.report',{from,to,compare:{from:from-(to-from),to:from}})
         if(id===serial&&!ctx.signal.aborted)output.textContent=(ctx.privacy?'匿名':name)+' '+(to-from)
       }catch{if(id===serial&&!ctx.signal.aborted)output.textContent='读取失败'}
     }

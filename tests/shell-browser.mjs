@@ -220,6 +220,8 @@ try {
   await rangeAndPrivacy(regressions)
   await historyChanges(regressions)
   await pausedNavigation(regressions)
+  await pendingHistory(regressions)
+  await pauseReport(regressions)
   await compactOverview(regressions)
   assert.deepEqual(regressions, [])
   assert.deepEqual(errors, [])
@@ -251,7 +253,7 @@ async function rangeAndPrivacy(regressions) {
       blocked = null
       await gate
     }
-    await r.fulfill({ json: { version: 1, data: { name: 'PrivatePhone' } } })
+    await r.fulfill({ json: { version: 1, data: { name: 'PrivatePhone', current: args } } })
   })
   const block = () => {
     let release
@@ -598,5 +600,164 @@ async function pausedNavigation(regressions) {
   assert.match(await p.innerText('#stats .down .sub'), /^均速 /)
   assert.doesNotMatch(await p.innerText('#rows'), /\/s/)
   assert.notEqual(await p.innerText('#stats .down strong'), '—')
+  await p.close()
+}
+
+function gate() {
+  let release
+  const wait = new Promise((resolve) => {
+    release = resolve
+  })
+  return { wait, release }
+}
+function preference(value) {
+  dispatchEvent(new StorageEvent('storage', { key: 'wrtflow.display.v1', newValue: JSON.stringify(value) }))
+}
+
+async function pendingHistory(regressions) {
+  const p = await browser.newPage()
+  p.setDefaultTimeout(4000)
+  p.on('pageerror', (e) => errors.push(e.message))
+  let barrier,
+    writes = 0,
+    reads = 0
+  const write = gate()
+  await p.route('**/session', (r) =>
+    r.fulfill({ json: { version: 1, data: { writable: true, token: 'fixture' } } })
+  )
+  await p.route('**/api', (r) => r.fulfill({ json: { version: 1, data: {} } }))
+  await p.route('**/manage', async (r) => {
+    writes++
+    await write.wait
+    await r.fulfill({ json: { version: 1, data: {} } })
+  })
+  await p.route('**/data?*', async (r) => {
+    reads++
+    const result = fixture(new URL(r.request().url()).searchParams)
+    result.rows = result.rows.slice(0, writes ? 1 : 2)
+    if (barrier) await barrier.wait
+    await r.fulfill({ json: result })
+  })
+  const ready = () => p.waitForSelector('#dashboard[aria-busy=false]')
+  const block = async (selector) => {
+    barrier = gate()
+    await Promise.all([p.waitForRequest('**/data?*'), p.click(selector)])
+  }
+  const finish = async () => {
+    barrier.release()
+    barrier = null
+    await ready()
+  }
+  const check = async (label) => {
+    if (await p.isEnabled('.export')) regressions.push(label)
+    await p.evaluate(() => {
+      const b = document.querySelector('.export')
+      b.disabled = false
+      b.click()
+    })
+    if (await p.isVisible('#download')) {
+      regressions.push(label + ' opened')
+      await p.keyboard.press('Escape')
+    }
+  }
+  await p.goto(origin + '/#overview')
+  await ready()
+  await block('[data-range=hour]')
+  await p.click('#pause')
+  await check('H1 pending period')
+  await finish()
+  await block('#navigation [data-view=devices]')
+  await p.evaluate(preference, { bits: true })
+  await check('H1 pending route')
+  await finish()
+  await p.click('.export')
+  await Promise.all([p.waitForResponse('**/data?*'), p.goBack()])
+  await ready()
+  if (await p.isVisible('#download')) {
+    regressions.push('M2 stale dialog after history back')
+    await p.keyboard.press('Escape')
+  }
+  await Promise.all([p.waitForResponse('**/data?*'), p.click('#navigation [data-view=devices]')])
+  await ready()
+  await p.waitForFunction(() => window.deviceCtx?.writable)
+  const count = reads
+  const started = p.waitForRequest('**/manage')
+  await p.evaluate(() => {
+    window.deviceCtx
+      .write('devices.merge', { keys: window.deviceCtx.data.rows.map((r) => r.key) })
+      .catch(() => {})
+  })
+  await started
+  if (await p.isEnabled('.export')) regressions.push('H2 pending write export')
+  await p.evaluate(preference, { privacy: true })
+  write.release()
+  await p.evaluate(preference, { privacy: false })
+  await p
+    .waitForFunction(() => document.querySelectorAll('#rows tr').length === 1, {}, { timeout: 1500 })
+    .catch(() => regressions.push('H2 stale ranking'))
+  await ready()
+  if (reads === count) regressions.push('H2 no reconciliation')
+  assert.equal(writes, 1)
+  assert.equal(await p.getAttribute('#pause', 'aria-label'), '恢复刷新')
+  await p.close()
+}
+
+async function pauseReport(regressions) {
+  const p = await browser.newPage()
+  p.setDefaultTimeout(8000)
+  p.on('pageerror', (e) => errors.push(e.message))
+  const stale = gate()
+  const ranges = []
+  await p.route('**/session', (r) =>
+    r.fulfill({ json: { version: 1, data: { writable: true, token: 'fixture' } } })
+  )
+  await p.route('**/api', async (r) => {
+    const { args } = JSON.parse(new URLSearchParams(r.request().postData()).get('request'))
+    ranges.push(args)
+    const n = ranges.length
+    if (n === 2) await stale.wait
+    await r.fulfill({ json: { version: 1, data: { name: 'report' + n, current: args } } })
+  })
+  await p.goto(origin + '/#analytics/ranges')
+  await p.waitForSelector('#feature output:has-text("report1")')
+  await p.fill('#feature input', 'draft')
+  await p.waitForRequest('**/api')
+  await p.click('#pause')
+  stale.release()
+  await p.waitForTimeout(200)
+  if (!/report1/.test(await p.innerText('#feature output'))) regressions.push('M1 late report')
+  if (!(await p.evaluate(() => window.reportCtx.paused))) regressions.push('M1 paused context')
+  if (ranges.length !== 2) regressions.push('M1 extra pause request')
+  const updated = p.waitForResponse('**/api')
+  await p.evaluate(preference, { bits: true })
+  await updated
+  await p.waitForFunction(() => window.reportCtx.bits)
+  assert.deepEqual(ranges.at(-1), ranges[0])
+  assert.equal(await p.inputValue('#feature input'), 'draft')
+  const data = p.waitForRequest('**/data?*')
+  await p.click('#navigation [data-view=devices]')
+  const params = new URL((await data).url()).searchParams
+  if (+params.get('to') !== ranges[0].to || +params.get('from') !== ranges[0].from)
+    regressions.push('M1 bounds drift')
+  await p.waitForSelector('#dashboard[aria-busy=false]')
+  // Navigate away while a legacy request owns aria-busy.
+  const legacy = gate()
+  await p.route('**/data?*', async (r) => {
+    await legacy.wait
+    await r.abort()
+  })
+  await Promise.all([p.waitForRequest('**/data?*'), p.click('[data-range=hour]')])
+  assert.equal(await p.getAttribute('#dashboard', 'aria-busy'), 'true')
+  await p.evaluate(() => {
+    location.hash = 'analytics/ranges'
+  })
+  legacy.release()
+  await p.waitForSelector('#feature output:has-text("3600")')
+  await p.waitForFunction(() => document.querySelector('#dashboard').ariaBusy === 'false')
+  assert.equal(await p.evaluate(() => window.reportCtx.paused), true)
+  await p.click('[data-range=week]')
+  await p.waitForSelector('#feature output:has-text("604800")')
+  await p.click('#pause')
+  await p.waitForFunction(() => window.reportCtx.paused === false)
   await p.close()
 }

@@ -111,7 +111,58 @@ function featureError(err) {
   } else toast('页面刷新失败，请稍后再试')
 }
 const host = featureHost($('feature'), connect, featureError)
-const extension = featureHost($('device-extension'), connect, featureError)
+const extension = featureHost($('device-extension'), connect, featureError, beginDeviceWrite)
+let deviceWrites = 0
+
+function beginDeviceWrite() {
+  deviceWrites++
+  invalidateExport()
+  syncState()
+  return (uncertain) => {
+    deviceWrites--
+    // A lost response can follow a committed write. Only reconcile by reading.
+    // A confirmed write is followed by the editor's invalidateHistory().
+    if (!uncertain || failure === 'session') return
+    invalidateExport()
+    s.historyDirty = true
+    if (!s.external) void load()
+  }
+}
+
+function showPeriod(from, to) {
+  s.bounds = [from, to]
+  $('period').textContent = stamp(from) + ' – ' + stamp(to)
+}
+
+async function readAnalytics(method, args, signal) {
+  const page = s.page
+  // Independent heatmaps use the same endpoint without a comparison interval.
+  if (method !== 'analytics.report' || !args?.compare || args.from !== page.from || args.to !== page.to)
+    return readAPI(method, args, signal)
+  const key = JSON.stringify(args)
+  const ticket = (page.reading = {})
+  try {
+    // Restore the last displayed report through the normal rendering callback
+    // when pausing an in-flight poll. Never replay across mounts or queries.
+    const replay = page.replay
+    page.replay = null
+    const result = s.paused && replay?.key === key ? replay.result : await readAPI(method, args, signal)
+    if (
+      page === s.page &&
+      page.reading === ticket &&
+      !signal.aborted &&
+      result?.current?.from === args.from &&
+      result.current.to === args.to
+    ) {
+      page.report = { key, result }
+      showPeriod(args.from, args.to)
+    }
+    return result
+  } finally {
+    if (page.reading === ticket) page.reading = null
+  }
+}
+
 function ctx() {
   const now = currentTime()
   const [start, end] = (s.paused && s.bounds) || datesFor(s.range, now, s.custom)
@@ -124,6 +175,7 @@ function ctx() {
     zone,
     target: s.target,
     privacy: s.privacy,
+    paused: s.paused,
     bits: s.bits,
     data,
     go: (...args) => {
@@ -135,8 +187,7 @@ function ctx() {
     invalidateHistory() {
       if (page !== s.page || s.view !== 'devices') return
       s.historyDirty = true
-      $('download').close()
-      exportData = exportSvg = null
+      invalidateExport()
       // Never join the extension refresh queue from one of its own callbacks.
       void load()
     },
@@ -176,7 +227,7 @@ function syncState() {
   $('calendar').setAttribute('aria-pressed', s.range === 'custom')
   for (const b of container.querySelectorAll('[data-line]'))
     b.setAttribute('aria-pressed', s.lines[b.dataset.line])
-  document.querySelector('.export').disabled = !data || !!failure || s.historyDirty
+  document.querySelector('.export').disabled = !canExport()
 }
 
 function render() {
@@ -215,12 +266,15 @@ async function load(interactive = true, rangeChanged = false) {
   if (s.external) {
     failure = false
     const context = ctx()
-    s.bounds = [context.from, context.to]
-    $('period').textContent = stamp(context.from) + ' – ' + stamp(context.to)
+    if (s.view === 'analytics') {
+      s.page.from = context.from
+      s.page.to = context.to
+      if (!s.page.report) showPeriod(context.from, context.to)
+    } else showPeriod(context.from, context.to)
     await host.update(
       modules[s.view],
       context,
-      s.view === 'analytics' ? { read: readAPI, preempt: rangeChanged } : undefined
+      s.view === 'analytics' ? { read: readAnalytics, preempt: rangeChanged } : undefined
     )
     if (request === controller) {
       $('skeleton').hidden = true
@@ -238,6 +292,7 @@ async function load(interactive = true, rangeChanged = false) {
           return null
         })
       : null
+  const version = historyVersion
   const timeout = setTimeout(() => request.abort(), 9000)
   const [from, to] = (s.paused && s.bounds) || datesFor(s.range, currentTime(), s.custom)
   const params = new URLSearchParams({ from, to, target: s.target })
@@ -264,8 +319,9 @@ async function load(interactive = true, rangeChanged = false) {
       next.target !== s.target
     )
       throw new Error('network')
-    if (request !== controller) return
+    if (request !== controller || version !== historyVersion) return
     data = next
+    confirmedVersion = version
     s.historyDirty = false
     // Relative presets resolve against the last collected frame, not wall time.
     s.bounds = [next.from, next.to]
@@ -330,6 +386,8 @@ const maxSpan = () => (s.view === 'analytics' ? analyticsSpan : legacySpan)
 const spanLabel = () => (s.view === 'analytics' ? '366 天零 2 小时' : '93 天')
 function route() {
   if (failure === 'session') return
+  invalidateExport()
+  s.route = location.hash
   s.info = null
   s.events = []
   host.dispose()
@@ -372,6 +430,9 @@ function go(view, target) {
 }
 window.addEventListener('hashchange', route)
 function range(preset, custom) {
+  invalidateExport()
+  s.page.report = null
+  s.page.replay = null
   s.bounds = null
   s.range = preset
   s.custom = custom || null
@@ -414,10 +475,39 @@ $('date-form').addEventListener('submit', (e) => {
   range('custom', [a, b])
 })
 
-let exportData = null,
+let historyVersion = 0,
+  confirmedVersion,
+  exportVersion,
+  exportData = null,
   exportSvg
+
+function closeExport() {
+  $('download').close()
+  exportData = exportSvg = exportVersion = null
+  $('export-info').replaceChildren()
+}
+
+function invalidateExport() {
+  historyVersion++
+  closeExport()
+}
+
+function canExport() {
+  return (
+    !s.external &&
+    !container.hidden &&
+    !failure &&
+    !s.historyDirty &&
+    !deviceWrites &&
+    confirmedVersion === historyVersion &&
+    s.route === location.hash &&
+    data?.target === s.target
+  )
+}
+
 function exportDialog() {
-  if (!data) return
+  if (!canExport()) return
+  exportVersion = confirmedVersion
   exportSvg = exportPlot()
   exportData = displayData(s, data)
   $('export-info').textContent =
@@ -444,7 +534,7 @@ function exportDialog() {
 }
 function save(kind) {
   const d = exportData
-  if (!d) return
+  if (!d || !$('download').open || exportVersion !== historyVersion || !canExport()) return closeExport()
   const from = stamp(d.from, 'export'),
     to = stamp(d.to, 'export')
   if (kind === 'svg') return download(exportSvg, 'image/svg+xml', 'trend.svg')
@@ -579,6 +669,7 @@ function displayControls() {
 function refreshDisplay(previousPrivacy = s.privacy) {
   applyDisplay(s)
   if (previousPrivacy !== s.privacy) {
+    closeExport()
     // Invalidate callbacks before cleanup, including callbacks from pending mounts.
     Object.assign(s, { page: {}, names: null, visible: null, pinned: null })
     host.dispose()
@@ -682,8 +773,21 @@ const actions = {
   },
   pause: () => {
     s.paused = !s.paused
+    host.setPaused(s.paused)
+    extension.setPaused(s.paused)
     if (s.paused) {
       clearTimeout(timer)
+      if (
+        s.view === 'analytics' &&
+        s.page.report &&
+        s.page.reading &&
+        (s.page.from !== s.bounds[0] || s.page.to !== s.bounds[1])
+      ) {
+        s.page.replay = s.page.report
+        syncState()
+        void load(false, true)
+        return
+      }
       if (controller && s.bounds && !s.external && s.historyDirty) {
         // Supersede the moving query with a mandatory read of the visible interval.
         syncState()
