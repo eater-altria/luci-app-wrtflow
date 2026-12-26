@@ -15,6 +15,7 @@ import runpy
 import secrets
 import shlex
 import shutil
+import struct
 import subprocess
 import sys
 import tarfile
@@ -41,6 +42,32 @@ def require(ok, evidence):
         raise RuntimeError(evidence)
 
 
+def validate_elf(data, name):
+    # ELF64 little-endian ARM64. Both stripped executables and PIE may be used.
+    error = name + ': expected a complete ARM64 executable'
+    require(len(data) >= 64 and data[:7] == b'\x7fELF\x02\x01\x01', error)
+    kind, machine, version, entry, phoff, shoff, _, size, stride, count, shsize, shnum, _ = (
+        struct.unpack_from('<HHIQQQIHHHHHH', data, 16))
+    require(kind in (2, 3) and machine == 183 and version == 1 and size == 64 and
+            entry > 0 and entry % 4 == 0 and stride == 56 and 0 < count <= 1024 and
+            64 <= phoff <= len(data) - stride * count, error)
+    if shoff or shnum:
+        require(shsize == 64 and shnum > 0 and 64 <= shoff <= len(data) - shsize * shnum, error)
+    executable = False
+    for i in range(count):
+        typ, flags, offset, addr, _, filesz, memsz, align = struct.unpack_from(
+            '<IIQQQQQQ', data, phoff + i * stride)
+        if typ == 0:
+            continue
+        require(offset + filesz <= len(data), error)
+        if typ == 1:  # PT_LOAD
+            require(filesz <= memsz and addr + memsz <= 1 << 64 and
+                    (align <= 1 or (align & (align-1) == 0 and (addr-offset) % align == 0)), error)
+            if flags & 1 and addr <= entry and entry + 4 <= addr + filesz:
+                executable = True
+    require(executable, error)
+
+
 def prepare(work, images, daemon):
     subprocess.run([sys.executable, '-B', HERE / 'router-pppoe-checks.py'], check=True, timeout=30)
     subprocess.run(['sh', '-n', HERE / 'router-pppoe.sh'], check=True, timeout=10)
@@ -64,7 +91,9 @@ def prepare(work, images, daemon):
         for name, source in [('ac', './tests/router-pppoe.go'), ('peer', './tests/router-network.go'),
                              ('wrtflow', './daemon')]:
             path = work / name
-            if name == 'wrtflow' and daemon:
+            external = name == 'wrtflow' and daemon is not None
+            if external:
+                require(daemon.is_file() and daemon.stat().st_size <= 64 << 20, 'invalid daemon file')
                 shutil.copyfile(daemon, path)
             else:
                 subprocess.run(['go', 'build', '-mod=readonly', '-buildvcs=false', '-trimpath',
@@ -73,8 +102,8 @@ def prepare(work, images, daemon):
                                cwd=ROOT, env=env,
                                check=True, timeout=240)
             data = path.read_bytes()
-            require(data[:6] == b'\x7fELF\x02\x01' and data[18:20] == b'\xb7\x00', name)
-            print(name, hashlib.sha256(data).hexdigest(), flush=True)
+            validate_elf(data, name)
+            print(name, 'external' if external else 'built', hashlib.sha256(data).hexdigest(), flush=True)
             disk.add(path, arcname=name)
     return kernel, token
 
@@ -107,14 +136,27 @@ def mapping(diag, software, source):
 def verify(report, diag, software, source, hits):
     row = mapping(diag, software, source)
     seconds = report['to'] - report['from']
-    require(seconds >= 5 and report['covered'] == seconds and
+    conflict = source == 'unavailable'
+    covered = 0 if conflict else seconds
+    require(seconds >= 5 and report['covered'] == covered and
             row['session']['seconds'] == row['underlay']['seconds'] == seconds,
-            ('missing common observations', seconds, report['covered'], row))
+            ('missing common observations or wrong WAN coverage', seconds, report['covered'], row))
     logical, physical = pair(row['session']), pair(row['underlay'])
     raw = {r['key']: pair(r) for r in report['rows']}
-    require(raw['i:' + PPP] == logical and raw['i:' + PHY] == physical, ('interface mismatch', raw, row))
-    require(pair(report['total']) == (physical if source == 'carrier' else logical),
-            ('wrong WAN source or double counting', report['total'], row))
+    require(raw.get('i:' + PPP) == logical and raw.get('i:' + PHY) == physical,
+            ('interface mismatch', raw, row))
+    if not conflict:
+        require(logical != physical, ('identical layer bytes cannot verify WAN selection', source, logical))
+    expected = {'unavailable': (0, 0), 'carrier': physical, 'logical': logical}[source]
+    require(pair(report['total']) == expected, ('wrong WAN source or double counting', report['total'], row))
+    # No WAN sample means the diagnostics map may omit the key entirely.
+    meters = diag['meters']
+    if not conflict or 'wan' in meters:
+        meter = meters.get('wan')
+        require(meter is not None and meter['seconds'] == covered and pair(meter) == expected,
+                ('WAN diagnostics disagree with history', meter, report['total'], covered))
+    require(all(v < lo + PACKETS * 64 for v, lo in zip(logical, MINIMUM)),
+            ('session exceeds delivered byte bounds', logical))
     require(all(lo <= v < lo + PACKETS * 128 for v, lo in zip(physical, MINIMUM)),
             ('carrier outside delivered byte bounds', physical))
     if software:
@@ -137,7 +179,13 @@ def configure(router, device):
                    revision=editor['revision'], config=cfg))
     cmd = 'echo ' + shlex.quote(json.dumps(request, separators=(',', ':'))) + ' | ./wrtflow manage'
     result = next(J04['documents'](router.command(cmd)))
-    require(result['data']['config'].get('pppoeCarriers', {}) == cfg['pppoeCarriers'], result)
+    saved = result['data']
+    require(saved['config'].get('pppoeCarriers', {}) == cfg['pppoeCarriers'], result)
+    current = api(router, 'config.get', module='traffic')
+    require(current == saved and current['revision'] != editor['revision'] and
+            current['config']['revision'] == cfg['revision'], 'traffic write not reflected on readback')
+    if device is None:
+        require('pppoeCarriers' not in current['config'], 'empty carrier binding not omitted')
 
 
 def ready(router, software, source):
@@ -216,18 +264,17 @@ def run(work, sockets, kernel, token, guests):
     router.command("uci set firewall.@defaults[0].flow_offloading=1 && uci commit firewall && /etc/init.d/firewall restart", 20)
     prior = measure(router, client, True, 'logical', 1)
     configure(router, PHY)
-    measure(router, client, True, 'carrier', 2)
+    bound = measure(router, client, True, 'carrier', 2)
     old = history(router, prior['from'], prior['to'])
     require(old['total'] == prior['total'] and old['covered'] == prior['covered'], 'historical WAN changed')
     configure(router, 'eth0')  # valid device name but not this session's carrier
-    ready(router, True, 'unavailable')
-    start = history(router)['last']
-    time.sleep(7)
-    conflict = history(router, start)
-    require(conflict['to'] - start >= 5 and conflict['covered'] == 0 and pair(conflict['total']) == (0, 0),
-            ('invalid mapping silently counted', conflict['covered'], conflict['total']))
+    conflict = measure(router, client, True, 'unavailable', 3)
     configure(router, None)
-    ready(router, True, 'logical')
+    measure(router, client, True, 'logical', 4)
+    for window in (bound, conflict):
+        old = history(router, window['from'], window['to'])
+        require(old['total'] == window['total'] and old['covered'] == window['covered'],
+                'clearing binding changed earlier WAN accounting')
     print('PASS J46 PPPoE control, software forwarding bypass, WAN selection and conflict', flush=True)
 
 
@@ -245,7 +292,9 @@ def main():
         work = Path(tmp)
         kernel, token = prepare(work, args.images, args.daemon)
         if args.check:
-            print('PASS offline controls, firmware hashes and ARM64 build. No guests started.')
+            print('PASS offline controls, firmware hashes, ARM64 helpers and',
+                  'external daemon ELF structure.' if args.daemon else 'offline daemon build.',
+                  'No guests started.')
             return
         with tempfile.TemporaryDirectory(dir='/tmp') as sockets:
             guests = {}
