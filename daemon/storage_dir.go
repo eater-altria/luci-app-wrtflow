@@ -110,26 +110,43 @@ func (s *Store) maintain(h *History, now int64) error { return s.save(h, now, tr
 
 func (s *Store) compactDay(files []segment, d, now int64) error {
 	h := dailyHistory(d, now)
+	order := archiveOrder{emit: func(a storedArchive, r Frame) error {
+		if h.readings+len(r.Values) > 32768 || len(h.tiers[0]) >= 4096 {
+			return errSegmentLimit
+		}
+		if r.Start < h.last() {
+			return errors.New("overlapping archive sources")
+		}
+		for _, v := range r.Values {
+			if v.Key != "wan" {
+				h.entities[v.Key] = a.Entities[v.Key]
+			}
+		}
+		h.insert(0, r, a.Peaks[r.Start])
+		return nil
+	}}
 	for _, f := range files {
 		if f.start < d || f.start >= d+day {
 			continue
+		}
+		if err := order.before(f); err != nil {
+			return err
 		}
 		a, err := readArchive(f)
 		if err != nil {
 			return err
 		}
 		if f.width == day {
-			return nil
+			// The rename may be visible after an unsuccessful directory sync.
+			// Never unlink the source segments until the verified replacement is durable.
+			return s.syncHistory()
 		}
-		for k, e := range a.Entities {
-			h.entities[k] = e
+		if err = order.add(f, a); err != nil {
+			return err
 		}
-		for _, r := range a.Frames {
-			if h.readings+len(r.Values) > 32768 || len(h.tiers[0]) >= 4096 {
-				return errSegmentLimit
-			}
-			h.insert(0, r, a.Peaks[r.Start])
-		}
+	}
+	if err := order.flush(); err != nil {
+		return err
 	}
 	return s.write(h, d, day)
 }
@@ -154,7 +171,7 @@ func (s *Store) repack(f segment, now int64) error {
 		h.insert(0, r, a.Peaks[r.Start])
 	}
 	if len(h.tiers[0]) >= len(a.Frames) {
-		return nil
+		return s.syncHistory()
 	}
 	return s.write(h, f.start, day)
 }

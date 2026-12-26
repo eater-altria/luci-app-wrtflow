@@ -183,6 +183,7 @@ type History struct {
 	latestTiming                       sampleTiming
 	durable                            *atomic.Int64
 	pending, uncertain                 *atomic.Int64
+	shardEnd, replayEnd                *atomic.Int64
 	reserve                            []Frame
 	live                               bool
 	tiers                              [][]Frame
@@ -207,7 +208,7 @@ func newHistory(days int) *History {
 	for n < len(steps) && int64(days)*day > ages[n-1] {
 		n++
 	}
-	return &History{durable: new(atomic.Int64), pending: new(atomic.Int64), uncertain: new(atomic.Int64), tiers: make([][]Frame, n), retention: int64(days) * day, entities: make(map[string]Entity), peaks: make(map[int64][]peakRate), readingLimit: readingBudget(maxReadings), frameLimit: maxFrames}
+	return &History{shardEnd: new(atomic.Int64), replayEnd: new(atomic.Int64), durable: new(atomic.Int64), pending: new(atomic.Int64), uncertain: new(atomic.Int64), tiers: make([][]Frame, n), retention: int64(days) * day, entities: make(map[string]Entity), peaks: make(map[int64][]peakRate), readingLimit: readingBudget(maxReadings), frameLimit: maxFrames}
 }
 
 // The live history and its frozen writer share atomic commit boundaries.
@@ -295,11 +296,17 @@ func (h *History) insert(t int, f Frame, p []peakRate) {
 // Read the pending and uncertain fences before the durable watermark:
 // the writer publishes a replacement before releasing either fence.
 func (h *History) protected(t int64) bool {
-	if t == h.pending.Load() || t == h.uncertain.Load() {
+	if t == h.pending.Load() || t == h.uncertain.Load() || t == h.replayEnd.Load() {
 		return true
 	}
 	durable := h.durable.Load()
-	return t == durable || h.live && t > durable && t%hour == 0
+	if t == durable {
+		return true
+	}
+	if !h.live || t < durable {
+		return false
+	}
+	return t%hour == 0 || t%shardWidth == 0 && t/hour*hour+hour == h.shardEnd.Load()
 }
 
 func (h *History) promote(t int) {
@@ -361,7 +368,7 @@ func (h *History) trim(now int64) {
 			}
 			f, p := h.pop(0)
 			if held && h.live && f.End > h.durable.Load() && len(f.Values) <= maxEntities+1 {
-				if len(h.reserve) >= 8 {
+				if len(h.reserve) >= int(hour/shardWidth) {
 					h.dropReserve()
 				}
 				h.reserve = append(h.reserve, f)
