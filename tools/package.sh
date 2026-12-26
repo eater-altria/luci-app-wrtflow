@@ -35,6 +35,14 @@ test -s "$root/etc/config/wrtflow"
 test -x "$root/etc/init.d/wrtflow"
 test -z "$(find "$root" ! -type d ! -type f -print)"
 mkdir -p dist
+out=dist
+if [ -n "${PACKAGE_TEST_OUT:-}" ]; then
+  # Keep both verification passes separate from old artifacts in dist/.
+  printf '%s\n' "$PACKAGE_TEST_OUT" | grep -Eq '^dist/\.pair\.[A-Za-z0-9]{8}/(one|two)$' || exit 2
+  test "${#PACKAGE_TEST_OUT}" -eq 23 || exit 2
+  test -d "$PACKAGE_TEST_OUT" && test ! -L "$PACKAGE_TEST_OUT" && test ! -L "${PACKAGE_TEST_OUT%/*}" || exit 2
+  out=$PACKAGE_TEST_OUT
+fi
 tmp=$(mktemp -d dist/.package.XXXXXXXX)
 trap 'rm -rf "$tmp"' EXIT
 trap 'exit 1' HUP INT TERM
@@ -53,5 +61,5 @@ if [ "$format" != ipk ]; then
   fi
 fi
 for file in "$tmp"/*.apk "$tmp"/*.ipk; do
-  if [ -s "$file" ]; then mv -f "$file" dist/; fi
+  if [ -s "$file" ]; then mv -f "$file" "$out/"; fi
 done
