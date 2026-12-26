@@ -19,7 +19,7 @@ async function open(
   route = 'overview',
   scheme = 'light',
   width = 1440,
-  { clock = now, events, recent } = {}
+  { clock = now, events, recent, history, status = { relays: ['private-backend'] } } = {}
 ) {
   const context = await browser.newContext({
     viewport: { width, height: 720 },
@@ -41,7 +41,8 @@ async function open(
     const u = new URL(r.request().url())
     if (u.origin !== 'http://localhost') return r.abort()
     if (u.pathname === '/') return r.fulfill({ contentType: 'text/html', body: html })
-    if (u.pathname === '/data') return r.fulfill({ json: { ...fixture(u.searchParams, clock), events } })
+    if (u.pathname === '/data')
+      return r.fulfill({ json: { ...fixture(u.searchParams, clock), ...history, events } })
     if (u.pathname === '/session') return r.fulfill({ json: { version: 1, data: { writable: false } } })
     if (u.pathname === '/api') {
       const { method } = JSON.parse(new URLSearchParams(r.request().postData()).get('request'))
@@ -50,7 +51,7 @@ async function open(
         return r.fulfill({
           json: {
             version: 1,
-            data: { interval: 7, saveMinutes: 19, status: { relays: ['private-backend'] } }
+            data: { interval: 7, saveMinutes: 19, status }
           }
         })
       if (method === 'traffic.services') {
@@ -500,3 +501,26 @@ for (const scheme of ['light', 'dark'])
       await showHelp(privacy)
     }
   })
+
+for (const scheme of ['light', 'dark'])
+  for (const [name, status, rule, skipped] of [
+    ['only skipped', { ignoredRelays: 1 }, null, 1],
+    ['only matched', { relays: ['new-backend'] }, 'new-backend', 0],
+    ['empty snapshot', {}, null, 0],
+    ['no status', null, 'old-backend', 3]
+  ])
+    test('relay snapshot ' + name + ' in ' + scheme, async (t) => {
+      const history = { relays: ['old-backend'], ignoredRelays: 3 }
+      const { p } = await open(t, 'devices', scheme, 320, { history, status })
+      await p.click('#pause')
+      await p.click('.mobile-info')
+      await p.waitForFunction(() => document.querySelector('#help').innerText.includes('采样间隔 7 秒'))
+      const text = await p.innerText('#help')
+      assert.deepEqual(text.match(/(?:old|new)-backend/g) ?? [], rule ? [rule] : [])
+      assert.deepEqual(text.match(/\d+ 条规则未生效/g) ?? [], skipped ? [skipped + ' 条规则未生效'] : [])
+      assert.equal(
+        await p.locator('#help a').getAttribute('href'),
+        '/cgi-bin/luci/admin/status/wrtflow/settings'
+      )
+      assert.ok(await p.locator('#about').evaluate((d) => d.scrollWidth <= d.clientWidth))
+    })

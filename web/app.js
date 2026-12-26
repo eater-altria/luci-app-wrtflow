@@ -977,15 +977,17 @@ $('about').addEventListener('close', () => {
 
 function setHelp(info) {
   const base = data || {}
-  const status = info?.status || {}
+  // Go omits empty relay lists and zero counts. Keep both on the same snapshot.
+  const current = info?.status
+  const status = current && typeof current === 'object' && !Array.isArray(current) ? current : base
   helpSnapshot = {
     first: base.first,
     saved: base.saved,
     diskBytes: base.diskBytes,
     diskLimit: base.diskLimit,
     days: status.days ?? base.days,
-    relays: s.privacy ? [] : (status.relays ?? base.relays),
-    ignoredRelays: status.ignoredRelays ?? base.ignoredRelays,
+    relays: s.privacy ? [] : (status.relays ?? []),
+    ignoredRelays: s.privacy ? 0 : (status.ignoredRelays ?? 0),
     interval: info?.interval,
     saveMinutes: info?.saveMinutes,
     private: s.privacy
