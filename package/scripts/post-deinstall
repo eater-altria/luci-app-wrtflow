@@ -1,0 +1,5 @@
+#!/bin/sh
+[ -z "$IPKG_INSTROOT" ] || exit 0
+[ "$PKG_UPGRADE" != 1 ] && [ "$1" != upgrade ] || exit 0
+rm -f /tmp/luci-indexcache
+if [ -x /etc/init.d/rpcd ]; then /etc/init.d/rpcd reload || true; fi

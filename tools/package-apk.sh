@@ -15,6 +15,7 @@ find "$root" -exec touch -d "@$SOURCE_DATE_EPOCH" {} +
   --script pre-upgrade:package/scripts/pre-upgrade \
   --script post-upgrade:package/scripts/post-upgrade \
   --script pre-deinstall:package/scripts/pre-deinstall \
+  --script post-deinstall:package/scripts/post-deinstall \
   --files "$root" --output "$output"
 "$tool" --no-network --allow-untrusted verify "$output"
 mkdir "$output.check"

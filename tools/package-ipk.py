@@ -57,6 +57,7 @@ Description: Home network observability for LuCI
         'conffiles': (0o644, b'/etc/config/wrtflow\n'),
         'postinst': (0o755, hook('post-upgrade', 'post-install')),
         'prerm': (0o755, hook('pre-upgrade', 'pre-deinstall')),
+        'postrm': (0o755, Path('package/scripts/post-deinstall').read_bytes()),
     }
     Path(output).write_bytes(archive({
         'debian-binary': (0o644, b'2.0\n'),
