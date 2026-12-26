@@ -69,7 +69,8 @@ func (r *Runtime) dashboard(ctx context.Context, q Query) (Result, error) {
 		return Result{}, err
 	}
 	h := *history
-	clients := r.Devices()
+	now := r.now().Unix()
+	clients, future, _ := r.deviceStatus(now)
 	idx := dashboardIndex{owner: map[string]string{}, first: map[string]int64{}, physical: history.entities}
 	h.entities = maps.Clone(h.entities)
 	for _, d := range clients {
@@ -82,7 +83,7 @@ func (r *Runtime) dashboard(ctx context.Context, q Query) (Result, error) {
 		if d.Name != "" {
 			e.Name = d.Name
 		}
-		e.Present = d.State == "online"
+		e.Present = !future && d.State == "online"
 		e.Seen = max(e.Seen, d.Last)
 		idx.first[key] = d.First
 		for _, member := range d.Members {
@@ -98,7 +99,26 @@ func (r *Runtime) dashboard(ctx context.Context, q Query) (Result, error) {
 		}
 		h.entities[key] = e
 	}
-	return h.queryContext(ctx, q, st, r.now().Unix(), &idx)
+	result, err := h.queryContext(ctx, q, st, now, &idx)
+	// Filter only the output. Physical timestamps remain evidence for
+	// historical slices, even when the local clock has moved backwards.
+	for i := range result.Rows {
+		row := &result.Rows[i]
+		if row.Role != "device" {
+			continue
+		}
+		if row.Seen > now {
+			row.Seen = 0
+			row.Present = false
+		}
+		if row.First > now {
+			row.First = 0
+		}
+		if future {
+			row.Present = false
+		}
+	}
+	return result, err
 }
 
 // Only a physical First strictly inside the frame narrows its byte domain.

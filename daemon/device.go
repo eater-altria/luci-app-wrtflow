@@ -429,7 +429,7 @@ func (b *deviceBook) publish(r *Runtime) {
 	for _, v := range b.views(now, false) {
 		out = append(out, v.DeviceInfo)
 	}
-	r.SetDevices(out)
+	r.setDevicesAt(out, b.prev)
 }
 func sameDeviceProfile(a, b deviceProfile) bool {
 	return a.Name == b.Name && a.Group == b.Group && a.Note == b.Note && a.Kind == b.Kind && a.Icon == b.Icon && a.Pinned == b.Pinned && a.Archived == b.Archived && slices.Equal(a.Tags, b.Tags)

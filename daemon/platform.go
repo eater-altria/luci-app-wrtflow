@@ -119,6 +119,7 @@ type Runtime struct {
 	readView   func(context.Context) (*History, Status, error)
 	latest     Sample
 	devices    []DeviceInfo
+	devicesAt  int64
 	signals    map[string]map[string]float64
 	events     []Event
 	seq        uint64
@@ -228,18 +229,29 @@ func (r *Runtime) Bandwidth() (downMbps, upMbps float64) {
 	defer r.mu.RUnlock()
 	return r.bandwidth[0], r.bandwidth[1]
 }
-func (r *Runtime) SetDevices(v []DeviceInfo) {
+func (r *Runtime) SetDevices(v []DeviceInfo) { r.setDevicesAt(v, 0) }
+
+func (r *Runtime) setDevicesAt(v []DeviceInfo, at int64) {
 	next := append([]DeviceInfo(nil), v...)
 	for i := range next {
 		next[i].Members = append([]string(nil), v[i].Members...)
 	}
 	r.mu.Lock()
-	r.devices = next
+	r.devices, r.devicesAt = next, at
 	r.mu.Unlock()
 }
 
 // Devices returns an immutable snapshot. Callers sort a copy, never this slice.
 func (r *Runtime) Devices() []DeviceInfo { r.mu.RLock(); defer r.mu.RUnlock(); return r.devices }
+
+// The latest sample and device publication advance in separate steps.
+// Read both timestamps under one lock, sharing the immutable catalog.
+func (r *Runtime) deviceStatus(now int64) (devices []DeviceInfo, future, valid bool) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.devices, now < r.devicesAt || now < r.latest.End, r.latest.Valid
+}
+
 func (r *Runtime) SetSignals(source string, values map[string]float64) {
 	next := make(map[string]float64, len(values))
 	for k, v := range values {

@@ -95,6 +95,49 @@ test('device edits in two browser sessions against the Go preview', async (t) =>
         assert.equal(await b.inputValue(note), '')
       }
     )
+  await t.test('clearing a submitted note survives a rejected write and a later poll', async () => {
+    await Promise.all(pages.map((p) => open(p, 5)))
+    const note = '[name=note]'
+    await a.fill(note, 'draft A')
+    let release, arrived
+    const gate = new Promise((resolve) => {
+      release = resolve
+    })
+    const ready = new Promise((resolve) => {
+      arrived = resolve
+    })
+    await a.route(
+      '**/manage',
+      async (route) => {
+        arrived()
+        await gate
+        await route.continue()
+      },
+      { times: 1 }
+    )
+    const first = submit(a)
+    try {
+      await ready
+      await a.fill(note, '')
+      await b.fill(note, 'saved B')
+      assert.ok((await submit(b)).data)
+    } finally {
+      release()
+    }
+    assert.equal((await first).error, 'device_changed')
+    await poll(a)
+    assert.equal(await a.inputValue(note), '')
+    assert.match(await a.innerText('.dv-conflict'), /saved B/)
+    assert.ok(await a.isDisabled('.dv-edit form button'))
+    await poll(a)
+    assert.equal(await a.inputValue(note), '')
+    a.once('dialog', (d) => d.accept())
+    const applied = a.waitForResponse('**/manage')
+    await a.click('[data-overwrite]')
+    assert.ok((await (await applied).json()).data)
+    await open(b, 5)
+    assert.equal(await b.inputValue(note), '')
+  })
   await t.test('a dirty field survives refresh without overriding a saved change', async () => {
     await Promise.all(pages.map((p) => open(p, 1)))
     await a.fill('[name=note]', 'draft A')

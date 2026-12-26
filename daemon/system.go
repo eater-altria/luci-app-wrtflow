@@ -236,9 +236,9 @@ func (sys *systemService) read(ctx context.Context, r *Runtime, op string, raw j
 		if err != nil {
 			return nil, err
 		}
-		devices := r.Devices()
+		devices, future, valid := r.deviceStatus(now.Unix())
 		var online *int
-		if r.Latest().Valid && len(devices) > 0 {
+		if valid && !future && len(devices) > 0 {
 			n := 0
 			for _, d := range devices {
 				if d.State == "online" && !d.Archived {
