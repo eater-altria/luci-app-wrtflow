@@ -300,14 +300,34 @@ func (d *diskWorker) checkSource(dir string) error {
 	return d.guards[dir].check()
 }
 
-// Bind a confirmation to the actual volume, directory, file and revision.
-// This is an identity check, not an authorization token or an integrity seal.
+// WFB1 ends with the content digest. Binding it to the inode prevents
+// accepting an in-place replacement with an identical size and timestamp.
+// Inventory reads at most 32 bytes per file. Restore checks the whole copy.
 func backupRef(dir string, fi os.FileInfo) string {
+	return sourceRef(dir, fi, filepath.Join(dir, fi.Name()), true)
+}
+
+func sourceRef(dir string, fi os.FileInfo, path string, original bool) string {
 	stat, ok := fi.Sys().(*syscall.Stat_t)
 	if !ok {
 		return ""
 	}
-	sum := sha256.Sum256([]byte(fmt.Sprintf("%s\x00%s\x00%d:%d:%d:%d", dir, fi.Name(), stat.Dev, stat.Ino, fi.Size(), fi.ModTime().UnixNano())))
+	f, err := regular(path)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil || !st.Mode().IsRegular() || fi.Size() != st.Size() ||
+		(original && (!os.SameFile(fi, st) || !fi.ModTime().Equal(st.ModTime()))) {
+		return ""
+	}
+	var digest [sha256.Size]byte
+	n := min(fi.Size(), int64(len(digest)))
+	if _, err := f.ReadAt(digest[:n], fi.Size()-n); err != nil {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(fmt.Sprintf("%s\x00%s\x00%d:%d:%d:%d:%x", dir, fi.Name(), stat.Dev, stat.Ino, fi.Size(), fi.ModTime().UnixNano(), digest)))
 	return hex.EncodeToString(sum[:16])
 }
 
@@ -622,7 +642,7 @@ func (d *diskWorker) execute(j diskJob) error {
 		if e != nil {
 			return e
 		}
-		next, e := d.store.restore(file, now)
+		next, e := d.store.restoreReference(file, now, j.ref)
 		if e != nil {
 			if _, pending := os.Lstat(filepath.Join(d.store.dir, journal)); pending == nil {
 				d.interrupted = &j.cutoff

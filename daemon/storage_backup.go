@@ -250,6 +250,10 @@ func (s *Store) unpack(path, dir string, now int64) error {
 }
 
 func (s *Store) restore(path string, now int64) (*History, error) {
+	return s.restoreReference(path, now, "")
+}
+
+func (s *Store) restoreReference(path string, now int64, ref string) (*History, error) {
 	dir := filepath.Dir(path)
 	if filepath.Clean(path) != path || !backupName.MatchString(filepath.Base(path)) || dir != s.dir && !validStorage(dir) {
 		return nil, invalidBackup
@@ -288,6 +292,11 @@ func (s *Store) restore(path string, now int64) (*History, error) {
 	defer os.Remove(out.Name())
 	if err = copyDurable(path, out, s.limit+s.limit/4096*20+40); err != nil {
 		return nil, err
+	}
+	// Check the private copy, closing the gap between confirmation and
+	// opening a source on removable or shared storage.
+	if ref != "" && ref != sourceRef(dir, src, out.Name(), false) {
+		return nil, errors.New("backup_changed")
 	}
 	stage, err := os.MkdirTemp(s.dir, ".stage-")
 	if err != nil {
