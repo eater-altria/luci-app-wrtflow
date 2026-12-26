@@ -1,0 +1,278 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+	"unicode/utf8"
+)
+
+var errMethod = errors.New("unknown_method")
+var errInvalid = errors.New("invalid_arguments")
+
+// Strict decoding is shared by settings and API methods. No silent trailing objects.
+func decodeArgs(data json.RawMessage, out any) error {
+	data = bytes.TrimSpace(data)
+	if len(data) == 0 || data[0] != '{' || !utf8.Valid(data) {
+		return errInvalid
+	}
+	d := json.NewDecoder(bytes.NewReader(data))
+	d.DisallowUnknownFields()
+	if d.Decode(out) != nil || d.Decode(new(any)) != io.EOF {
+		return errInvalid
+	}
+	return nil
+}
+
+type WANState struct {
+	Name     string `json:"name"`
+	Device   string `json:"device"`
+	Index    string `json:"index"`
+	Up       bool   `json:"up"`
+	Known    bool   `json:"known"`
+	IPv4     string `json:"ipv4,omitempty"`
+	IPv6     string `json:"ipv6,omitempty"`
+	Protocol string `json:"protocol,omitempty"`
+	Uptime   int64  `json:"uptime,omitempty"`
+}
+
+type Telemetry struct {
+	WANs            []WANState `json:"wans"`
+	LANs            []string   `json:"lans"`
+	SoftwareOffload bool       `json:"softwareOffload"`
+	IPv6            bool       `json:"ipv6"`
+	Rules           bool       `json:"rules"`
+	Partial         bool       `json:"partial"`
+	Issues          []Issue    `json:"issues,omitempty"`
+}
+
+type Issue struct {
+	Level   string `json:"level"`
+	Code    string `json:"code"`
+	Message string `json:"message"`
+	Advice  string `json:"advice"`
+}
+
+// Sample is immutable after publication. Seconds uses the monotonic clock.
+type Sample struct {
+	Observation
+	Telemetry
+	Seconds float64
+	Valid   bool
+}
+
+type DeviceInfo struct {
+	Key      string   `json:"key"`
+	Name     string   `json:"name"`
+	Group    string   `json:"group"`
+	State    string   `json:"state"` // online, offline, unknown
+	Members  []string `json:"members"`
+	First    int64    `json:"first"`
+	Last     int64    `json:"last"`
+	Archived bool     `json:"archived"`
+}
+
+type Event struct {
+	ID      uint64 `json:"id"`
+	At      int64  `json:"at"`
+	Kind    string `json:"kind"`
+	Key     string `json:"key"`
+	Message string `json:"message"`
+	Level   string `json:"level"`
+}
+
+type Operation func(context.Context, *Runtime, string, json.RawMessage) (any, error)
+type Module struct {
+	Validate func(json.RawMessage) (any, error)
+	Apply    func(*Runtime, any)
+	Read     Operation
+	Write    Operation
+	Sample   func(*Runtime, Sample)
+	Event    func(*Runtime, Event)
+	Run      func(context.Context, *Runtime)
+	Snapshot func() any
+	Restore  func(json.RawMessage) error
+}
+
+var factories = map[string]func() Module{}
+
+func register(name string, factory func() Module) {
+	if _, exists := factories[name]; exists {
+		panic("duplicate wrtflow module: " + name)
+	}
+	factories[name] = factory
+}
+
+type Runtime struct {
+	mu        sync.RWMutex
+	history   func() *History
+	status    func() Status
+	latest    Sample
+	devices   []DeviceInfo
+	signals   map[string]map[string]float64
+	events    []Event
+	seq       uint64
+	notices   chan Event
+	changed   chan struct{}
+	modules   map[string]Module
+	order     []string
+	bandwidth [2]float64
+	now       func() time.Time
+}
+
+// A runtime belongs to a single process or isolated test. Registration runs at init only.
+func newRuntime(history func() *History, status func() Status) *Runtime {
+	r := &Runtime{
+		history: history, status: status, modules: map[string]Module{},
+		signals: map[string]map[string]float64{}, notices: make(chan Event, 128), changed: make(chan struct{}), now: time.Now,
+	}
+	for key, factory := range factories {
+		r.modules[key] = factory()
+		r.order = append(r.order, key)
+	}
+	priority := map[string]int{"devices": -4, "quality": -3, "alerts": -2, "integrations": -1}
+	sort.Slice(r.order, func(i, j int) bool {
+		a, b := r.order[i], r.order[j]
+		if priority[a] != priority[b] {
+			return priority[a] < priority[b]
+		}
+		return a < b
+	})
+	return r
+}
+
+func (r *Runtime) History() *History { return r.history() }
+func (r *Runtime) Status() Status    { return r.status() }
+func (r *Runtime) Latest() Sample    { r.mu.RLock(); defer r.mu.RUnlock(); return r.latest }
+func (r *Runtime) Bandwidth() (downMbps, upMbps float64) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.bandwidth[0], r.bandwidth[1]
+}
+func (r *Runtime) SetDevices(v []DeviceInfo) {
+	next := append([]DeviceInfo(nil), v...)
+	for i := range next {
+		next[i].Members = append([]string(nil), v[i].Members...)
+	}
+	r.mu.Lock()
+	r.devices = next
+	r.mu.Unlock()
+}
+
+// Devices returns an immutable snapshot. Callers sort a copy, never this slice.
+func (r *Runtime) Devices() []DeviceInfo { r.mu.RLock(); defer r.mu.RUnlock(); return r.devices }
+func (r *Runtime) SetSignals(source string, values map[string]float64) {
+	next := make(map[string]float64, len(values))
+	for k, v := range values {
+		next[k] = v
+	}
+	r.mu.Lock()
+	r.signals[source] = next
+	r.mu.Unlock()
+}
+func (r *Runtime) Signals() map[string]float64 {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	out := make(map[string]float64)
+	for source, values := range r.signals {
+		for k, v := range values {
+			out[source+"."+k] = v
+		}
+	}
+	return out
+}
+func (r *Runtime) Events() []Event {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return append([]Event(nil), r.events...)
+}
+
+func (r *Runtime) Emit(kind, key, message, level string) {
+	if level != "critical" && level != "warning" {
+		level = "info"
+	}
+	r.mu.Lock()
+	r.seq++
+	e := Event{r.seq, r.now().Unix(), cleanName(kind), cleanName(key), cleanName(message), level}
+	if len(r.events) >= 256 {
+		copy(r.events, r.events[1:])
+		r.events = r.events[:255]
+	}
+	r.events = append(r.events, e)
+	close(r.changed)
+	r.changed = make(chan struct{})
+	select {
+	case r.notices <- e:
+	default:
+	}
+	r.mu.Unlock()
+}
+
+func (r *Runtime) observe(s Sample) {
+	r.mu.Lock()
+	r.latest = s
+	r.mu.Unlock()
+	for _, k := range r.order {
+		if onSample := r.modules[k].Sample; onSample != nil {
+			onSample(r, s)
+		}
+	}
+}
+
+func (r *Runtime) run(ctx context.Context) *sync.WaitGroup {
+	var wg sync.WaitGroup
+	for _, k := range r.order {
+		if fn := r.modules[k].Run; fn != nil {
+			wg.Add(1)
+			go func() { defer wg.Done(); fn(ctx, r) }()
+		}
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case e := <-r.notices:
+				for _, k := range r.order {
+					if fn := r.modules[k].Event; fn != nil {
+						fn(r, e)
+					}
+				}
+			}
+		}
+	}()
+	return &wg
+}
+
+// Read allows a module to consume another module's documented read API.
+func (r *Runtime) Read(ctx context.Context, method string, args, out any) error {
+	name, op, ok := strings.Cut(method, ".")
+	handler := r.modules[name].Read
+	if !ok || handler == nil {
+		return errMethod
+	}
+	if args == nil {
+		args = struct{}{}
+	}
+	input, err := json.Marshal(args)
+	if err != nil {
+		return errInvalid
+	}
+	value, err := handler(ctx, r, op, input)
+	if err != nil {
+		return err
+	}
+	encoded, err := json.Marshal(value)
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(encoded, out)
+}
