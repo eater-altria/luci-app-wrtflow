@@ -91,7 +91,9 @@ func (counts *serviceCounts) redirectProtocols(raw json.RawMessage) ([]string, b
 		if items == "" {
 			return nil, false
 		}
-		// Bound reuse for alternating escaped spellings of TCP and UDP.
+		// Replace entries in insertion order so a full cache admits new spellings.
+		var keys [8]string
+		next := 0
 		escapes := map[string]string{}
 		for items != "" {
 			if items[0] != '"' {
@@ -113,12 +115,15 @@ func (counts *serviceCounts) redirectProtocols(raw json.RawMessage) ([]string, b
 			if escaped {
 				decoded, ok := escapes[token]
 				if !ok {
-					if json.Unmarshal([]byte(items[:end+1]), &decoded) != nil {
+					var value string
+					if json.Unmarshal([]byte(items[:end+1]), &value) != nil {
 						return nil, false
 					}
-					if len(escapes) < 8 {
-						escapes[token] = decoded
-					}
+					delete(escapes, keys[next])
+					keys[next] = token
+					next = (next + 1) % len(keys)
+					escapes[token] = value
+					decoded = value
 				}
 				token = decoded
 			}

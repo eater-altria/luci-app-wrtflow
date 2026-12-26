@@ -242,3 +242,50 @@ func TestTrafficB10ProtocolEscapes(t *testing.T) {
 		}
 	}
 }
+
+func trafficB11Input(full bool, tail string) []byte {
+	items := strings.Repeat(`"t\u0063p",`, 180000)
+	if full {
+		items = `"\u0074cp","t\u0063p","tc\u0070","\u0074\u0063p","t\u0063\u0070","\u0074c\u0070","tcp\t","tcp\r",` + strings.Repeat(`"tcp\n",`, 250000)
+	}
+	return []byte(`{"values":{"a":{"dest_ip":"192.168.3.10","src_dport":"443","proto":[` + items + tail + `]}}}`)
+}
+
+func TestTrafficB11EscapedBudget(t *testing.T) {
+	for _, full := range []bool{false, true} {
+		data := trafficB11Input(full, "false")
+		if len(data) > 2<<20 {
+			t.Fatal(len(data))
+		}
+		allocs := testing.AllocsPerRun(2, func() {
+			var c serviceCounts
+			list, err := c.discover(data)
+			if err != nil || len(list) != 0 || c != (serviceCounts{invalid: 1}) {
+				t.Fatal(list, c, err)
+			}
+		})
+		if allocs > 200 {
+			t.Errorf("full=%t: %.0f allocations", full, allocs)
+		}
+	}
+	var c serviceCounts
+	list, err := c.discover(trafficB11Input(true, `"udp"`))
+	if err != nil || len(list) != 2 || list[0].Proto != "tcp" || list[1].Proto != "udp" || c != (serviceCounts{duplicate: 250007}) {
+		t.Fatal(list, c, err)
+	}
+}
+
+func BenchmarkTrafficB11Escaped(b *testing.B) {
+	for _, full := range []bool{false, true} {
+		data := trafficB11Input(full, "false")
+		b.Run(fmt.Sprintf("full=%t", full), func(b *testing.B) {
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				var c serviceCounts
+				if _, err := c.discover(data); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
