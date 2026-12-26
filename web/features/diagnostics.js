@@ -167,7 +167,7 @@ function editor(c) {
   return `<details><summary>计量范围</summary><form><fieldset><p>名称和网段用空格分隔。外网、内网各限 8 个，留空沿用启动设置。网段排除不改变网卡原始字节。</p>
  ${fields.map(([k, label, hint]) => `<label>${label}<input name="${k}" placeholder="${hint}" maxlength="1600" value="${esc((c[k] || []).join(' '))}"></label>`).join('')}
  <label>附加本地网段，每行填写逻辑名称和网段<textarea name="local" rows="3" maxlength="3000" placeholder="guest 192.168.30.0/24">${esc(local)}</textarea></label>
- <label>已知计数器，每行填写实际接口名、位宽、单向上限（Mbps）<textarea name="counters" rows="2" maxlength="1200" placeholder="eth0 32 1000">${esc(counters)}</textarea></label><p>只在确认位宽为 32 或 64 时填写。未知、增量超限或可能多次回绕的区间会留空。</p>
+ <label>已知计数器，每行填写实际接口名、位宽、单向上限（Mbps）<textarea name="counters" rows="2" maxlength="1200" placeholder="eth0 32 1000">${esc(counters)}</textarea></label><p>只在确认位宽为 32 或 64 时填写。位宽未知时，正常正向增量按单向上限 1,000,000 Mbps 计量，计数器回退时不推断回绕。增量超限或可能多次回绕的区间留空。</p>
  <label class="wf-diag-check"><input type="checkbox" name="lanTotal" ${c.lanTotal ? 'checked' : ''}>统计可观测的局域网互传</label>
  <p>仅记录经过路由器转发的本地连接，原向为下载、回复为上传。排除 DNAT，桥内直通流量不可见。</p>
  <button type="submit">保存范围</button></fieldset><output role="status"></output></form></details>`

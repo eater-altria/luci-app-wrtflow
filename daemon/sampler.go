@@ -195,6 +195,7 @@ type Sampler struct {
 	offload, software, unknownDefaults bool
 	lastWAN                            string
 	linksAt                            time.Time
+	linkLimits                         map[string]counterLimit
 }
 
 type Observation struct {
@@ -458,13 +459,21 @@ func (s *Sampler) interfaces(o *Observation, lans, wans []Network, links map[str
 	for _, n := range wan {
 		signature += n + "#" + links[n].Index + ";"
 	}
+	// Applied configurations are immutable. Keep the width associated
+	// with each previous reading, independently of the latest config.
+	previous := s.linkLimits
+	s.linkLimits = nil
+	if s.config != nil {
+		s.linkLimits = s.config.Counters
+	}
 	for name, l := range links {
 		old := s.links[name]
-		var limit counterLimit
-		if s.config != nil {
-			limit = s.config.Counters[name]
+		limit := s.linkLimits[name]
+		var delta Bytes
+		ok := previous[name].Bits == limit.Bits
+		if ok {
+			delta, ok = measuredLink(old, l, limit, elapsed)
 		}
-		delta, ok := measuredLink(old, l, limit, elapsed)
 		if old.Index != "" && !ok {
 			o.issue("counter_reset", "接口重建、计数器重置或增量超限", "受影响接口本段留空，下一轮重新计算。")
 			ok = false
@@ -787,7 +796,8 @@ func (h *History) discoveryVictims(o Observation) []string {
 // the sampler's slices or entity map. An incomplete device set has no aggregate coverage.
 func (h *History) recordTraffic(o Observation) (Observation, bool) {
 	o.Telemetry.Issues = slices.Clone(o.Telemetry.Issues)
-	if o.Start < h.last() || o.Start >= o.End || o.End-o.Start > sampleSeconds*3 {
+	if o.Start < h.last() || o.Start >= o.End || !validSampleSpan(o.End-o.Start, h.sampleDuration) {
+		h.sampleDuration = 0
 		o.issue("frame_gap", "采样区间异常，本段已留空", "检查系统时间与采样延迟。")
 		return o, false
 	}

@@ -237,7 +237,7 @@ func (b *deviceBook) read(ctx context.Context, r *Runtime, op string, raw json.R
 			return
 		}
 		lo = max(lo, coveredStart)
-		if f.End == h.last() && now >= f.End && now-f.End <= 15 && n <= 15 &&
+		if f.End == h.last() && now >= f.End && now-f.End <= 15 && validSampleSpan(n, latest.Seconds) &&
 			latest.Valid && latest.Clients && latest.Start == f.Start && latest.End == f.End &&
 			latest.Seconds > 0 && !math.IsInf(latest.Seconds, 0) {
 			periods["current"] = &devicePeriod{Bytes: sum, Seconds: f.End - coveredStart, RateSeconds: latest.Seconds}

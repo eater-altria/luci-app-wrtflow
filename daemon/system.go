@@ -281,13 +281,16 @@ func publishSystem(r *Runtime, s Sample, st Status) {
 // Kernel counters are sampled against a monotonic clock. A change in civil
 // time never increases the duration of a measurement or fabricates traffic.
 type clockGuard struct {
-	prev     time.Time
-	settling int
+	prev      time.Time
+	scheduled int
+	settling  int
 }
 
-func (c *clockGuard) check(now time.Time, expected int) (seconds float64, valid, stable, rebase bool) {
-	prev := c.prev
-	c.prev = now
+func (c *clockGuard) check(now time.Time, next int) (seconds float64, valid, stable, rebase bool) {
+	// Validate the elapsed wait against the schedule that created it, even
+	// if a configuration update arrived while the timer was running.
+	prev, expected := c.prev, c.scheduled
+	c.prev, c.scheduled = now, next
 	if now.Year() < 2020 || now.Year() > 2200 {
 		c.settling = 2
 		return
@@ -308,6 +311,6 @@ func (c *clockGuard) elapsed(wall int64, mono float64, interval int) (seconds fl
 		c.settling--
 		return 0, false, c.settling == 0, c.settling == 0
 	}
-	valid = wall > 0 && wall <= 3*sampleSeconds && mono > 0 && mono < float64(2*interval+1)
+	valid = wall > 0 && validSampleSpan(wall, mono) && (wall <= 3*sampleSeconds || interval == 15) && mono > 0 && mono < float64(2*interval+1)
 	return mono, valid, true, false
 }

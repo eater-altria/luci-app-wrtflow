@@ -522,7 +522,7 @@ func (h *History) dropReserve() {
 func (h *History) add(f Frame) bool {
 	duration := h.sampleDuration
 	h.sampleDuration = 0
-	if f.Start < h.last() || f.Start >= f.End || f.End-f.Start > sampleSeconds*3 {
+	if f.Start < h.last() || f.Start >= f.End || !validSampleSpan(f.End-f.Start, duration) {
 		return false
 	}
 	if f.Clients {
@@ -717,13 +717,18 @@ func (h *History) queryContext(ctx context.Context, q Query, status Status, now 
 		}
 		var selected, selectedRecent Bytes
 		var elapsed float64
-		recent := !h.latestFailed && f.End == last && q.To >= last && now >= last && now-last <= sampleSeconds*3 && f.End-f.Start <= sampleSeconds*3
+		recent := !h.latestFailed && f.End == last && q.To >= last && now >= last && now-last <= sampleSeconds*3
 		if recent {
-			elapsed = float64(f.End - f.Start)
 			// A short rollup can end at the live sample's timestamp but
 			// contains more bytes than that sample alone.
 			if t := h.latestTiming; t.start == f.Start && t.end == f.End && t.seconds > 0 {
 				elapsed = t.seconds
+			}
+			recent = validSampleSpan(f.End-f.Start, elapsed)
+		}
+		if recent {
+			if elapsed == 0 {
+				elapsed = float64(f.End - f.Start)
 			}
 			if f.Clients {
 				for key, row := range rows {

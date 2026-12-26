@@ -209,7 +209,8 @@ func (app *service) collect(ctx context.Context, collector *Sampler) {
 			prior, storage = sys, policy
 		}
 		start := time.Now()
-		elapsed, valid, stable, rebase := c.check(start, sys.Interval)
+		nextInterval := sys.Interval
+		elapsed, valid, stable, rebase := c.check(start, nextInterval)
 		if rebase {
 			app.disk.rebase.Store(true)
 		}
@@ -228,7 +229,7 @@ func (app *service) collect(ctx context.Context, collector *Sampler) {
 		app.server.publish(app.r, o, elapsed, valid)
 		// Use monotonic deadlines. Skip over missed intervals without producing
 		// back-to-back tiny samples or retrying failed external tools in a loop.
-		period := time.Duration(sys.Interval) * time.Second
+		period := time.Duration(nextInterval) * time.Second
 		wait := period - time.Since(start)%period
 		timer := time.NewTimer(wait)
 		select {

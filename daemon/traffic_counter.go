@@ -8,10 +8,16 @@ import (
 	"time"
 )
 
-// clockGuard accepts wall intervals through 3*sampleSeconds and a 1.5s
-// difference between monotonic and wall time. Apply the same outer bound
-// to counter reads. The guard still decides whether a frame is admitted.
+// The extra wall second caused by Unix timestamp rounding does not
+// extend the monotonic deadline or the byte allowance.
 const maxCounterElapsed = time.Duration(3*sampleSeconds)*time.Second + 1500*time.Millisecond
+
+// A 15 s timer can cross 16 Unix second boundaries. Require actual
+// monotonic evidence before extending the usual frame admission limit.
+func validSampleSpan(wall int64, mono float64) bool {
+	const limit = 3 * sampleSeconds
+	return wall <= limit || wall == limit+1 && mono >= float64(limit) && mono <= maxCounterElapsed.Seconds()
+}
 
 const maxCounterMbps = 1_000_000
 

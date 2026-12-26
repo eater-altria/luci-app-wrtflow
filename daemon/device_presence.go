@@ -331,7 +331,7 @@ func (b *deviceBook) sample(r *Runtime, s Sample) {
 	// Partial also reports unrelated WAN and service issues. Clients is the
 	// sampler’s coverage flag for device counters.
 	covered := s.Valid && s.Clients
-	if b.prev == 0 || s.Start != b.prev || delta > sampleSeconds*3 || !covered || s.Seconds != 0 && (s.Seconds < float64(delta)-1 || s.Seconds > float64(delta)+1) {
+	if b.prev == 0 || s.Start != b.prev || !validSampleSpan(delta, s.Seconds) || !covered || s.Seconds != 0 && (s.Seconds < float64(delta)-1 || s.Seconds > float64(delta)+1) {
 		delta = 0
 	}
 	b.prev = now
