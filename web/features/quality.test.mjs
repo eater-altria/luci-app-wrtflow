@@ -18,6 +18,81 @@ try {
   await page.setContent('<main></main>')
   for (const path of ['web/style.css', 'web/features/quality.css']) await page.addStyleTag({ path })
   await page.addScriptTag({ content: bundle.outputFiles[0].text })
+  const hostBundle = await build({
+    entryPoints: ['web/host.js'],
+    bundle: true,
+    globalName: 'host',
+    write: false
+  })
+  await page.addScriptTag({ content: hostBundle.outputFiles[0].text })
+  await page.setViewportSize({ width: 320, height: 800 })
+  const dynamic = await page.evaluate(async () => {
+    const root = document.querySelector('main')
+    let writes = 0,
+      reads = 0
+    const api = {
+      writable: true,
+      toast() {},
+      read: async () => ({
+        days: [],
+        probes: [{ id: 'internalId', at: 42 }],
+        issues: ['dns:internalId'],
+        changes: [],
+        speeds: []
+      }),
+      config: async () => {
+        reads++
+        return {
+          speed: { enabled: true },
+          targets: [
+            { id: 'internalId', kind: 'dns', domain: 'office.internal.test', url: '********' },
+            { id: 'b', kind: 'http', url: '********' }
+          ]
+        }
+      },
+      write: async () => writes++,
+      save: async () => writes++
+    }
+    const h = host.featureHost(root, async () => api, console.error)
+    await h.update(quality.mount, { privacy: false })
+    const run = root.querySelector('button'),
+      form = root.querySelector('form')
+    const row = root.querySelectorAll('fieldset')[1].elements
+    row.useProxy.click()
+    const cleared = row.url.value === ''
+    let finish
+    const read = api.read
+    api.read = () =>
+      new Promise((resolve) => {
+        finish = resolve
+      })
+    const slow = h.update(quality.mount, { privacy: false })
+    await new Promise((resolve) => setTimeout(resolve, 10))
+    api.read = read
+    const hide = h.update(quality.mount, { privacy: true })
+    await new Promise((resolve) => setTimeout(resolve, 10))
+    const pendingHidden = !root.querySelector('form,button')
+    finish(await read())
+    await slow
+    await hide
+    run.click()
+    form.dispatchEvent(new Event('submit', { cancelable: true }))
+    const hidden = !root.querySelector('input,button') && !root.innerHTML.includes('internalId')
+    await h.update(quality.mount, { privacy: false })
+    const restored = !!root.querySelector('form') && reads === 2
+    await h.update(quality.mount, { privacy: false, writable: false })
+    const revoked = !root.querySelector('form,button')
+    h.dispose()
+    return { writes, hidden, restored, revoked, cleared, pendingHidden }
+  })
+  assert.deepEqual(dynamic, {
+    writes: 0,
+    hidden: true,
+    restored: true,
+    revoked: true,
+    cleared: true,
+    pendingHidden: true
+  })
   for (const width of [320, 768, 1280])
     for (const colorScheme of ['light', 'dark']) {
       await page.setViewportSize({ width, height: 800 })

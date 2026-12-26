@@ -39,11 +39,15 @@ function report(d, ctx) {
       list(
         d.probes,
         (p) =>
-          `<strong>${esc(p.id)} · ${esc(p.kind)} · ${p.path === 'proxy' ? '代理' : '直接'} · ${p.state ? name(states, p.state) : '确认中'}</strong><p>${date(p.at)} · ${num(p.samples, ' 次')} · 平均 RTT ${ms(p.rtt)} · 抖动 ${ms(p.jitter)} · 丢包 ${num(p.lossPct, '%')}</p><p>最近 DNS ${ms(p.dns)} · 建连 ${ms(p.connect)} · 首字节 ${ms(p.response)}</p>`
+          `<strong>${ctx.privacy ? '目标' : esc(p.id)} · ${esc(p.kind)} · ${p.path === 'proxy' ? '代理' : '直接'} · ${p.state ? name(states, p.state) : '确认中'}</strong><p>${date(p.at)} · ${num(p.samples, ' 次')} · 平均 RTT ${ms(p.rtt)} · 抖动 ${ms(p.jitter)} · 丢包 ${num(p.lossPct, '%')}</p><p>最近 DNS ${ms(p.dns)} · 建连 ${ms(p.connect)} · 首字节 ${ms(p.response)}</p>`
       ) +
         list(d.issues, (s) => {
           const [k, ids] = s.split(':')
-          return name(issues, k) + ' · ' + (ids === 'telemetry' ? 'WAN 接口状态' : esc(ids))
+          return (
+            name(issues, k) +
+            ' · ' +
+            (ids === 'telemetry' ? 'WAN 接口状态' : ctx.privacy ? '目标已隐藏' : esc(ids))
+          )
         }) +
         '<p>诊断仅供排查。丢包按失败次数估算，权限、目标服务及透明代理都可能影响结果。直接路径未显式设置代理，不能保证绕过透明代理。代理失败也可能来自目标。</p>'
     ) +
@@ -60,7 +64,7 @@ function report(d, ctx) {
       list(
         d.changes,
         (x) =>
-          `${date(x.at)} · ${esc(x.name)} · ${name(kinds, x.kind)} ${ctx.privacy && x.address ? '••••' : esc(x.address)}`
+          `${date(x.at)} · ${ctx.privacy ? 'WAN' : esc(x.name)} · ${name(kinds, x.kind)} ${ctx.privacy && x.address ? '••••' : esc(x.address)}`
       ) + '<p>显示接口分配地址，经过 NAT 时可能与公网出口不同。</p>'
     )
   )
@@ -110,7 +114,15 @@ function editor(form, c) {
         dns: 'DNS 服务器（IP:端口）'
       }[k]
     }
-    f.useProxy.onchange = sync
+    function pathChanged() {
+      if (f.url.value === '********') {
+        f.url.value = ''
+        f.url.placeholder = '代理路径已变更，请重新填写目标地址'
+      }
+      sync()
+    }
+    f.useProxy.onchange = pathChanged
+    f.proxy.oninput = pathChanged
     f.kind.onchange = () => {
       f.url.value = ''
       sync()
@@ -140,6 +152,7 @@ function payload(form) {
       id: x.id.value,
       kind: x.kind.value,
       url: x.url.value.trim(),
+      ...(x.kind.value === 'http' && x.url.value.trim() !== '********' ? { secret: x.url.value.trim() } : {}),
       domain: x.domain.disabled ? '' : x.domain.value.trim(),
       proxy: { url: x.proxy.disabled ? '' : x.proxy.value.trim() }
     }
@@ -168,79 +181,106 @@ function payload(form) {
 }
 export async function mount(root, ctx) {
   root.innerHTML =
-    '<div class="wq"><div role="status">正在读取网络质量…</div><div class="wq-report"></div>' +
-    (ctx.writable && !ctx.privacy
-      ? '<button type="button" disabled>立即测速</button><form hidden></form>'
-      : '') +
-    '</div>'
+    '<div class="wq"><div role="status">正在读取网络质量…</div><div class="wq-report"></div><div class="wq-admin"></div></div>'
   const output = root.querySelector('.wq-report'),
     status = root.querySelector('[role=status]'),
-    run = root.querySelector('button'),
-    form = root.querySelector('form')
-  let allowed = false,
-    busy = false,
-    seq = 0
-  async function refresh() {
-    const n = ++seq
+    admin = root.querySelector('.wq-admin')
+  let mode,
+    revision = 0,
+    seq = 0,
+    running = true,
+    updateButton = () => {}
+  const access = () => (ctx.privacy ? 'private' : ctx.writable ? 'write' : 'read')
+  async function configure(ticket) {
+    const valid = () => !ctx.signal.aborted && ticket === revision && access() === 'write'
+    let c
     try {
-      const d = await ctx.read('quality.summary', { from: ctx.from, to: ctx.to, zone: ctx.zone })
-      if (ctx.signal.aborted || n !== seq) return
-      output.innerHTML = report(d, ctx)
-      status.textContent = ''
-      if (run) run.disabled = busy || !allowed || d.running
+      c = await ctx.config('quality')
     } catch {
-      if (n === seq) {
-        status.textContent = '读取失败，请刷新重试'
-        output.replaceChildren()
+      if (valid()) {
+        admin.textContent = '读取质量设置失败，请刷新重试'
+        mode = undefined
       }
+      return
     }
-  }
-  ctx.refresh(refresh)
-  const initial = refresh()
-  if (form) {
-    const render = (c) => {
-      editor(form, c)
-      form.hidden = false
-      allowed = c.speed?.enabled === true
+    if (!valid()) return
+    admin.innerHTML = '<button type="button" disabled>立即测速</button><form></form>'
+    const run = admin.querySelector('button'),
+      form = admin.querySelector('form')
+    let busy = false
+    const sync = () => {
+      run.disabled = !valid() || busy || running || c.speed?.enabled !== true
     }
-    try {
-      const c = await ctx.config('quality')
-      if (ctx.signal.aborted) return
-      render(c)
-    } catch {
-      ctx.toast('读取质量设置失败')
-    }
+    updateButton = sync
+    editor(form, c)
+    sync()
     form.onsubmit = async (e) => {
       e.preventDefault()
-      if (form.inert) return
+      if (!valid() || form.inert) return
       form.inert = true
       try {
-        const c = await ctx.save('quality', payload(form))
-        if (ctx.signal.aborted) return
-        render(c)
+        const next = await ctx.save('quality', payload(form))
+        if (!valid()) return
+        c = next
+        editor(form, c)
+        sync()
         ctx.toast('设置已保存')
         await refresh()
       } catch {
-        ctx.toast('保存失败，请检查目标、地址和间隔')
+        if (valid()) ctx.toast('保存失败，请检查目标、代理路径和间隔')
       } finally {
         form.inert = false
       }
     }
     run.onclick = async () => {
-      if (!allowed || busy) return
+      if (!valid() || busy || running || c.speed?.enabled !== true) return
       busy = true
-      run.disabled = true
+      sync()
       try {
         await ctx.write('quality.speed', {})
-        ctx.toast('测速已开始')
+        if (valid()) ctx.toast('测速已开始')
       } catch {
-        ctx.toast('无法开始测速，请检查设置和冷却时间')
+        if (valid()) ctx.toast('无法开始测速，请检查设置和冷却时间')
       } finally {
         busy = false
-        await refresh()
+        if (valid()) await refresh()
       }
     }
   }
-  await initial
-  if (allowed && run.disabled && !ctx.signal.aborted) await refresh()
+  async function refresh() {
+    if (ctx.signal.aborted) return
+    const ticket = ++seq
+    let setup
+    if (mode !== access()) {
+      mode = access()
+      revision++
+      admin.replaceChildren()
+      output.replaceChildren()
+      updateButton = () => {}
+      running = true
+      if (mode === 'write') setup = configure(revision)
+    }
+    try {
+      const d = await ctx.read('quality.summary', { from: ctx.from, to: ctx.to, zone: ctx.zone })
+      if (ctx.signal.aborted || ticket !== seq) return
+      output.innerHTML = report(d, ctx)
+      status.textContent = ''
+      running = !!d.running
+      updateButton()
+    } catch {
+      if (ticket === seq && !ctx.signal.aborted) {
+        status.textContent = '读取失败，请刷新重试'
+        output.replaceChildren()
+        running = true
+        updateButton()
+      }
+    }
+    await setup
+  }
+  // The host serializes returned promises. Let privacy changes revoke
+  // controls immediately, while seq discards superseded reports.
+  ctx.refresh(() => {
+    void refresh()
+  })
+  await refresh()
 }
