@@ -9,7 +9,7 @@ import (
 )
 
 func TestQualityJitterBucketBoundary(t *testing.T) {
-	k := qualitySeries{"test", "http", "direct"}
+	k := qualitySeries{"test", "http", "direct", 0}
 	points := []qualityPoint{
 		{qualitySeries: k, At: 1009, Micros: 1000, State: "down", Evidence: 2},
 		{qualitySeries: k, At: 1010, Micros: 101000, State: "down", Prior: "down", Evidence: 2},

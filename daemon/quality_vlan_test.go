@@ -86,7 +86,7 @@ func TestQualityVLANReconfirmation(t *testing.T) {
 				upAt := now
 				sample(true, "55", step+1)
 				h := r.modules["quality"].Snapshot().(qualityHistory)
-				want := []qualityChange{{downAt, "wan2", "wan.down", ""}, {upAt, "wan2", "wan.up", ""}, {upAt, "wan2", "wan.redial", ""}}
+				want := []qualityChange{{downAt, "wan2", "wan.down", "", ""}, {upAt, "wan2", "wan.up", "", ""}, {upAt, "wan2", "wan.redial", "", ""}}
 				if !slices.Equal(h.Changes, want) || r.Signals()["quality.redials"] != 1 {
 					t.Errorf("changes=%+v signals=%v", h.Changes, r.Signals())
 				}
@@ -94,7 +94,7 @@ func TestQualityVLANReconfirmation(t *testing.T) {
 				for _, e := range r.Events() {
 					switch e.Kind {
 					case "wan.down", "wan.up", "wan.redial":
-						emitted = append(emitted, qualityChange{e.At, e.Key, e.Kind, ""})
+						emitted = append(emitted, qualityChange{e.At, e.Key, e.Kind, "", ""})
 					}
 				}
 				if !slices.Equal(emitted, want) {

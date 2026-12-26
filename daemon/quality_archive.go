@@ -12,9 +12,10 @@ const qualityPointLimit = 2048
 var qualityReasons = [...]string{"wan", "dns", "ipv6", "proxy", "target", "latency", "congestion", "loss"}
 
 type qualitySeries struct {
-	ID   string `json:"id"`
-	Kind string `json:"kind"`
-	Path string `json:"path"`
+	ID     string `json:"id"`
+	Kind   string `json:"kind"`
+	Path   string `json:"path"`
+	Series uint32 `json:"series,omitempty"`
 }
 type qualityPoint struct {
 	qualitySeries
@@ -24,6 +25,7 @@ type qualityPoint struct {
 	Prior    string `json:"prior,omitempty"`
 	Evidence uint8  `json:"evidence,omitempty"`
 	Fresh    bool   `json:"fresh,omitempty"`
+	Public   string `json:"public,omitempty"`
 }
 
 func validQualityPoints(points []qualityPoint) bool {
@@ -31,7 +33,11 @@ func validQualityPoints(points []qualityPoint) bool {
 		return false
 	}
 	var at int64
-	ids := map[string]bool{}
+	type endpoint struct {
+		id     string
+		series uint32
+	}
+	ids := map[endpoint]bool{}
 	validState := func(s string) bool { return s == "" || s == "up" || s == "down" }
 	for _, p := range points {
 		if p.At <= 0 || p.At < at || p.At > 253402300799 || p.Micros < -1 || p.Micros > 86400e6 || !qualityID.MatchString(p.ID) || !validState(p.State) || !validState(p.Prior) {
@@ -41,18 +47,29 @@ func validQualityPoints(points []qualityPoint) bool {
 			return false
 		}
 		switch p.Kind {
-		case "tcp", "icmp", "http", "dns":
+		case "tcp", "icmp", "http", "dns", "publicip":
 		default:
 			return false
+		}
+		if p.Public != "" {
+			if p.Kind != "publicip" || p.Micros < 0 || p.Series == 0 {
+				return false
+			}
+			switch p.Public {
+			case "baseline4", "baseline6", "changed4", "changed6":
+			default:
+				return false
+			}
 		}
 		if at != p.At {
 			clear(ids)
 			at = p.At
 		}
-		if ids[p.ID] || len(ids) >= 8 {
+		key := endpoint{p.ID, p.Series}
+		if ids[key] || len(ids) >= 8 {
 			return false
 		}
-		ids[p.ID] = true
+		ids[key] = true
 	}
 	return true
 }
@@ -63,14 +80,16 @@ func (q *qualityState) trimPoints(now int64) {
 }
 func (q *qualityState) archiveRound(now int64, previous map[string]qualityProbe, issues []string) {
 	q.trimPoints(now)
-	// Only the current configuration can contribute a round for this second.
+	// An endpoint replacement or restart can land in the same second as
+	// the last round. Preserve distinct series, bounded to eight rows/second.
 	start := len(q.Points)
 	for start > 0 && q.Points[start-1].At == now {
 		start--
 	}
 	tail := slices.DeleteFunc(q.Points[start:], func(point qualityPoint) bool {
-		p, ok := previous[point.ID]
-		return !ok || p.At != now
+		return slices.ContainsFunc(q.probes, func(p qualityProbe) bool {
+			return p.ID == point.ID && p.Series == point.Series && p.At == now && previous[p.ID].At != now
+		})
 	})
 	q.Points = q.Points[:start+len(tail)]
 	for _, p := range q.probes {
@@ -86,7 +105,7 @@ func (q *qualityState) archiveRound(now int64, previous map[string]qualityProbe,
 		if v >= 0 {
 			us = int64(math.Round(v * 1000))
 		}
-		point := qualityPoint{qualitySeries: qualitySeries{p.ID, p.Kind, p.Path}, At: now, Micros: us, State: p.State, Prior: prev.State, Fresh: !ok}
+		point := qualityPoint{qualitySeries: qualitySeries{p.ID, p.Kind, p.Path, p.Series}, At: now, Micros: us, State: p.State, Prior: prev.State, Fresh: !ok, Public: p.mark}
 		for _, issue := range issues {
 			if issue == "wan:telemetry" {
 				continue
@@ -97,6 +116,9 @@ func (q *qualityState) archiveRound(now int64, previous map[string]qualityProbe,
 			}
 		}
 		q.Points = append(q.Points, point)
+	}
+	if extra := len(q.Points) - start - 8; extra > 0 {
+		q.Points = slices.Delete(q.Points, start, start+extra)
 	}
 	for len(q.Points) > qualityPointLimit {
 		at := q.Points[0].At

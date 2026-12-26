@@ -93,7 +93,7 @@ func TestQualityArchive(t *testing.T) {
 }
 
 func TestQualityArchiveMetrics(t *testing.T) {
-	k := qualitySeries{"telemetry", "dns", "direct"}
+	k := qualitySeries{"telemetry", "dns", "direct", 0}
 	points := []qualityPoint{
 		{qualitySeries: k, At: 1000, Micros: 10000, State: "up"},
 		{qualitySeries: k, At: 1010, Micros: 14000, State: "up", Prior: "up"},
@@ -119,21 +119,21 @@ func TestQualityArchiveBudget(t *testing.T) {
 		h.addRedial(base + i)
 	}
 	for i := int64(0); i < 512; i++ {
-		h.Changes = append(h.Changes, qualityChange{base + i, strings.Repeat("w", 32), "wan.ip", "2001:db8:ffff:ffff:ffff:ffff:ffff:ffff"})
+		h.Changes = append(h.Changes, qualityChange{base + i, strings.Repeat("w", 32), "wan.ip", "2001:db8:ffff:ffff:ffff:ffff:ffff:ffff", ""})
 	}
 	v := qualityFloat(100000.1111111111)
 	for i := int64(0); i < 64; i++ {
 		h.Speeds = append(h.Speeds, qualitySpeed{base + i, qualityLimit, qualityLimit, v, v, v, v, true})
 	}
 	for i := int64(0); i < qualityPointLimit; i++ {
-		h.Points = append(h.Points, qualityPoint{qualitySeries{strings.Repeat("d", 24), "http", "direct"}, base + i, 8000000, "down", "down", 255, false})
+		h.Points = append(h.Points, qualityPoint{qualitySeries{strings.Repeat("d", 24), "http", "direct", 0}, base + i, 8000000, "down", "down", 255, false, ""})
 	}
 	b, e := json.Marshal(h)
 	t.Log("snapshot bytes", len(b))
 	if e != nil || len(b) > 1<<20 || newQuality().Restore(b) != nil {
 		t.Fatal(e, len(b))
 	}
-	for _, p := range []qualityPoint{{qualitySeries: qualitySeries{"x", "http", "secret"}, At: 1}, {qualitySeries: qualitySeries{"x", "dns", "direct"}, At: 1, Micros: -2}} {
+	for _, p := range []qualityPoint{{qualitySeries: qualitySeries{"x", "http", "secret", 0}, At: 1}, {qualitySeries: qualitySeries{"x", "dns", "direct", 0}, At: 1, Micros: -2}} {
 		b, _ := json.Marshal(qualityHistory{Points: []qualityPoint{p}})
 		if newQuality().Restore(b) == nil {
 			t.Fatal("unsafe archive")

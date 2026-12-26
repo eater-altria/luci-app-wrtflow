@@ -52,6 +52,8 @@ func (t qualityTarget) valid() bool {
 		return false
 	}
 	switch t.Kind {
+	case "publicip":
+		return strings.HasPrefix(t.URL, "https://") && qualityURL(t.URL, false)
 	case "icmp":
 		return net.ParseIP(t.URL) != nil
 	case "tcp", "dns":
@@ -64,21 +66,26 @@ func (t qualityTarget) valid() bool {
 }
 
 type qualityProbe struct {
-	ID       string `json:"id"`
-	Kind     string `json:"kind"`
-	Path     string `json:"path"`
-	State    string `json:"state"`
-	ipv4     bool
-	IPv6     bool     `json:"ipv6"`
-	At       int64    `json:"at"`
-	RTT      *float64 `json:"rtt"`
-	Jitter   *float64 `json:"jitter"`
-	DNS      *float64 `json:"dns"`
-	Connect  *float64 `json:"connect"`
-	Response *float64 `json:"response"`
-	LossPct  float64  `json:"lossPct"`
-	Samples  int      `json:"samples"`
-	window   []float64
+	ID           string `json:"id"`
+	Kind         string `json:"kind"`
+	Path         string `json:"path"`
+	State        string `json:"state"`
+	Family       string `json:"family"`
+	Series       uint32 `json:"series,omitempty"`
+	PublicFamily string `json:"publicFamily,omitempty"`
+	publicAddr   netip.Addr
+	mark         string
+	ipv4         bool
+	IPv6         bool     `json:"ipv6"`
+	At           int64    `json:"at"`
+	RTT          *float64 `json:"rtt"`
+	Jitter       *float64 `json:"jitter"`
+	DNS          *float64 `json:"dns"`
+	Connect      *float64 `json:"connect"`
+	Response     *float64 `json:"response"`
+	LossPct      float64  `json:"lossPct"`
+	Samples      int      `json:"samples"`
+	window       []float64
 }
 
 func (p *qualityProbe) record(c qualityConfig, v float64) {
@@ -174,6 +181,11 @@ func qualityHTTP(ctx context.Context, t qualityTarget, p *qualityProbe) bool {
 	p.Response = f
 	mu.Unlock()
 	if e != nil {
+		// The socket and context use the same deadline. The socket timer
+		// can fire first, before the context has published its timeout.
+		if deadline, ok := ctx.Deadline(); ok && !time.Now().Before(deadline) {
+			<-ctx.Done()
+		}
 		return false
 	}
 	defer resp.Body.Close()
@@ -236,14 +248,30 @@ func qualityMeasure(ctx context.Context, t qualityTarget, p *qualityProbe) bool 
 	switch t.Kind {
 	case "tcp", "dns":
 		host, _, _ = net.SplitHostPort(host)
-	case "http":
+	case "http", "publicip":
 		u, _ := url.Parse(t.URL)
 		host = u.Hostname()
 	}
 	p.ipv4 = net.ParseIP(host).To4() != nil
 	p.IPv6 = net.ParseIP(host) != nil && net.ParseIP(host).To4() == nil
+	p.Family = "unknown"
+	if p.ipv4 {
+		p.Family = "ipv4"
+	} else if p.IPv6 {
+		p.Family = "ipv6"
+	}
 	start := time.Now()
 	switch t.Kind {
+	case "publicip":
+		p.PublicFamily = "unknown"
+		p.mark = ""
+		p.publicAddr = qualityPublicRequest(ctx, qualityClient(ctx, ""), t.URL)
+		if p.publicAddr.Is4() {
+			p.PublicFamily = "ipv4"
+		} else if p.publicAddr.Is6() {
+			p.PublicFamily = "ipv6"
+		}
+		return p.publicAddr.IsValid()
 	case "http":
 		return qualityHTTP(ctx, t, p)
 	case "tcp":
@@ -276,9 +304,18 @@ func (q *qualityState) analysis(now int64) (map[string]float64, []string) {
 	// An unknown link state does not erase confirmed events in the rolling window.
 	if q.at > 0 || len(q.Redials) > 0 {
 		m["redials"] = 0
+		for _, w := range q.prev {
+			if w.Known && w.Protocol == "pppoe" && now >= w.at && now-w.at <= 300 {
+				m["pppoeRedials"] = 0
+				break
+			}
+		}
 		for _, e := range q.Redials {
 			if e.At > now-3600 && e.At <= now {
 				m["redials"] += float64(e.Count)
+				if e.PPPoE > 0 {
+					m["pppoeRedials"] += float64(e.PPPoE)
+				}
 			}
 		}
 	}
@@ -375,6 +412,7 @@ func (q *qualityState) resetProbes() {
 		q.cancel()
 	}
 	q.generation++
+	q.sessions = nil
 	q.probes = nil
 	q.lastProbe = 0
 }
@@ -397,11 +435,15 @@ func (q *qualityState) tick(ctx context.Context, r *Runtime) {
 		q.Unlock()
 		return
 	}
+	q.prepareSessions(c.Targets)
 	q.lastProbe = now
 	batch, cancel := context.WithTimeout(ctx, time.Duration(c.Timeout)*time.Second)
 	q.cancel = cancel
 	defer cancel()
 	ps := make([]qualityProbe, len(c.Targets))
+	for i, t := range c.Targets {
+		ps[i].Series = q.sessions[t.ID].series
+	}
 	previous := map[string]qualityProbe{}
 	for _, p := range q.probes {
 		if p.At <= now && now-p.At <= int64(c.Interval*2) {
@@ -411,7 +453,7 @@ func (q *qualityState) tick(ctx context.Context, r *Runtime) {
 	q.Unlock()
 	var wg sync.WaitGroup
 	for i, target := range c.Targets {
-		if prior, ok := previous[target.ID]; ok {
+		if prior, ok := previous[target.ID]; ok && prior.Series == ps[i].Series {
 			ps[i] = prior
 			if now-prior.At < int64(c.Interval) {
 				continue
@@ -443,7 +485,12 @@ func (q *qualityState) tick(ctx context.Context, r *Runtime) {
 	if q.generation != gen || ctx.Err() != nil {
 		return
 	}
-	for _, p := range ps {
+	for i := range ps {
+		p := &ps[i]
+		if p.Kind == "publicip" && previous[p.ID].At != p.At {
+			p.mark = q.sessions[p.ID].observePublic(r, p.publicAddr)
+			p.publicAddr = netip.Addr{}
+		}
 		q.lastProbe = min(q.lastProbe, p.At)
 		if p.State != "" && previous[p.ID].State != p.State {
 			level := "info"

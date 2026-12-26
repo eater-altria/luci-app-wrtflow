@@ -22,6 +22,14 @@ const issues = {
 }
 const kinds = { 'wan.down': '断开', 'wan.up': '恢复', 'wan.redial': '疑似重拨', 'wan.ip': '接口地址' }
 const name = (map, k) => (Object.hasOwn(map, k) ? map[k] : '未知')
+const family = (v) => (v === 'ipv4' ? 'IPv4' : v === 'ipv6' ? 'IPv6' : '地址族未知')
+const series = (r) => (Number.isSafeInteger(r.series) && r.series > 0 ? ' · 序列 ' + r.series : ' · 旧记录')
+const protocol = (v) => (v === 'publicip' ? '公网地址' : esc(v))
+function redial(x) {
+  if (x.kind !== 'wan.redial') return name(kinds, x.kind)
+  if (x.redialType === 'pppoe') return 'PPPoE 重拨'
+  return x.redialType === 'other' ? '普通重连' : '疑似重拨（协议未知）'
+}
 function stats(pairs) {
   return (
     '<dl class="wq-stats">' +
@@ -73,8 +81,9 @@ function history(key, title, body) {
 }
 function probeHistory(d, ctx, date, state) {
   const groups = new Map()
-  const key = (x) => JSON.stringify([x.id, x.kind, x.path])
+  const key = (x) => JSON.stringify([x.id, x.kind, x.path, x.series ?? 0])
   for (const row of d.probeHistory || []) {
+    if (ctx.privacy && row.kind === 'publicip') continue
     const id = key(row)
     if (!groups.has(id)) groups.set(id, [])
     groups.get(id).push(row)
@@ -99,9 +108,10 @@ function probeHistory(d, ctx, date, state) {
         '>' +
         (ctx.privacy ? '目标 ' + (i + 1) : esc(r.id)) +
         ' · ' +
-        esc(r.kind) +
+        protocol(r.kind) +
         ' · ' +
         (r.path === 'proxy' ? '代理' : '直接') +
+        series(r) +
         '</option>'
       )
     })
@@ -223,6 +233,31 @@ function report(d, ctx, state) {
           )
         )
       : '<p>所选时段暂无测速记录</p>')
+  const publicLog = ctx.privacy
+    ? ''
+    : history(
+        'public',
+        '公网地址观测',
+        list(
+          d.publicChanges || [],
+          (x) =>
+            date(x.at) +
+            ' · ' +
+            esc(x.id) +
+            series(x) +
+            ' · ' +
+            name(
+              {
+                baseline4: 'IPv4 首次观测',
+                baseline6: 'IPv6 首次观测',
+                changed4: 'IPv4 公网地址变化',
+                changed6: 'IPv6 公网地址变化'
+              },
+              x.kind
+            )
+        ) +
+          '<p>仅记录观测类型，最多显示 128 条。不同地址族分别建立基线。服务重启或更换端点后重新建立基线。</p>'
+      )
   const diagnostics = d.issues.length
     ? list(d.issues, (s) => {
         const [k, ids] = s.split(':')
@@ -244,9 +279,9 @@ function report(d, ctx, state) {
     title(
       '实时探测',
       list(
-        d.probes,
+        d.probes.filter((p) => !ctx.privacy || p.kind !== 'publicip'),
         (p) =>
-          `<strong>${ctx.privacy ? '目标' : esc(p.id)} · ${esc(p.kind)} · ${p.path === 'proxy' ? '代理' : '直接'} · ${p.state ? name(states, p.state) : '确认中'}</strong>${stats(
+          `<strong>${ctx.privacy ? '目标' : esc(p.id)} · ${protocol(p.kind)} · ${family(p.family)} · ${p.path === 'proxy' ? '代理' : '直接'} · ${p.state ? name(states, p.state) : '确认中'}</strong>${p.kind === 'publicip' ? '<p>公网观测 · ' + family(p.publicFamily) + '</p>' : ''}${stats(
             [
               ['平均 RTT', ms(p.rtt)],
               ['抖动', ms(p.jitter)],
@@ -274,8 +309,10 @@ function report(d, ctx, state) {
       list(
         d.changes,
         (x) =>
-          `${date(x.at)} · ${ctx.privacy ? 'WAN' : esc(x.name)} · ${name(kinds, x.kind)} ${ctx.privacy && x.address ? '••••' : esc(x.address)}`
-      ) + '<p>接口地址经过 NAT 后可能与公网出口不同。</p>'
+          `${date(x.at)} · ${ctx.privacy ? 'WAN' : esc(x.name)} · ${redial(x)} ${ctx.privacy && x.address ? '••••' : esc(x.address)}`
+      ) +
+        '<p>接口地址经过 NAT 后可能与公网出口不同。仅协议明确为 PPPoE 时单独统计拨号。</p>' +
+        publicLog
     )
   )
 }
@@ -304,6 +341,7 @@ function editor(form, c) {
   form.innerHTML = `<h3>主动探测</h3>${toggle('enabled', '启用定期探测', c.enabled)}
  <div class="wq-fields">${field('interval', '间隔（秒）', c.interval ?? 60, 10, 3600)}${field('timeout', '超时（秒）', c.timeout ?? 4, 1, 8)}${field('fail', '连续失败次数', c.fail ?? 3, 1, 10)}${field('recover', '连续恢复次数', c.recover ?? 2, 1, 10)}</div>
  <p>最多 8 个目标。星号表示保留原地址。删除目标后，需重新填写位置变化的地址。</p>
+ <p>公网地址探测仅访问你填写的 HTTPS 服务，服务会看到出口地址。响应须为单个纯文本公网 IP，最多 64 字节，不跟随重定向。</p>
  <div class="wq-targets"></div><button type="button">添加目标</button>
  <h3>测速</h3>${toggle('speed', '允许手动或定时测速', s.enabled)}
  <p>使用可信的 HTTP(S) 服务，每次最多下载和上传各 4 MiB。下载不足 64 KiB 时不计算下载速率。定时启用后可能立即测速。手动间隔至少 5 分钟。</p>
@@ -315,7 +353,7 @@ function editor(form, c) {
     if (box.children.length >= 8) return
     const row = document.createElement('fieldset')
     row.innerHTML = `<legend>探测目标</legend><label>标识<input name="id" required maxlength="24" pattern="[a-zA-Z0-9_\\-]{1,24}" value="${esc(t.id)}"></label>
- <label>协议<select name="kind">${['http', 'tcp', 'dns', 'icmp'].map((k) => '<option ' + (t.kind === k ? 'selected' : '') + '>' + k + '</option>').join('')}</select></label>
+ <label>协议<select name="kind">${['http', 'tcp', 'dns', 'icmp', 'publicip'].map((k) => '<option value="' + k + '" ' + (t.kind === k ? 'selected' : '') + '>' + (k === 'publicip' ? '公网地址（HTTPS）' : k) + '</option>').join('')}</select></label>
  ${field('url', '', t.url)}<label>查询域名<input name="domain" maxlength="253" value="${esc(t.domain)}"></label>
  ${toggle('useProxy', '使用 HTTP 代理', Boolean(t.proxy?.url))}
  ${field('proxy', 'HTTP 代理地址', t.proxy?.url)}<button type="button">删除目标</button>`
@@ -336,6 +374,7 @@ function editor(form, c) {
         icmp: '目标 IP',
         tcp: '目标 IP 和端口（IP:端口）',
         http: 'HTTP(S) 地址',
+        publicip: '公网地址查询服务（HTTPS）',
         dns: 'DNS 服务器（IP:端口）'
       }[k]
     }
@@ -373,6 +412,16 @@ function payload(form) {
   const f = form.elements
   const targets = [...form.querySelectorAll('fieldset')].map((row) => {
     const x = row.elements
+    if (x.kind.value === 'publicip' && x.url.value.trim() !== '********') {
+      const raw = x.url.value.trim()
+      try {
+        const dest = new URL(raw)
+        if (!raw.startsWith('https://') || dest.username || dest.password || /[#\\]/.test(raw))
+          throw Error()
+      } catch {
+        throw Error('public_url')
+      }
+    }
     return {
       id: x.id.value,
       kind: x.kind.value,
@@ -541,6 +590,7 @@ export async function mount(root, ctx) {
           const code = err?.code || err?.message
           if (code === 'config_changed') return conflict()
           const hints = new Map([
+            ['public_url', '请填写不含登录信息或片段的 HTTPS 公网地址查询服务。'],
             ['need_target', '请先添加探测目标。'],
             ['duplicate_id', '每个目标的标识必须唯一。'],
             ['minutes', '定时间隔请填 0 或 60 至 10080 分钟。'],

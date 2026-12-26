@@ -84,10 +84,11 @@ type qualitySpan struct {
 	Incident bool  `json:"incident"`
 }
 type qualityChange struct {
-	At      int64  `json:"at"`
-	Name    string `json:"name"`
-	Kind    string `json:"kind"`
-	Address string `json:"address"`
+	At         int64  `json:"at"`
+	Name       string `json:"name"`
+	Kind       string `json:"kind"`
+	Address    string `json:"address"`
+	RedialType string `json:"redialType,omitempty"`
 }
 type qualitySpeed struct {
 	At        int64    `json:"at"`
@@ -104,6 +105,7 @@ type qualitySpeed struct {
 type qualityRedial struct {
 	At    int64 `json:"at"`
 	Count int   `json:"count"`
+	PPPoE int   `json:"pppoe,omitempty"`
 }
 type qualityHistory struct {
 	Points    []qualityPoint  `json:"points,omitempty"`
@@ -127,6 +129,8 @@ type qualityWANBaseline struct {
 type qualityState struct {
 	sync.Mutex
 	qualityHistory
+	sessions                    map[string]*qualitySession
+	sequence                    uint32
 	prev                        map[string]qualityWANBaseline
 	incident                    bool // The observation at q.at began a confirmed outage.
 	at                          int64
@@ -141,8 +145,9 @@ type qualityState struct {
 	lastSpeed, lastProbe        int64
 }
 
-func newQuality() Module {
-	q := &qualityState{}
+func newQuality() Module { return new(qualityState).module() }
+
+func (q *qualityState) module() Module {
 	return Module{Validate: func(raw json.RawMessage) (any, error) {
 		q.Lock()
 		prior := slices.Clone(q.cfg.Targets)
@@ -179,6 +184,7 @@ func newQuality() Module {
 			}
 			q.probes = kept
 		}
+		q.prepareSessions(next.Targets)
 		q.cfg = next
 		q.publish(r, r.now().Unix())
 	}, Read: q.read, Write: q.write, Run: q.run, Sample: q.sample, Snapshot: func() any {
@@ -204,6 +210,9 @@ func (q *qualityState) restore(raw json.RawMessage) error {
 		if e.At <= 0 || !validNetwork.MatchString(e.Name) {
 			return errInvalid
 		}
+		if e.RedialType != "" && (e.Kind != "wan.redial" || e.RedialType != "pppoe" && e.RedialType != "other") {
+			return errInvalid
+		}
 		switch e.Kind {
 		case "wan.ip":
 			if a, err := netip.ParseAddr(e.Address); err != nil || a.Zone() != "" {
@@ -222,7 +231,7 @@ func (q *qualityState) restore(raw json.RawMessage) error {
 	}
 	var previous int64
 	for _, bucket := range h.Redials {
-		if bucket.At <= previous || bucket.At > 253402300799 || bucket.Count < 1 || bucket.Count > 64 {
+		if bucket.At <= previous || bucket.At > 253402300799 || bucket.Count < 1 || bucket.Count > 64 || bucket.PPPoE < 0 || bucket.PPPoE > bucket.Count {
 			return errInvalid
 		}
 		previous = bucket.At
@@ -252,6 +261,17 @@ func (q *qualityState) restore(raw json.RawMessage) error {
 	}
 	q.Lock()
 	defer q.Unlock()
+	q.generation++
+	if q.cancel != nil {
+		q.cancel()
+	}
+	q.probes = nil
+	q.lastProbe = 0
+	q.sessions = nil
+	q.sequence = 0
+	for _, p := range h.Points {
+		q.sequence = max(q.sequence, p.Series)
+	}
 	q.qualityHistory = h
 	q.lastSpeed = last
 	q.prev = nil
@@ -345,7 +365,7 @@ func (q *qualityState) sample(r *Runtime, s Sample) {
 		}
 		up = up || w.Up
 		emit := func(k, a string) {
-			q.Changes = qualityTail(q.Changes, qualityChange{now, w.Name, k, a}, 512)
+			q.Changes = qualityTail(q.Changes, qualityChange{At: now, Name: w.Name, Kind: k, Address: a}, 512)
 			level := "info"
 			if k == "wan.down" {
 				level = "warning"
@@ -362,6 +382,16 @@ func (q *qualityState) sample(r *Runtime, s Sample) {
 		if ok && w.Up && (!old.Up || w.Uptime > 0 && w.Uptime < old.Uptime) {
 			q.addRedial(now)
 			emit("wan.redial", "")
+			switch w.Protocol {
+			case "pppoe":
+				q.Redials[len(q.Redials)-1].PPPoE++
+				q.Changes[len(q.Changes)-1].RedialType = "pppoe"
+			case "":
+			default:
+				if validNetwork.MatchString(w.Protocol) {
+					q.Changes[len(q.Changes)-1].RedialType = "other"
+				}
+			}
 		}
 		for j, p := range []*string{&w.IPv4, &w.IPv6} {
 			a, err := netip.ParseAddr(*p)
@@ -389,7 +419,7 @@ func (q *qualityState) sample(r *Runtime, s Sample) {
 			}
 			*p = a.String()
 			if prior == "" {
-				q.Changes = qualityTail(q.Changes, qualityChange{now, w.Name, "wan.ip", *p}, 512)
+				q.Changes = qualityTail(q.Changes, qualityChange{At: now, Name: w.Name, Kind: "wan.ip", Address: *p}, 512)
 			} else if *p != prior {
 				emit("wan.ip", *p)
 			}
@@ -542,7 +572,7 @@ func (q *qualityState) read(ctx context.Context, r *Runtime, op string, raw json
 		start = end
 	}
 	bins, events, oldest := qualityArchive(points, a.From, a.To)
-	return map[string]any{"probeHistory": bins, "probeEvents": events, "probeOldest": oldest, "lastSpeed": lastSpeed, "days": days, "changes": changes, "speeds": speeds, "running": running, "wan": wan, "probes": probes, "issues": issues}, nil
+	return map[string]any{"publicChanges": qualityPublicHistory(points, a.From, a.To), "probeHistory": bins, "probeEvents": events, "probeOldest": oldest, "lastSpeed": lastSpeed, "days": days, "changes": changes, "speeds": speeds, "running": running, "wan": wan, "probes": probes, "issues": issues}, nil
 }
 func (q *qualityState) write(ctx context.Context, r *Runtime, op string, raw json.RawMessage) (any, error) {
 	if op != "speed" {
