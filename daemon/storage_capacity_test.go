@@ -1,10 +1,12 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -90,6 +92,79 @@ func TestBackupLimit(t *testing.T) {
 				if _, e := os.Lstat(filepath.Join(s.dir, journal)); !os.IsNotExist(e) {
 					t.Fatal("unexpected journal")
 				}
+			}
+		})
+	}
+}
+
+func backupWorkerRun(d *diskWorker, op string) diskStatus {
+	d.perform(diskJob{op: op, config: d.options.Load()})
+	return d.info()
+}
+func fillForBackup(t *testing.T, dir string, slots int) {
+	files, e := os.ReadDir(dir)
+	checkedF01(t, e)
+	for i := len(files); i < maxStorageEntries-slots; i++ {
+		checkedF01(t, os.WriteFile(filepath.Join(dir, fmt.Sprintf("pad-%d", i)), nil, 0600))
+	}
+}
+func TestBackupLimitWorker(t *testing.T) {
+	if maxStorageEntries > 32 {
+		t.Skip("use tools/test-storage-limits.py")
+	}
+	for _, mode := range []string{"scheduled", "scheduled-last", "manual-last", "nested", "external", "external-scheduled", "external-full"} {
+		t.Run(mode, func(t *testing.T) {
+			a, c := isolatedService(t)
+			d := a.disk
+			cfg := *d.options.Load()
+			cfg.BackupHours = 1
+			dir := c.history
+			if strings.HasPrefix(mode, "external") {
+				dir = filepath.Join(filepath.Dir(c.history), "disk", "wrtflow")
+				checkedF01(t, os.MkdirAll(dir, 0700))
+				cfg.BackupDir = dir
+			}
+			if mode == "nested" {
+				cfg.BackupDir = filepath.Join(dir, "archive", "wrtflow")
+			}
+			d.module().Apply(a.r, cfg)
+			a.server.publish(a.r, serviceFrame(t0), 5, true)
+			if backupWorkerRun(d, "save").LastResult != "ok" {
+				t.Fatal("save")
+			}
+			spare := 0
+			if mode == "manual-last" || mode == "scheduled-last" || mode == "nested" || mode == "external" {
+				spare = 1
+			}
+			fillForBackup(t, dir, spare)
+			op := "backup"
+			if strings.HasPrefix(mode, "scheduled") || mode == "external-scheduled" {
+				op = "scheduled"
+			}
+			st := backupWorkerRun(d, op)
+			files, e := os.ReadDir(dir)
+			checkedF01(t, e)
+			if mode == "scheduled" {
+				checkedF01(t, os.Remove(filepath.Join(dir, fmt.Sprintf("pad-%d", maxStorageEntries-1))))
+			}
+			a.server.publish(a.r, serviceFrame(t0+5), 5, true)
+			st2 := backupWorkerRun(d, "save")
+			b, restartErr := newService(context.Background(), c, a.r.now)
+			checkedF01(t, restartErr)
+			b.startHistory()
+			q := mustQuery(t, b.r.History(), Query{t0, t0 + 10, "wan"}, t0+3*day)
+			t.Log("backup", st.LastResult, st.BackupProblem, "entries", len(files), "next save", st2.LastResult, "boot", b.disk.loaded, "down", q.Total.Down)
+			if mode == "scheduled" && !b.disk.loaded {
+				t.Fatal("new directory prevented startup")
+			}
+			if len(files) > maxStorageEntries || !b.disk.loaded || q.Total.Down != 1100 || st2.LastResult != "ok" {
+				t.Error("unsafe capacity transition")
+			}
+			if mode == "external" && st.LastResult != "ok" {
+				t.Error("last external slot should be usable")
+			}
+			if mode != "external" && (len(files) != maxStorageEntries-spare || st.LastResult != "failed") {
+				t.Error("full destination accepted")
 			}
 		})
 	}

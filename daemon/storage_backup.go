@@ -17,6 +17,7 @@ var backupName = regexp.MustCompile(`^wrtflow-[0-9]+-[0-9]+\.wfb$`)
 var invalidBackup = errors.New("invalid backup")
 
 const journal = ".restore.wfb"
+const maxBackupFiles = 16384
 
 var errStorageReserve = errors.New("storage reserve reached")
 
@@ -52,6 +53,10 @@ func sealed(f *os.File) error {
 // WFB1, segment count, then fixed 16-byte filenames, compressed lengths
 // and gzip streams. SHA-256 covers header, names, sizes and contents.
 func (s *Store) backup(dest string, now int64) (string, error) {
+	return s.writeBackup(dest, now, false)
+}
+
+func (s *Store) writeBackup(dest string, now int64, rollback bool) (string, error) {
 	if dest == "" {
 		dest = s.dir
 	}
@@ -77,7 +82,13 @@ func (s *Store) backup(dest string, now int64) (string, error) {
 			return "", err
 		}
 	}
-	if err = target.reserveBackupEntries(1); err != nil {
+	slots := 1
+	if target == s && !rollback {
+		// Leave room for the next atomic archive replacement. A restore
+		// already accounted for this in its journal and staging slots.
+		slots++
+	}
+	if err = target.reserveBackupEntries(slots, true); err != nil {
 		return "", err
 	}
 	if err = freeSpace(dest, s.usage+int64(len(files))*20+4096); err != nil {
@@ -132,9 +143,18 @@ func (s *Store) backup(dest string, now int64) (string, error) {
 
 // Every transient name must fit the inventory on the next cold start.
 // Unlike a segment, a backup does not use a slot in maxSegmentFiles.
-func (s *Store) reserveBackupEntries(slots int) error {
+func (s *Store) reserveBackupEntries(slots int, publishing bool) error {
 	budget := maxStorageEntries - slots
-	return scanStorage(s.dir, &budget, func(os.DirEntry) error { return nil })
+	backups := 0
+	return scanStorage(s.dir, &budget, func(e os.DirEntry) error {
+		if publishing && e.Type().IsRegular() && backupName.MatchString(e.Name()) {
+			backups++
+			if backups >= maxBackupFiles {
+				return errors.New("backup_directory_limit")
+			}
+		}
+		return nil
+	})
 }
 func packSegment(w io.Writer, f segment) error {
 	in, err := regular(f.path)
@@ -309,7 +329,7 @@ func (s *Store) restoreReference(path string, now int64, ref string) (*History, 
 		return nil, err
 	}
 	// Private copy (later journal), staging directory and rollback backup.
-	if err = s.reserveBackupEntries(3); err != nil {
+	if err = s.reserveBackupEntries(3, false); err != nil {
 		return nil, err
 	}
 	if err = freeSpace(s.dir, src.Size()); err != nil {
@@ -349,7 +369,7 @@ func (s *Store) restoreReference(path string, now int64, ref string) (*History, 
 	if s.entryCount+1+max(0, len(next)-len(current)) > maxStorageEntries {
 		return nil, errDirectoryLimit
 	}
-	if _, err = s.backup("", now); err != nil {
+	if _, err = s.writeBackup("", now, true); err != nil {
 		return nil, err
 	}
 	if err = os.Rename(out.Name(), pending); err != nil {
@@ -436,7 +456,7 @@ func (s *Store) recoverRestore(now int64) error {
 	} else if err != nil {
 		return err
 	}
-	if err := s.reserveBackupEntries(1); err != nil {
+	if err := s.reserveBackupEntries(1, false); err != nil {
 		return err
 	}
 	stage, err := os.MkdirTemp(s.dir, ".stage-")

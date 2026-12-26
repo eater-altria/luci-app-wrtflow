@@ -342,6 +342,18 @@ func (d *diskWorker) bindDestination(dir string, create bool) error {
 		if err != nil && !(create && os.IsNotExist(err)) {
 			return err
 		}
+		if os.IsNotExist(err) {
+			// Creation may introduce a new child in a managed ancestor, for
+			// example the first scheduled backup below the live directory.
+			if err = reserveChild(d.store, dir, 2); err != nil {
+				return err
+			}
+			for _, parent := range d.guards {
+				if err = reserveChild(parent, dir, 1); err != nil {
+					return err
+				}
+			}
+		}
 		guard = &Store{dir: dir, identity: fi, mountPoint: d.store.backupMountPoint}
 	}
 	if err := guard.check(); err != nil {
@@ -350,6 +362,21 @@ func (d *diskWorker) bindDestination(dir string, create bool) error {
 	d.guards[dir] = guard
 	d.store.external = guard
 	return nil
+}
+
+func reserveChild(parent *Store, dir string, slots int) error {
+	rest, nested := strings.CutPrefix(dir, parent.dir+"/")
+	if !nested {
+		return nil
+	}
+	first, _, _ := strings.Cut(rest, "/")
+	if _, err := os.Lstat(filepath.Join(parent.dir, first)); !os.IsNotExist(err) {
+		return err
+	}
+	if err := parent.check(); err != nil {
+		return err
+	}
+	return parent.reserveBackupEntries(slots, false)
 }
 
 // WFB1 ends with the content digest. Binding it to the inode prevents
@@ -443,7 +470,7 @@ func (d *diskWorker) listBackups(c *storageConfig, scheduledOnly bool) ([]backup
 				return nil
 			}
 			matched++
-			if matched > 16384 {
+			if matched > maxBackupFiles {
 				return errors.New("backup_directory_limit")
 			}
 			ref := backupRef(dir, fi)
