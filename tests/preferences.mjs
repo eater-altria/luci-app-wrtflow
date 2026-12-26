@@ -14,7 +14,13 @@ before(async () => {
   browser = await chromium.launch({ channel: process.env.CHROME_CHANNEL || 'chrome' })
 })
 after(() => browser?.close())
-async function open(t, route = 'overview', scheme = 'light', width = 1440) {
+async function open(
+  t,
+  route = 'overview',
+  scheme = 'light',
+  width = 1440,
+  { clock = now, events, recent } = {}
+) {
   const p = await browser.newPage({
     viewport: { width, height: 720 },
     colorScheme: scheme,
@@ -24,7 +30,9 @@ async function open(t, route = 'overview', scheme = 'light', width = 1440) {
   })
   t.after(() => p.close())
   p.setDefaultTimeout(3000)
-  let fail = true
+  if (clock !== now) await p.clock.setFixedTime(new Date(clock * 1000))
+  let fail = !recent
+  const methods = []
   const errors = []
   p.on('pageerror', (e) => errors.push(e.message))
   t.after(() => assert.deepEqual(errors, []))
@@ -32,10 +40,11 @@ async function open(t, route = 'overview', scheme = 'light', width = 1440) {
     const u = new URL(r.request().url())
     if (u.origin !== 'http://localhost') return r.abort()
     if (u.pathname === '/') return r.fulfill({ contentType: 'text/html', body: html })
-    if (u.pathname === '/data') return r.fulfill({ json: fixture(u.searchParams, now) })
+    if (u.pathname === '/data') return r.fulfill({ json: { ...fixture(u.searchParams, clock), events } })
     if (u.pathname === '/session') return r.fulfill({ json: { version: 1, data: { writable: false } } })
     if (u.pathname === '/api') {
       const { method } = JSON.parse(new URLSearchParams(r.request().postData()).get('request'))
+      methods.push(method)
       if (method === 'system.status')
         return r.fulfill({
           json: {
@@ -69,7 +78,7 @@ async function open(t, route = 'overview', scheme = 'light', width = 1440) {
             interval: 3,
             saveMinutes: 17,
             online: 12,
-            events: [],
+            events: recent || [],
             issues: [],
             today: { down: 1048576, up: 0, covered: 10 }
           }
@@ -82,6 +91,7 @@ async function open(t, route = 'overview', scheme = 'light', width = 1440) {
   await p.waitForSelector('#dashboard[aria-busy=false]')
   return {
     p,
+    methods,
     recover() {
       fail = false
     }
@@ -240,3 +250,150 @@ for (const scheme of ['light', 'dark'])
     await p.selectOption('[data-option=dateOrder]', 'mdy')
     await p.click('#preferences .primary')
   })
+
+async function submitDates(p) {
+  const [req] = await Promise.all([p.waitForRequest('**/data?*'), p.click('#date-form [type=submit]')])
+  await p.waitForSelector('#dashboard[aria-busy=false]')
+  const params = new URL(req.url()).searchParams
+  return [+params.get('from'), +params.get('to')]
+}
+
+for (const month of [false, true])
+  test('fall-back second occurrence, edit ' + (month ? 'month end' : 'live start'), async (t) => {
+    const clock = Date.parse('2026-11-01T06:37:42Z') / 1000
+    const { p } = await open(t, 'overview', 'light', 1440, { clock })
+    await p.click('#calendar')
+    if (month) {
+      await p.click('[data-quick=month]')
+      await p.fill('#to', '2026-11-01T01:37:41')
+    } else await p.fill('#from', '2026-11-01T01:27:43')
+    assert.deepEqual(await submitDates(p), month ? [clock - 9462, clock - 1] : [clock - 599, clock])
+    await p.click('#calendar')
+    await p.fill('#from', '2026-11-01T00:30')
+    assert.equal((await submitDates(p))[0], clock - 7662)
+  })
+
+for (const scheme of ['light', 'dark'])
+  test('custom seconds in shared and feature titles ' + scheme, async (t) => {
+    const { p } = await open(t, 'overview', scheme)
+    await p.click('.sidebar [data-action=preferences]')
+    await p.selectOption('[data-option=dateOrder]', 'dmy')
+    await p.check('[data-option=hour12]')
+    await p.click('#preferences .primary')
+    await p.click('#calendar')
+    await p.fill('#from', '2026-03-08T04:30:41')
+    await p.fill('#to', '2026-03-08T04:30:42')
+    await submitDates(p)
+    await p.setViewportSize({ width: 320, height: 720 })
+    for (const view of ['overview', 'analytics']) {
+      if (view === 'analytics') {
+        const args = await analyticsQuery(p, () => p.goto('http://localhost/#analytics'))
+        assert.equal(args.to - args.from, 1)
+        await p.waitForSelector('#feature:not([hidden])')
+      }
+      assert.match(await p.textContent('#period'), /08\/03.*上午04:30:41 – 08\/03.*上午04:30:42/)
+      assert.ok(
+        await p
+          .locator('#period')
+          .evaluate((el) => el.scrollWidth <= el.clientWidth && document.body.scrollWidth <= innerWidth)
+      )
+    }
+  })
+
+const recent = [{ at: now - 50, message: 'recent-only' }]
+const events = [{ at: now - 30, kind: 'wan.down', message: 'wan.down', detail: 'private-detail' }]
+test('paused history markers across pages, separate recent list and privacy', async (t) => {
+  const { p, methods } = await open(t, 'overview', 'light', 1440, { events, recent })
+  await p.click('#pause')
+  const markers = p.locator('#plot-area .event-marker title')
+  for (const view of ['overview', 'devices', 'interfaces', 'overview']) {
+    if (new URL(p.url()).hash !== '#' + view) {
+      await Promise.all([p.waitForRequest('**/data?*'), p.click('#navigation [data-view=' + view + ']')])
+      await p.waitForSelector('#dashboard[aria-busy=false]')
+    }
+    assert.deepEqual(await markers.allTextContents(), ['外网已断开'])
+  }
+  assert.equal(methods.filter((m) => m === 'system.summary').length, 2)
+  assert.ok(!methods.includes('events.list'))
+  await p.click('[data-card=events]')
+  assert.match(await p.innerText('#event-list'), /recent-only/)
+  assert.doesNotMatch(await p.innerText('#event-list'), /外网已断开/)
+  await p.keyboard.press('Escape')
+  for (const privacy of [true, false]) {
+    await p.click('.sidebar [data-action=preferences]')
+    await p.setChecked('[data-option=privacy]', privacy)
+    await p.click('#preferences .primary')
+    assert.deepEqual(await markers.allTextContents(), privacy ? [] : ['外网已断开'])
+  }
+})
+
+for (const history of [undefined, []])
+  test('only missing history events fall back to recent, events=' + JSON.stringify(history), async (t) => {
+    const { p } = await open(t, 'overview', 'light', 1440, { events: history, recent })
+    assert.deepEqual(
+      await p.locator('#plot-area .event-marker title').allTextContents(),
+      history ? [] : ['recent-only']
+    )
+  })
+
+test('traffic JSON excludes event payloads', async (t) => {
+  const { p } = await open(t, 'overview', 'light', 1440, { events, recent })
+  for (const privacy of [false, true]) {
+    if (privacy) {
+      await p.click('.sidebar [data-action=preferences]')
+      await p.check('[data-option=privacy]')
+      await p.click('#preferences .primary')
+    }
+    await p.click('.export')
+    const [file] = await Promise.all([p.waitForEvent('download'), p.click('[data-save=json]')])
+    const body = await readFile(await file.path(), 'utf8')
+    assert.ok(!Object.hasOwn(JSON.parse(body), 'events'))
+    assert.doesNotMatch(body, /private-detail|recent-only|wan\.down/)
+    await p.keyboard.press('Escape')
+  }
+})
+
+async function analyticsQuery(p, action) {
+  const body = (r) => JSON.parse(new URLSearchParams(r.postData()).get('request'))
+  const [request] = await Promise.all([
+    p.waitForRequest(
+      (r) => r.url().endsWith('/api') && body(r).method === 'analytics.report' && !!body(r).args.compare
+    ),
+    action()
+  ])
+  return body(request).args
+}
+
+test('analytics sends exact edited fall-back endpoints', async (t) => {
+  const clock = Date.parse('2026-11-01T06:37:42Z') / 1000
+  const { p } = await open(t, 'overview', 'light', 1440, { clock })
+  await analyticsQuery(p, () => p.goto('http://localhost/#analytics'))
+  for (const month of [false, true]) {
+    await p.click('#calendar')
+    if (month) {
+      await p.click('[data-quick=month]')
+      await p.fill('#to', '2026-11-01T01:37:41')
+    } else await p.fill('#from', '2026-11-01T01:27:43')
+    const { from, to } = await analyticsQuery(p, () => p.click('#date-form [type=submit]'))
+    assert.deepEqual([from, to], month ? [clock - 9462, clock - 1] : [clock - 599, clock])
+  }
+})
+
+test('history markers remain available on summary failure', async (t) => {
+  const { p } = await open(t, 'overview', 'light', 1440, { events })
+  assert.ok(await p.isVisible('#summary-error'))
+  assert.deepEqual(await p.locator('#plot-area .event-marker title').allTextContents(), ['外网已断开'])
+})
+
+test('full history and recent event windows remain independent', async (t) => {
+  const { p } = await open(t, 'overview', 'dark', 1440, {
+    events: Array.from({ length: 256 }, (_, i) => ({ at: now - 512 + 2 * i, message: 'history-' + i })),
+    recent: Array.from({ length: 32 }, (_, i) => ({ at: now - 32 + i, message: 'recent-' + i }))
+  })
+  assert.equal(await p.locator('#plot-area .event-marker').count(), 256)
+  await p.click('[data-card=events]')
+  const rows = await p.locator('#event-list p').allTextContents()
+  assert.equal(rows.length, 32)
+  assert.match(rows[0], /recent-31$/)
+  assert.match(rows.at(-1), /recent-0$/)
+})

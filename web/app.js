@@ -44,6 +44,7 @@ const s = {
   paused: false
 }
 let data = null,
+  historyEvents = null,
   controller,
   timer,
   received = 0,
@@ -86,7 +87,7 @@ function expireSession() {
   })
   host.dispose()
   extension.dispose()
-  data = exportData = exportSvg = null
+  data = historyEvents = exportData = exportSvg = null
   renderChart(null, s)
   for (const dialog of document.querySelectorAll('dialog')) dialog.close()
   for (const id of ['feature', 'detail', 'notice', 'toast', 'dashboard', 'skeleton']) {
@@ -357,7 +358,12 @@ function beginDeviceWrite(args) {
 
 function showPeriod(from, to) {
   s.bounds = [from, to]
-  $('period').textContent = stamp(from) + ' – ' + stamp(to)
+  periodLabel(from, to)
+}
+
+function periodLabel(from, to) {
+  const format = s.range === 'custom' ? 'display' : 'full'
+  $('period').textContent = stamp(from, format) + ' – ' + stamp(to, format)
 }
 
 async function readAnalytics(method, args, signal) {
@@ -477,9 +483,10 @@ function render() {
   nav(s, shown)
   syncState()
   if (!data || s.external) return
-  s.events = s.privacy ? [] : s.info?.events || []
+  s.events = s.privacy ? [] : (historyEvents ?? s.info?.events ?? [])
   if (s.view === 'overview') overview(s, shown)
   summary(s, shown)
+  if (s.range === 'custom') periodLabel(data.from, data.to)
   distribution(s, shown)
   table(s, shown)
   renderChart(data, s)
@@ -555,7 +562,8 @@ async function load(interactive = true, explicitRange = false, preempt = explici
     })
     if ([401, 403].includes(response.status) || response.redirected) throw new Error('session')
     if (!response.headers.get('content-type')?.includes('application/json')) throw new Error('network')
-    const next = await response.json()
+    // Keep chart annotations out of traffic exports and feature contexts.
+    const { events, ...next } = await response.json()
     if (next.error) throw new Error(next.error)
     if (
       !response.ok ||
@@ -565,6 +573,7 @@ async function load(interactive = true, explicitRange = false, preempt = explici
     )
       throw new Error('network')
     if (request !== controller || version !== historyVersion) return
+    historyEvents = Array.isArray(events) ? events.map(overviewEvent) : null
     data = next
     confirmedVersion = version
     s.historyDirty = false
@@ -582,9 +591,11 @@ async function load(interactive = true, explicitRange = false, preempt = explici
       $('summary-error').hidden = !!nextInfo
       if (nextInfo?.events) nextInfo.events = nextInfo.events.map(overviewEvent)
       s.info = nextInfo
-      s.events = s.privacy ? [] : nextInfo?.events || []
       overview(s, data)
-      renderChart(data, s)
+      if (!historyEvents) {
+        s.events = s.privacy ? [] : nextInfo?.events || []
+        renderChart(data, s)
+      }
     }
     clearTimeout(timeout)
     if (s.view === 'devices' && modules[s.view]) {
@@ -724,9 +735,15 @@ function dateDialog() {
 function readLocal(field) {
   const original = Number(field.dataset.seconds)
   if (original && localInput(original) === field.value) return original
-  const seconds = +new Date(field.value) / 1000
+  const parsed = new Date(field.value)
+  const seconds = +parsed / 1000
   // Date normalizes a spring-forward gap to a different time.
-  return Number.isInteger(seconds) && localInput(seconds) === field.value ? seconds : NaN
+  if (!Number.isInteger(seconds) || localInput(seconds) !== field.value) return NaN
+  // Date chooses the first occurrence. Reuse the endpoint's offset only if
+  // the edited local time also exists at that offset.
+  const offset = new Date(original * 1000).getTimezoneOffset()
+  const preferred = seconds + (offset - parsed.getTimezoneOffset()) * 60
+  return localInput(preferred) === field.value ? preferred : seconds
 }
 $('date-form').addEventListener('submit', (e) => {
   e.preventDefault()
@@ -1034,7 +1051,7 @@ const actions = {
     $('preferences').showModal()
   },
   events: () => {
-    $('event-list').innerHTML = s.events
+    $('event-list').innerHTML = (s.info?.events || [])
       .slice()
       .sort((a, b) => b.at - a.at)
       .map(
