@@ -1,0 +1,82 @@
+package main
+
+import (
+	"context"
+	"testing"
+	"time"
+)
+
+func TestMonotonicIntervalsAndClockStep(t *testing.T) {
+	c := new(clockGuard)
+	for _, row := range []struct {
+		wall    int64
+		elapsed float64
+		want    bool
+		stable  bool
+		rebase  bool
+	}{
+		{5, 4.98, true, true, false},
+		{10, 10.03, true, true, false},
+		{60, 60, false, true, false},
+		{86400, 5, false, false, false},
+		{5, 5, false, false, false},
+		{5, 5, false, true, true},
+		{5, 5, true, true, false},
+		{-300, 4.95, false, false, false},
+		{5, 5, false, false, false},
+		{5, 5, false, true, true},
+		{5, 5, true, true, false},
+	} {
+		elapsed, ok, stable, rebase := c.elapsed(row.wall, row.elapsed, 5)
+		if ok != row.want || stable != row.stable || rebase != row.rebase || (ok && elapsed != row.elapsed) {
+			t.Error(row, elapsed, ok, stable, rebase)
+		}
+	}
+	if _, ok, stable, _ := c.check(time.Unix(0, 0), 5); ok || stable {
+		t.Fatal("accepted RTC before NTP")
+	}
+}
+
+func TestCivilSummaryMissingAndShortDays(t *testing.T) {
+	z, err := time.LoadLocation("America/Sao_Paulo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := time.Unix(civilStart(2018, 11, 4, z), 0).In(z); got.Day() != 4 || got.Hour() != 1 {
+		t.Fatal(got)
+	}
+	z, err = time.LoadLocation("America/New_York")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if civilStart(2024, 3, 11, z)-civilStart(2024, 3, 10, z) != 23*3600 {
+		t.Fatal("short day")
+	}
+	if civilStart(2024, 11, 4, z)-civilStart(2024, 11, 3, z) != 25*3600 {
+		t.Fatal("long day")
+	}
+	h := sampleHistory()
+	today, month, err := systemPeriods(context.Background(), h, time.Unix(t0, 0))
+	if err != nil || today != nil || month != nil {
+		t.Fatal(today, month, err)
+	}
+	h.add(testFrame(t0 - 5))
+	h.add(testFrame(t0))
+	today, month, err = systemPeriods(context.Background(), h, time.Unix(t0+5, 0).UTC())
+	if err != nil || today == nil || month == nil || today.Covered != 5 || today.Down != 105 || month.Covered != 10 {
+		t.Fatal(today, month, err)
+	}
+}
+func TestProfilesAndSettings(t *testing.T) {
+	for _, raw := range []string{`{"profile":"invalid"}`, `{"profile":"standard","interval":0}`, `{"interval":60}`, `{"downMbps":-1}`, `{"saveMinutes":0}`, `{"saveMinutes":1441}`} {
+		if _, err := validateSystem([]byte(raw)); err == nil {
+			t.Fatal("accepted invalid options", raw)
+		}
+	}
+	for _, p := range []string{"lite", "standard", "advanced"} {
+		c, err := validateSystem([]byte(`{"profile":"` + p + `"}`))
+		if err != nil || c.(systemConfig).Interval != 5 || profiles[p].Readings < 10000 {
+			t.Fatal(c, err)
+		}
+	}
+}
