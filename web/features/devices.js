@@ -132,6 +132,26 @@ export function mount(root, ctx) {
     closed = false,
     busy = false,
     primary
+  const baseline = new Map()
+  function syncEditor(d) {
+    if (primary !== d.key) {
+      primary = d.key
+      edit.innerHTML = editor(d)
+      baseline.clear()
+    }
+    for (const field of edit.querySelectorAll('[name]')) {
+      const k = field.name
+      const prop = field.type === 'checkbox' ? 'checked' : 'value'
+      const remote =
+        k === 'tags'
+          ? (d.profile.tags || []).join(', ')
+          : (d.profile[k] ?? (prop === 'checked' ? false : ''))
+      if (!baseline.has(k) || field[prop] === baseline.get(k)) {
+        if (field[prop] !== remote) field[prop] = remote
+        baseline.set(k, remote)
+      }
+    }
+  }
   const dead = () => closed || ctx.signal?.aborted
   function draw() {
     const q = find('[name=query]').value.trim().toLowerCase(),
@@ -175,7 +195,7 @@ export function mount(root, ctx) {
         if (d.profile.pinned) pinned.push(k)
       }
     for (const d of shown) visible.push(...d.members)
-    ctx.updateDevices({
+    ctx.updateDevices?.({
       names,
       pinned,
       visible: filter === 'all' && !q && !rows.some((d) => d.archived) ? null : visible
@@ -227,10 +247,7 @@ export function mount(root, ctx) {
       if (!valid(d) || !d.members.includes(ctx.target)) throw Error()
       replace(content, stats(data, ctx))
       status.textContent = ''
-      if (writable && primary !== d.key) {
-        primary = d.key
-        edit.innerHTML = editor(d)
-      }
+      if (writable) syncEditor(d)
       if (ctx.privacy) return
       const results = await Promise.allSettled([
         ...[...d.members].map((key) => Promise.resolve().then(() => ctx.read('alerts.history', { key }))),
@@ -272,12 +289,15 @@ export function mount(root, ctx) {
       .split(/[,，]/)
       .map((t) => t.trim())
       .filter(Boolean)
-  async function save(op, keys, profile) {
+  async function save(op, keys, profile, submitted) {
     if (dead() || busy || !writable || !keys.length) return
     busy = true
     try {
       await ctx.write('devices.' + op, profile ? { keys, profile } : { keys })
       if (dead()) return
+      if (submitted && keys[0] === primary) {
+        for (const [k, value] of submitted) baseline.set(k, value)
+      }
       selected.clear()
       ctx.toast('设备档案已更新')
       await refresh()
@@ -296,11 +316,17 @@ export function mount(root, ctx) {
   }
   edit.onsubmit = (e) => {
     e.preventDefault()
-    const f = new FormData(e.target)
-    const profile = Object.fromEntries([...f].map(([k, v]) => [k, v.trim()]))
-    profile.tags = tags(profile.tags)
-    for (const k of ['archived', 'pinned']) profile[k] = f.has(k)
-    save('update', [primary], profile)
+    const profile = {}
+    const submitted = new Map()
+    for (const field of e.target.querySelectorAll('[name]')) {
+      const k = field.name
+      const value = field.type === 'checkbox' ? field.checked : field.value
+      if (value === baseline.get(k)) continue
+      submitted.set(k, value)
+      profile[k] = k === 'tags' ? tags(value) : typeof value === 'string' ? value.trim() : value
+    }
+    if (submitted.size) save('update', [primary], profile, submitted)
+    else ctx.toast('档案没有变化')
   }
   const click = (e) => {
     const btn = e.target.closest('button')
