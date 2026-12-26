@@ -1,0 +1,15 @@
+{
+  "8339e9c": [
+    "Benchmark90DayQuery-4 247 4761851 ns/op 38448 B/op 62 allocs/op",
+    "Benchmark90DayQuery-4 244 4818871 ns/op 38448 B/op 62 allocs/op",
+    "Benchmark90DayQuery-4 250 4810125 ns/op 38448 B/op 62 allocs/op"
+  ],
+  "b84629a": [
+    "Benchmark90DayQuery-4 620 1795831 ns/op 43056 B/op 62 allocs/op",
+    "Benchmark90DayQuery-4 651 1786462 ns/op 43056 B/op 62 allocs/op",
+    "Benchmark90DayQuery-4 680 1793991 ns/op 43056 B/op 62 allocs/op",
+    "BenchmarkStorageQuarterHourCheckpoints-4 10 54350479 ns/op 56887 written-B/hour 7087496 B/op 41952 allocs/op",
+    "BenchmarkF07Idle-4 10 46433 ns/op 0.04640 cpu-ms/op 93408 B/op 92 allocs/op",
+    "BenchmarkF07Active-4 10 52535154 ns/op 24.00 cpu-ms/op 7077160 B/op 41945 allocs/op"
+  ]
+}
