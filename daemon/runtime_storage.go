@@ -33,6 +33,8 @@ type backupEntry struct {
 }
 
 type diskStatus struct {
+	LegacyBytes   int64         `json:"legacyBytes,omitempty"`
+	LegacyChanged bool          `json:"legacyChanged,omitempty"`
 	Path          string        `json:"path"`
 	Bytes         int64         `json:"bytes"`
 	Limit         int64         `json:"limit"`
@@ -71,6 +73,7 @@ type diskWorker struct {
 	status      diskStatus
 	jobs        chan diskJob
 	loaded      bool
+	prepared    bool
 	lastCompact int64
 	guards      map[string]*Store
 	rebase      atomic.Bool
@@ -154,7 +157,8 @@ func (d *diskWorker) write(ctx context.Context, r *Runtime, op string, raw json.
 			return nil, errInvalid
 		}
 		name = q.Name
-		if _, _, err := d.resolve(d.options.Load(), name); err != nil {
+		kind, base, ok := strings.Cut(name, "/")
+		if !ok || !backupName.MatchString(base) || (kind != "local" && kind != "scheduled" && kind != "manual") {
 			return nil, errInvalid
 		}
 	case "maintain":
@@ -413,6 +417,9 @@ func (s *Server) installWithPolicy(h *History, cutoff, now int64, d *diskWorker)
 }
 
 func (d *diskWorker) load(c *storageConfig, now int64) error {
+	if err := d.prepare(); err != nil {
+		return err
+	}
 	d.store.limit = int64(c.LimitMiB) * MiB
 	h := newHistory(c.Days)
 	budget := profiles[d.sys.options.Load().Profile]
@@ -484,7 +491,6 @@ func (d *diskWorker) execute(j diskJob) error {
 	if !d.sys.clock.Load() {
 		return errors.New("clock_unstable")
 	}
-	d.store.backupMountPoint = d.backupMount(c)
 	if d.rebase.Swap(false) || !d.loaded {
 		if err := d.load(d.options.Load(), now); err != nil {
 			d.loaded = false
@@ -492,6 +498,7 @@ func (d *diskWorker) execute(j diskJob) error {
 			return err
 		}
 	}
+	d.store.backupMountPoint = d.backupMount(c)
 	if j.op == "reload" {
 		d.synchronize(nil)
 		return nil

@@ -149,12 +149,16 @@ func (sys *systemService) health(r *Runtime) []Issue {
 		issues = append(issues, Issue{"info", "budget", "数据量触及内存预算，旧数据可能降精度", "关注有效覆盖时长，如有充足内存可调整运行配置。"})
 	}
 	signals := r.Signals()
+	if signals["migration.legacyBytes"] > 0 {
+		issues = append(issues, Issue{"info", "legacy", "升级前的历史归档已独立保留", "原归档不参与新配额清理。回滚前请保留原目录。"})
+	}
 	for _, v := range []struct{ key, label, advice string }{
 		{"quality.wanDown", "已观测到 WAN 离线", "检查接口载波、拨号及运营商链路。"},
 		{"quality.dnsDown", "DNS 探测异常", "检查网络质量页面中各 DNS 目标。"},
 		{"quality.ipv6Down", "IPv6 探测异常", "检查前缀分配和 IPv6 路由。"},
 		{"nikki.down", "Nikki 控制器不可用", "核对服务与控制器地址及授权。"},
 		{"state.failed", "设备、事件或模块状态未写入", "检查配置分区可用空间、写权限和状态大小。"},
+		{"migration.diverged", "旧版归档有新增或变更，两个版本的历史已分开保留", "核对旧版运行时段，切勿将两个版本的重叠流量相加。"},
 		{"runtime.eventDrops", "事件积压超过处理上限，部分通知可能缺失", "检查系统负载和外部服务。参考状态中的丢弃计数。"},
 	} {
 		if signals[v.key] > 0 {
