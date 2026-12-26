@@ -33,11 +33,14 @@ function exchange(payload, write) {
 		if (!lib)
 			return ubus.call('wrtflow', write ? 'manage' : 'read', { request: payload })?.response;
 
-		sock = lib.connect({ path: write ? '/var/run/wrtflow/manage.sock' : '/var/run/wrtflow/data.sock' });
+		sock = lib.connect({ path: write ? '/var/run/wrtflow/manage.sock' : '/var/run/wrtflow/data.sock' }, null, null, 1000);
 		if (!sock)
 			return null;
-		sock.setopt(lib.SOL_SOCKET, lib.SO_SNDTIMEO, { sec: 2, usec: 0 });
-		sock.setopt(lib.SOL_SOCKET, lib.SO_RCVTIMEO, { sec: write ? 15 : 6, usec: 0 });
+		if (!sock.setopt(lib.SOL_SOCKET, lib.SO_SNDTIMEO, { sec: 2, usec: 0 }) ||
+		    !sock.setopt(lib.SOL_SOCKET, lib.SO_RCVTIMEO, { sec: write ? 15 : 6, usec: 0 })) {
+			sock.close();
+			return null;
+		}
 		payload += '\n';
 		if (sock.send(payload) != length(payload)) {
 			sock.close();
