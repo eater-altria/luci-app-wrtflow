@@ -234,6 +234,18 @@ func (cfg *trafficSettings) readTraffic(ctx context.Context, r *Runtime, op stri
 			return
 		}
 		part := func(b Bytes, l, u int64) Bytes { return b.part(l-f.Start, u-f.Start, f.End-f.Start) }
+		// Match the dashboard's integer prefix differences per physical MAC.
+		// First limits bytes, never the frame's client-meter coverage.
+		devicePart := func(v Value, l, u int64) Bytes {
+			if l == f.Start && u == f.End {
+				return v.Bytes
+			}
+			start := counterStart(f, h.entities[v.Key].First)
+			if u <= start {
+				return Bytes{}
+			}
+			return v.part(max(l, start)-start, u-start, f.End-start)
+		}
 		var wan, router Bytes
 		var wOK, rOK bool
 		for _, v := range f.Values {
@@ -276,8 +288,10 @@ func (cfg *trafficSettings) readTraffic(ctx context.Context, r *Runtime, op stri
 				key = "devices"
 			}
 			m := meters[key]
-			m.add(part(v.Bytes, a, z))
-			if key != "devices" {
+			if key == "devices" {
+				m.add(devicePart(v, a, z))
+			} else {
+				m.add(part(v.Bytes, a, z))
 				m.Seconds += z - a
 			}
 			meters[key] = m
@@ -297,7 +311,7 @@ func (cfg *trafficSettings) readTraffic(ctx context.Context, r *Runtime, op stri
 			w, b := part(wan, l, u), part(router, l, u)
 			for _, v := range f.Values {
 				if strings.HasPrefix(v.Key, "d:") {
-					b.add(part(v.Bytes, l, u))
+					b.add(devicePart(v, l, u))
 				}
 			}
 			bin.Down += int64(w.Down) - int64(b.Down)
