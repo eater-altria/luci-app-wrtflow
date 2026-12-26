@@ -102,6 +102,12 @@
               <div class="tooltip" id="tooltip" hidden></div>
               <div id="chart-empty" class="empty">正在读取采样记录…</div>
             </div>
+            <div class="plot-tools">
+              <button id="peak" class="text-button" title="定位最高采样点"></button>
+              <button id="zoom-in" aria-label="放大时段"><i data-icon="plus"></i></button>
+              <button id="zoom-out" aria-label="缩小时段"><i data-icon="minus"></i></button>
+              <button id="reset-zoom" aria-label="重置缩放"><i data-icon="rotate-ccw"></i></button>
+            </div>
             <div class="chart-foot">
               <div class="legend" role="group" aria-label="显示曲线">
                 <button data-line="down" aria-pressed="true"><span class="key down"></span>下载</button>
@@ -204,9 +210,11 @@
     </div>
     <p class="note" id="export-info"></p>
     <div class="choices">
-      <button data-save="series"><i data-icon="chart-line"></i>当前趋势<i data-icon="download"></i></button>
-      <button data-save="devices"><i data-icon="monitor-smartphone"></i>终端设备<i data-icon="download"></i></button>
-      <button data-save="interfaces"><i data-icon="ethernet-port"></i>网络接口<i data-icon="download"></i></button>
+      <button data-save="svg"><i data-icon="image"></i>趋势图 SVG<i data-icon="download"></i></button>
+      <button data-save="json"><i data-icon="file-json"></i>流量数据 JSON<i data-icon="download"></i></button>
+      <button data-save="series"><i data-icon="chart-line"></i>当前趋势 CSV<i data-icon="download"></i></button>
+      <button data-save="devices"><i data-icon="monitor-smartphone"></i>终端设备 CSV<i data-icon="download"></i></button>
+      <button data-save="interfaces"><i data-icon="ethernet-port"></i>网络接口 CSV<i data-icon="download"></i></button>
     </div>
   </dialog>
   <script>/*__JS__*/</script>

@@ -3,7 +3,7 @@ import { connect, request as readAPI } from './api.js'
 import { views, resolveRoute } from './views.js'
 import { featureHost } from './host.js'
 import { $, icon, esc, datesFor, stamp, quickDates, csv, rowName, total } from './lib.js'
-import { chart } from './chart.js'
+import { chart, exportPlot } from './chart.js'
 import { nav, summary, distribution, table, devices, interfaces, help, title } from './panels.js'
 
 for (const node of document.querySelectorAll('[data-icon]')) node.outerHTML = icon(node.dataset.icon)
@@ -191,7 +191,7 @@ async function load(interactive = true) {
     $('error').hidden = true
     render()
     clearTimeout(timeout)
-    if (s.view === 'devices') await extension.update(modules.devices, ctx())
+    if (s.view === 'devices') await extension.update(modules[s.view], ctx())
   } catch (err) {
     if (request !== controller) return
     if (
@@ -240,7 +240,7 @@ function route() {
   if (s.external && !s.available.has(s.view)) Object.assign(s, resolveRoute('#overview'))
   failure = false
   $('feature').hidden = !s.external
-  $('device-extension').hidden = s.view !== 'devices' || !modules.devices
+  $('device-extension').hidden = s.view !== 'devices' || !modules[s.view]
   $('overview-cards').hidden = s.view !== 'overview'
   $('notice').hidden =
     $('detail').hidden =
@@ -307,9 +307,11 @@ $('date-form').addEventListener('submit', (e) => {
   range('custom', [a, b])
 })
 
-let exportData = null
+let exportData = null,
+  exportSvg
 function exportDialog() {
   if (!data) return
+  exportSvg = exportPlot()
   exportData = data
   $('export-info').textContent =
     title(s, data) +
@@ -320,11 +322,15 @@ function exportDialog() {
     '。流量按字节导出。'
   for (const b of document.querySelectorAll('[data-save]')) {
     b.disabled =
-      b.dataset.save === 'series'
-        ? !data.covered
-        : b.dataset.save === 'devices'
-          ? !devices(data).length
-          : !interfaces(data).length
+      b.dataset.save === 'svg'
+        ? !exportSvg
+        : b.dataset.save === 'json'
+          ? false
+          : b.dataset.save === 'series'
+            ? !data.covered
+            : b.dataset.save === 'devices'
+              ? !devices(data).length
+              : !interfaces(data).length
   }
   $('download').showModal()
 }
@@ -333,6 +339,8 @@ function save(kind) {
   if (!d) return
   const from = stamp(d.from, 'export'),
     to = stamp(d.to, 'export')
+  if (kind === 'svg') return download(exportSvg, 'image/svg+xml', 'trend.svg')
+  if (kind === 'json') return download(JSON.stringify(d), 'application/json', 'traffic.json')
   const rows =
     kind === 'series'
       ? [
@@ -373,11 +381,17 @@ function save(kind) {
             total(r)
           ])
         ]
-  const blob = new Blob([csv(rows)], { type: 'text/csv;charset=utf-8' })
+  download(
+    csv(rows),
+    'text/csv',
+    kind + '-' + from.replace(/[-: ]/g, '') + '-' + to.replace(/[-: ]/g, '') + '.csv'
+  )
+}
+function download(content, mime, name) {
+  const blob = new Blob([content], { type: mime + ';charset=utf-8' })
   const link = document.createElement('a')
   link.href = URL.createObjectURL(blob)
-  link.download =
-    'wrtflow-' + kind + '-' + from.replace(/[-: ]/g, '') + '-' + to.replace(/[-: ]/g, '') + '.csv'
+  link.download = 'wrtflow-' + name
   document.body.append(link)
   link.click()
   link.remove()

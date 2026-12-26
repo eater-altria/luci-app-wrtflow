@@ -1,0 +1,84 @@
+import './shell-build.mjs'
+import { chromium } from 'playwright-core'
+import { once } from 'node:events'
+import { readFile } from 'node:fs/promises'
+import assert from 'node:assert/strict'
+import { preview } from '../tools/preview.mjs'
+
+process.chdir('build/shell')
+const server = preview()
+server.listen(0, '127.0.0.1')
+await once(server, 'listening')
+const origin = 'http://127.0.0.1:' + server.address().port
+const browser = await chromium.launch({ channel: process.env.CHROME_CHANNEL || 'chrome' })
+const errors = []
+try {
+  const p = await browser.newPage({ viewport: { width: 1440, height: 900 }, timezoneId: 'Asia/Shanghai' })
+  p.setDefaultTimeout(5000)
+  p.on('pageerror', (e) => errors.push(e.message))
+  await p.route('**/session', (r) => r.fulfill({ json: { version: 1, data: { writable: false } } }))
+  await p.route('**/api', (r) => {
+    const body = JSON.parse(new URLSearchParams(r.request().postData()).get('request'))
+    assert.equal(body.method, 'system.summary')
+    assert.equal(body.args.zone, 'Asia/Shanghai')
+    return r.fulfill({
+      json: {
+        version: 1,
+        data: {
+          today: { covered: 20, down: 2000, up: 300 },
+          month: null,
+          online: 8,
+          downMbps: 500,
+          upMbps: 100,
+          signals: { 'quality.rtt': 15 },
+          events: [{ at: Math.floor(Date.now() / 1000) - 60, kind: 'wan.down', message: '<b>断网</b>' }],
+          issues: [],
+          activeAlerts: 0
+        }
+      }
+    })
+  })
+  await p.goto(origin)
+  await p.waitForSelector('#dashboard[aria-busy=false]')
+  const max = () => p.getAttribute('#plot-area', 'aria-valuemax').then(Number)
+  const before = await max()
+  await p.click('#zoom-in')
+  assert.ok((await max()) < before)
+  await p.dblclick('#plot-area')
+  assert.equal(await max(), before)
+  await p.click('#peak')
+  assert.ok(await p.isVisible('#tooltip'))
+  async function exported(kind) {
+    await p.click('[data-action=export]')
+    const [file] = await Promise.all([p.waitForEvent('download'), p.click('[data-save=' + kind + ']')])
+    return readFile(await file.path(), 'utf8')
+  }
+  assert.match(await exported('svg'), /<svg xmlns=/)
+  assert.ok(JSON.parse(await exported('json')).series.length)
+  const go = (v) => p.click('#navigation [data-view=' + v + ']')
+  await go('quality')
+  await p.fill('#feature input', 'draft')
+  await p.click('[data-range=hour]')
+  await p.waitForFunction(() => document.querySelector('#feature output').textContent === '3600')
+  assert.equal(await p.inputValue('#feature input'), 'draft')
+  await go('analytics')
+  await p.click('.multi-chart button')
+  assert.ok(await p.evaluate(() => window.aborted && window.cleaned && window.selected === 'd:1'))
+  assert.equal(await p.locator('.multi-chart x').count(), 0)
+  assert.equal((await p.getAttribute('.multi-chart g path', 'd')).split('M').length, 3)
+  await go('devices')
+  await p.waitForFunction(() => !!window.updateDevices)
+  await p.evaluate(() => {
+    const keys = Array.from(document.querySelectorAll('#rows tr'), (e) => e.dataset.target).slice(0, 2)
+    window.updateDevices({ visible: keys, pinned: [keys[1]], names: { [keys[1]]: 'Alias' } })
+  })
+  assert.equal(await p.locator('#rows tr').count(), 2)
+  assert.match(await p.innerText('#rows tr:first-child'), /Alias/)
+  await p.fill('#search', 'Alias')
+  assert.equal(await p.locator('#rows tr').count(), 1)
+  assert.deepEqual(errors, [])
+  console.log('feature lifecycle, device filters, chart interaction and exports passed')
+} finally {
+  await browser.close()
+  server.close()
+}
