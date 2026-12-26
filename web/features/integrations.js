@@ -55,7 +55,7 @@ function mqttFields(m = {}) {
       check('cleanup', '清空代理上的保留数据并暂停发布', m.cleanup) +
       `<p>勾选并保存后查看上方清理状态。如需核查，请先处理历史主题。等清理完成后，再取消清理并关闭或迁移。</p>
     </details>
-    <p data-cleanup-alert hidden>已勾选清理。保存将删除保留数据并暂停发布。</p>
+    <p data-cleanup-alert hidden>清理会删除保留数据并暂停发布。每次保存前请重新确认。</p>
     <div data-cleanup-confirm hidden>` +
       check('confirmCleanup', '确认删除独占设备 ID「' + esc(m.id ?? 'wrtflow') + '」的保留数据', false) +
       `</div>
@@ -80,7 +80,7 @@ function mqttTransport(form, saved, changed) {
   if (!mqtt.checked) cleanup.checked = false
   if (changed !== confirmCleanup) confirmCleanup.checked = false
   form.querySelector('[data-cleanup-alert]').hidden = !cleanup.checked
-  form.querySelector('[data-cleanup-confirm]').hidden = !cleanup.checked || !!saved.cleanup
+  form.querySelector('[data-cleanup-confirm]').hidden = !cleanup.checked
   form.querySelector('[data-mqtt-off]').hidden = mqtt.checked || !saved.url
 }
 
@@ -120,8 +120,7 @@ function mqttError(c, saved, confirmed) {
   if (m.cleanup && !saved?.url) return ['cleanup', '首次配置请取消清理，先保存 Broker 地址。']
   if (m.cleanup && (m.url !== saved.url || m.id !== saved.id))
     return ['cleanup', '请先取消清理，单独保存并核对代理地址与设备 ID。']
-  if (m.cleanup && !saved.cleanup && !confirmed)
-    return ['confirmCleanup', '请核对设备 ID 并确认删除保留数据。']
+  if (m.cleanup && !confirmed) return ['confirmCleanup', '请核对设备 ID 并确认删除保留数据。']
 }
 function sameCredentials(m, saved) {
   return ['username', 'password'].every((k) => m[k] === (saved?.[k] ? mask : ''))
@@ -159,6 +158,8 @@ function fields(c) {
 }
 function collect(form, saved) {
   const f = new FormData(form)
+  // Consume the confirmation before validation or any asynchronous write.
+  form.elements.confirmCleanup.checked = false
   const entities = f
     .get('entities')
     .split(',')

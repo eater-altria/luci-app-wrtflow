@@ -84,6 +84,7 @@ test('stale summary cannot confirm another broker', async (t) => {
 test('write conflicts lock the draft until explicit reload, including a late server switch', async (t) => {
   const page = await fixture(t)
   for (const action of ['[type=submit]', '[role=status] button']) {
+    if (action === '[type=submit]') await page.check('[name=confirmCleanup]')
     await page.evaluate(() => {
       window.server = server === 'A' ? 'B' : 'A'
     })
@@ -445,3 +446,72 @@ test('MQTT historical review rejects draft credentials', async (t) => {
   await review.click()
   assert.deepEqual(await page.evaluate(() => writes), [{ ref: 'a'.repeat(32), confirm: 'verified' }])
 })
+
+for (const scheme of ['light', 'dark']) {
+  test('MQTT cleanup consumes confirmation on every save and scope change ' + scheme, async (t) => {
+    const page = await maskedEditor(t, scheme)
+    const confirm = page.locator('[name=confirmCleanup]')
+    await page.click('[data-mqtt-cleanup] summary')
+    await page.check('[name=cleanup]')
+    await confirm.check()
+    await page.click('[data-mqtt-save]')
+    assert.equal(await page.evaluate(() => saved.length), 1)
+    await page.fill('[name=entities]', 'wan, i:extra')
+    await page.click('[type=submit]')
+    assert.equal(await page.evaluate(() => saved.length), 1)
+    assert.ok(await confirm.isVisible())
+    assert.equal(await confirm.isChecked(), false)
+    assert.match(await page.innerText('[data-mqtt-note]'), /确认删除/)
+    await confirm.check()
+    await page.uncheck('[name=metric_quality]')
+    assert.equal(await confirm.isChecked(), false)
+    await page.click('[data-mqtt-save]')
+    assert.equal(await page.evaluate(() => saved.length), 1)
+    await confirm.check()
+    await page.click('[type=submit]')
+    assert.deepEqual(await page.evaluate(() => saved.map((c) => c.entities)), [['wan'], ['wan', 'i:extra']])
+    assert.equal(await confirm.isChecked(), false)
+    await page.click('[data-mqtt-save]')
+    assert.equal(await page.evaluate(() => saved.length), 2)
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 320)
+    await page.evaluate(async () => {
+      ctx.writable = false
+      await refresh()
+    })
+    assert.equal(await confirm.count(), 0)
+    await page.evaluate(() => document.querySelector('form').requestSubmit())
+    assert.equal(await page.evaluate(() => saved.length), 2)
+  })
+
+  test('MQTT cleanup consumes confirmation on forbidden and preserves draft ' + scheme, async (t) => {
+    const page = await maskedEditor(t, scheme)
+    await page.evaluate(() => {
+      window.denied = true
+      ctx.save = async (_, c) => {
+        saved.push(c)
+        if (denied) throw Error('forbidden')
+        return c
+      }
+    })
+    await page.fill('[name=entities]', 'wan, i:extra')
+    await page.click('[data-mqtt-cleanup] summary')
+    await page.check('[name=cleanup]')
+    const confirm = page.locator('[name=confirmCleanup]')
+    await confirm.check()
+    await page.click('[type=submit]')
+    assert.equal(await page.evaluate(() => saved.length), 1)
+    assert.equal(await confirm.isChecked(), false)
+    assert.ok(await page.isChecked('[name=cleanup]'))
+    assert.equal(await page.inputValue('[name=entities]'), 'wan, i:extra')
+    await page.evaluate(() => {
+      window.denied = false
+    })
+    await page.click('[data-mqtt-save]')
+    assert.equal(await page.evaluate(() => saved.length), 1)
+    await confirm.focus()
+    await page.keyboard.press('Space')
+    await page.click('[data-mqtt-save]')
+    assert.equal(await page.evaluate(() => saved.length), 2)
+    assert.equal(await page.evaluate(() => JSON.stringify(saved[0]) === JSON.stringify(saved[1])), true)
+  })
+}
