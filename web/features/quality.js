@@ -88,7 +88,8 @@ function editor(form, c) {
     row.innerHTML = `<legend>探测目标</legend><label>标识<input name="id" required maxlength="24" pattern="[a-zA-Z0-9_\\-]{1,24}" value="${esc(t.id)}"></label>
  <label>协议<select name="kind">${['http', 'tcp', 'dns', 'icmp'].map((k) => '<option ' + (t.kind === k ? 'selected' : '') + '>' + k + '</option>').join('')}</select></label>
  ${field('url', '', t.url)}<label>查询域名<input name="domain" maxlength="253" value="${esc(t.domain)}"></label>
- ${field('proxy', 'HTTP 代理地址（留空直连）', t.proxy?.url)}<button type="button">删除目标</button>`
+ ${toggle('useProxy', '使用 HTTP 代理', Boolean(t.proxy?.url))}
+ ${field('proxy', 'HTTP 代理地址', t.proxy?.url)}<button type="button">删除目标</button>`
     box.append(row)
     const f = row.elements
     f.url.required = true
@@ -97,7 +98,9 @@ function editor(form, c) {
       f.domain.disabled = k !== 'dns'
       f.domain.required = !f.domain.disabled
       f.domain.parentElement.hidden = f.domain.disabled
-      f.proxy.disabled = k !== 'http'
+      f.useProxy.parentElement.hidden = k !== 'http'
+      f.proxy.disabled = k !== 'http' || !f.useProxy.checked
+      f.proxy.required = !f.proxy.disabled
       f.proxy.parentElement.hidden = f.proxy.disabled
       f.url.parentElement.firstChild === f.url && f.url.before(document.createTextNode(' '))
       f.url.parentElement.firstChild.textContent = {
@@ -107,6 +110,7 @@ function editor(form, c) {
         dns: 'DNS 服务器（IP:端口）'
       }[k]
     }
+    f.useProxy.onchange = sync
     f.kind.onchange = () => {
       f.url.value = ''
       sync()
@@ -117,7 +121,7 @@ function editor(form, c) {
         for (const input of [x.elements.url, x.elements.proxy])
           if (input.value === '********') {
             input.value = ''
-            input.required = true
+            input.required = !input.disabled
           }
       }
       row.remove()
@@ -165,7 +169,9 @@ function payload(form) {
 export async function mount(root, ctx) {
   root.innerHTML =
     '<div class="wq"><div role="status">正在读取网络质量…</div><div class="wq-report"></div>' +
-    (ctx.writable ? '<button type="button" disabled>立即测速</button><form hidden></form>' : '') +
+    (ctx.writable && !ctx.privacy
+      ? '<button type="button" disabled>立即测速</button><form hidden></form>'
+      : '') +
     '</div>'
   const output = root.querySelector('.wq-report'),
     status = root.querySelector('[role=status]'),
