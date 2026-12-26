@@ -447,6 +447,21 @@ test('devices shell integration', async (t) => {
         assert.match(await page.evaluate(() => messages.at(-1)), message)
       }
     })
+    await t.test('polling preserves keyboard focus and disclosure state without scrolling', async () => {
+      await page.setViewportSize({ width: 320, height: 660 })
+      await relatedFixture()
+      for (const title of ['档案资料', '在线时间线', 'IP 历史', '当前连接', '关联告警', '所选时段服务']) {
+        const summary = page.locator('summary').filter({ hasText: title })
+        await summary.focus()
+        await page.keyboard.press('Enter')
+        const top = await page.evaluate(() => window.scrollY)
+        await page.evaluate(() => refresh())
+        assert.equal(await page.evaluate(() => document.activeElement.textContent), title)
+        assert.equal(await summary.evaluate((el) => el.parentElement.open), true)
+        assert.equal(await page.evaluate(() => window.scrollY), top)
+        await page.keyboard.press('Space')
+      }
+    })
     const shell = process.env.WRTFLOW_WEB || 'web'
     if (existsSync(shell + '/host.js')) {
       await t.test('host lifecycle and application device mapping', async () => {

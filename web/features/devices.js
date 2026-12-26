@@ -38,7 +38,7 @@ const glyph = (d) =>
 const line = (title, value) =>
   `<div class="dv-line"><span>${esc(title)}</span><strong>${esc(value)}</strong></div>`
 const section = (title, rows, empty = '暂无记录') =>
-  `<details><summary>${esc(title)}</summary>${rows || `<p>${empty}</p>`}</details>`
+  `<details data-section="${esc(title)}"><summary>${esc(title)}</summary>${rows || `<p>${empty}</p>`}</details>`
 const textFields = {
   name: ['名称', 64],
   group: ['分组', 32],
@@ -366,9 +366,18 @@ export function mount(root, ctx) {
   }
 
   function replace(el, html) {
-    const opens = [...el.querySelectorAll('details')].map((x) => x.open)
+    const selector = 'details[data-section]'
+    const open = new Set([...el.querySelectorAll(selector + '[open]')].map((x) => x.dataset.section))
+    const active = document.activeElement
+    const focused =
+      el.contains(active) && active.matches('summary') ? active.parentElement.dataset.section : null
     el.innerHTML = html
-    el.querySelectorAll('details').forEach((x, i) => (x.open = !!opens[i]))
+    let restore
+    for (const section of el.querySelectorAll(selector)) {
+      section.open = open.has(section.dataset.section)
+      if (section.dataset.section === focused) restore = section.querySelector('summary')
+    }
+    restore?.focus({ preventScroll: true })
   }
   async function refresh() {
     if (dead()) return
