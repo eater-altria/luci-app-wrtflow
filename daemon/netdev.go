@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,6 +11,7 @@ import (
 	"os/exec"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -23,6 +25,14 @@ const (
 var validInterface = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,14}$`)
 var validNetwork = regexp.MustCompile(`^[a-zA-Z0-9_]{1,32}$`)
 
+type boundedOutput struct{ buf bytes.Buffer }
+
+func (b *boundedOutput) Write(p []byte) (int, error) {
+	if len(p) > 2<<20-b.buf.Len() {
+		return 0, errors.New("command_output_limit")
+	}
+	return b.buf.Write(p)
+}
 func command(input string, bin string, args ...string) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 1800*time.Millisecond)
 	defer cancel()
@@ -30,13 +40,13 @@ func command(input string, bin string, args ...string) ([]byte, error) {
 	if input != "" {
 		cmd.Stdin = strings.NewReader(input)
 	}
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-	buf, err := cmd.Output()
-	if err != nil {
-		return nil, fmt.Errorf("%s: %w: %.320s", bin, err, strings.TrimSpace(stderr.String()))
+	var out boundedOutput
+	cmd.Stdout = &out
+	cmd.WaitDelay = 200 * time.Millisecond
+	if err := cmd.Run(); err != nil {
+		return nil, errors.New("command_failed")
 	}
-	return buf, nil
+	return out.buf.Bytes(), nil
 }
 
 type Address struct {
@@ -44,6 +54,10 @@ type Address struct {
 	Mask    int    `json:"mask"`
 }
 type Network struct {
+	Name     string `json:"interface"`
+	Protocol string `json:"proto"`
+	Uptime   int64  `json:"uptime"`
+
 	Up       bool      `json:"up"`
 	Device   string    `json:"device"`
 	L3       string    `json:"l3_device"`
@@ -52,21 +66,36 @@ type Network struct {
 	Prefixes []Address `json:"ipv6-prefix-assignment"`
 }
 
-func network(logical string) (Network, error) {
-	var n Network
-	if !validNetwork.MatchString(logical) {
-		return n, errors.New("bad UCI network name")
+func (n *Network) UnmarshalJSON(data []byte) error {
+	type plain Network
+	var doc struct {
+		*plain
+		Assigned []struct {
+			Address string
+			Mask    int
+			Local   Address `json:"local-address"`
+		} `json:"ipv6-prefix-assignment"`
 	}
-	data, err := command("", "ubus", "call", "network.interface."+logical, "status")
-	if err != nil {
-		return n, err
+	doc.plain = (*plain)(n)
+	if err := json.Unmarshal(data, &doc); err != nil {
+		return err
 	}
-	err = json.Unmarshal(data, &n)
-	return n, err
+	n.Prefixes = nil
+	for _, p := range doc.Assigned {
+		n.Prefixes = append(n.Prefixes, Address{p.Address, p.Mask})
+		if p.Local.Address != "" {
+			if p.Local.Mask == 0 {
+				p.Local.Mask = p.Mask
+			}
+			n.IPv6 = append(n.IPv6, p.Local)
+		}
+	}
+	return nil
 }
 
 func (n Network) prefixes() []netip.Prefix {
 	var ranges []netip.Prefix
+	seen := map[netip.Prefix]bool{}
 	for _, addrs := range [][]Address{n.IPv4, n.IPv6, n.Prefixes} {
 		for _, a := range addrs {
 			ip, err := netip.ParseAddr(a.Address)
@@ -77,14 +106,13 @@ func (n Network) prefixes() []netip.Prefix {
 			if !p.IsValid() {
 				continue
 			}
-			found := false
-			for _, r := range ranges {
-				if r == p.Masked() {
-					found = true
-				}
+			p = p.Masked()
+			if !seen[p] {
+				seen[p] = true
+				ranges = append(ranges, p)
 			}
-			if !found && len(ranges) < 16 {
-				ranges = append(ranges, p.Masked())
+			if len(ranges) > 64 {
+				return ranges
 			}
 		}
 	}
@@ -96,12 +124,21 @@ func (n Network) prefixes() []netip.Prefix {
 // Egress sees replies after NAT and also includes transparent proxy replies.
 // No fw4 chain, policy, mark, verdict or packet is changed.
 func rulesFor(lan Network, relays ...relayMatch) (string, error) {
-	if !lan.Up || !validInterface.MatchString(lan.L3) {
+	return edgeRules([]Network{lan}, nil, relays)
+}
+func edgeRules(lans []Network, exclude []string, relays []relayMatch) (string, error) {
+	var nets []netip.Prefix
+	if len(lans) == 0 {
 		return "", errors.New("LAN not ready")
 	}
-	nets := lan.prefixes()
-	if len(nets) == 0 {
-		return "", errors.New("no unicast prefix on LAN")
+	for _, lan := range lans {
+		if !lan.Up || !validInterface.MatchString(lan.L3) {
+			return "", errors.New("LAN not ready")
+		}
+		nets = append(nets, lan.prefixes()...)
+	}
+	if len(nets) == 0 || len(nets) > 64 {
+		return "", errors.New("LAN prefix count")
 	}
 	var declarations, up, down strings.Builder
 	for _, v6 := range []bool{false, true} {
@@ -127,24 +164,43 @@ func rulesFor(lan Network, relays ...relayMatch) (string, error) {
 			}
 			name := dir + suffix
 			fmt.Fprintf(&declarations, "set %s { type ether_addr . %s; flags dynamic,timeout; timeout 30m; size %d; counter; }\n", name, kind, setCapacity)
+			for _, p := range exclude {
+				cidr, err := netip.ParsePrefix(p)
+				if err != nil {
+					return "", errInvalid
+				}
+				if cidr.Addr().Is6() == v6 {
+					fmt.Fprintf(chain, "%s %s %s return\n%s %s %s return\n", family, key, cidr, family, other, cidr)
+				}
+			}
 			writeRelays(chain, relays, family, name, key, other)
 			// Separate return rules allow overlapping delegated IPv6 prefixes.
 			for _, cidr := range append(skip, local...) {
 				fmt.Fprintf(chain, "%s %s %s return\n", family, other, cidr)
 			}
-			for _, cidr := range local {
-				fmt.Fprintf(chain, "%s %s %s update @%s { ether %s . %s %s } return\n", family, key, cidr, name, key, family, key)
+			for _, lan := range lans {
+				dev := "iifname"
+				if dir == "down" {
+					dev = "oifname"
+				}
+				for _, p := range lan.prefixes() {
+					if p.Addr().Is6() == v6 {
+						fmt.Fprintf(chain, "%s %q %s %s %s update @%s { ether %s . %s %s } return\n", dev, lan.L3, family, key, p, name, key, family, key)
+					}
+				}
 			}
 		}
 	}
-	return fmt.Sprintf(`table netdev %s {
-comment "%s"
-%schain from_lan { type filter hook ingress device "%s" priority -500; policy accept;
-%s}
-chain to_lan { type filter hook egress device "%s" priority 500; policy accept;
-%s}
-}
-`, tableName, tableOwner, declarations.String(), lan.L3, up.String(), lan.L3, down.String()), nil
+	var hooks strings.Builder
+	seen := map[string]bool{}
+	for i, l := range lans {
+		if seen[l.L3] {
+			continue
+		}
+		seen[l.L3] = true
+		fmt.Fprintf(&hooks, "chain rx%d { type filter hook ingress device %q priority -500; policy accept; jump from_lan; }\nchain tx%d { type filter hook egress device %q priority 500; policy accept; jump to_lan; }\n", i, l.L3, i, l.L3)
+	}
+	return fmt.Sprintf("table netdev %s {\ncomment %q\n%schain from_lan {\n%s}\nchain to_lan {\n%s}\n%s}\n", tableName, tableOwner, declarations.String(), up.String(), down.String(), hooks.String()), nil
 }
 
 type Pair struct{ MAC, IP string }
@@ -161,9 +217,13 @@ type nftElement struct {
 	} `json:"elem"`
 }
 type nftEntry struct {
+	Counter *struct {
+		Name  string
+		Bytes uint64
+	} `json:"counter"`
 	Table *struct {
-		Name, Comment string
-		Handle        uint64
+		Name, Comment, Family string
+		Handle                uint64
 	} `json:"table"`
 	Chain *struct{ Name, Dev string } `json:"chain"`
 	Set   *struct {
@@ -173,6 +233,13 @@ type nftEntry struct {
 	Rule *struct{ Chain string } `json:"rule"`
 }
 type tableSnapshot struct {
+	Family   string
+	Shape    [32]byte
+	Counters map[string]uint64
+	Devices  map[string]string
+	Sets     map[string]bool
+	Rules    int
+
 	Handle   uint64
 	Data     map[Pair]Bytes
 	Fresh    map[Pair]int64
@@ -186,17 +253,40 @@ func parseTable(buf []byte) (tableSnapshot, error) {
 	var doc struct {
 		Entries []nftEntry `json:"nftables"`
 	}
-	s := tableSnapshot{Data: map[Pair]Bytes{}, Fresh: map[Pair]int64{}}
+	s := tableSnapshot{Counters: map[string]uint64{}, Devices: map[string]string{}, Sets: map[string]bool{}, Data: map[Pair]Bytes{}, Fresh: map[Pair]int64{}}
 	if err := json.Unmarshal(buf, &doc); err != nil {
 		return s, err
 	}
+	// Exclude changing element and counter values from the structural signature.
+	var shape struct {
+		Entries []map[string]json.RawMessage `json:"nftables"`
+	}
+	if err := json.Unmarshal(buf, &shape); err != nil {
+		return s, err
+	}
+	hash := sha256.New()
+	for _, row := range shape.Entries {
+		for _, key := range []string{"rule", "chain"} {
+			if raw := row[key]; raw != nil {
+				hash.Write(raw)
+			}
+		}
+	}
+	copy(s.Shape[:], hash.Sum(nil))
 	chains, sets, rules := 0, 0, 0
 	for _, item := range doc.Entries {
+		if c := item.Counter; c != nil {
+			s.Counters[c.Name] = c.Bytes
+		}
+		if c := item.Chain; c != nil {
+			s.Devices[c.Name] = c.Dev
+		}
 		if t := item.Table; t != nil {
 			if t.Name != tableName || t.Comment != tableOwner {
 				return s, errForeign
 			}
 			s.Handle = t.Handle
+			s.Family = t.Family
 		}
 		if c := item.Chain; c != nil && (c.Name == "from_lan" || c.Name == "to_lan") {
 			chains++
@@ -209,6 +299,7 @@ func parseTable(buf []byte) (tableSnapshot, error) {
 				continue
 			}
 			sets++
+			s.Sets[set.Name] = true
 			if len(set.Elem) >= setCapacity {
 				s.Full = true
 			}
@@ -232,76 +323,126 @@ func parseTable(buf []byte) (tableSnapshot, error) {
 	if s.Handle == 0 {
 		return s, errForeign
 	}
+	s.Rules = rules
 	s.Complete = chains == 2 && sets >= 2 && rules >= 2
 	return s, nil
 }
 
-func readTable() (tableSnapshot, error) {
-	data, err := command("", "nft", "-j", "list", "table", "netdev", tableName)
+type nftOwner struct {
+	run                 func(string, string, ...string) ([]byte, error)
+	family, spec, epoch string
+	handle              uint64
+	shape               [32]byte
+	retry               time.Time
+}
+
+func (o *nftOwner) execute(input, bin string, args ...string) ([]byte, error) {
+	if o.run != nil {
+		return o.run(input, bin, args...)
+	}
+	return command(input, bin, args...)
+}
+func (o *nftOwner) read() (tableSnapshot, error) {
+	data, err := o.execute("", "nft", "-j", "list", "table", o.family, tableName)
 	if err != nil {
 		return tableSnapshot{}, err
 	}
-	return parseTable(data)
+	s, err := parseTable(data)
+	if err == nil && s.Family != o.family {
+		return tableSnapshot{}, errForeign
+	}
+	return s, err
 }
-
-type Meter struct {
-	installed string
-	handle    uint64
-	prev      map[Pair]Bytes
-	retry     int64
-}
-
-func (m *Meter) clear() {
-	if m.installed == "" {
+func (o *nftOwner) clear() {
+	if o.handle == 0 {
 		return
 	}
-	s, err := readTable()
-	if err == nil && s.Handle == m.handle {
-		if _, err = command("", "nft", "delete", "table", "netdev", tableName); err != nil {
+	s, err := o.read()
+	if err == nil && s.Handle == o.handle {
+		if _, err = o.execute("", "nft", "delete", "table", o.family, "handle", strconv.FormatUint(o.handle, 10)); err != nil {
 			logErr("cleanup", err)
 		}
 	}
-	m.installed = ""
-	m.handle = 0
-	m.prev = nil
+	o.handle = 0
+	o.spec = ""
+}
+func (o *nftOwner) sync(family, spec, epoch string, valid func(tableSnapshot) bool) (tableSnapshot, string) {
+	o.family = family
+	if spec == "" {
+		o.clear()
+		return tableSnapshot{}, "lan"
+	}
+	if time.Now().Before(o.retry) && epoch == o.epoch {
+		return tableSnapshot{}, "unavailable"
+	}
+	s, err := o.read()
+	if err == nil && s.Handle == o.handle && o.spec == spec && o.epoch == epoch && o.shape == s.Shape && valid(s) {
+		return s, ""
+	}
+	o.epoch = epoch
+	pre := "create "
+	if err == nil {
+		pre = fmt.Sprintf("delete table %s handle %d\ncreate ", family, s.Handle)
+	}
+	if !errors.Is(err, errForeign) {
+		if _, err = o.execute(pre+spec, "nft", "-f", "-"); err == nil {
+			s, err = o.read()
+		}
+	}
+	if err == nil {
+		o.handle = s.Handle
+	}
+	if err != nil || !valid(s) {
+		o.retry = time.Now().Add(30 * time.Second)
+		o.spec = ""
+		return tableSnapshot{}, "unavailable"
+	}
+	o.handle = s.Handle
+	o.shape = s.Shape
+	o.spec = spec
+	o.retry = time.Time{}
+	return s, "starting"
 }
 
-func (m *Meter) sample(lan Network, now int64, relays []relayMatch) (map[Pair]Bytes, map[Pair]int64, string) {
-	if now < m.retry {
-		return nil, nil, "unavailable"
-	}
-	spec, err := rulesFor(lan, relays...)
-	if err != nil {
-		m.clear()
-		return nil, nil, "lan"
-	}
-	s, err := readTable()
-	if err != nil || m.installed != spec || s.Handle != m.handle || !s.Complete {
-		// 'create' fails if an unrelated table exists. Only replace a
-		// recognized instance, in a single atomic nft transaction.
-		preamble := "create "
-		if err == nil {
-			preamble = "delete table netdev " + tableName + "\ncreate "
+type Meter struct {
+	edge, inet nftOwner
+	prev       map[Pair]Bytes
+	counters   map[string]uint64
+}
+
+func (m *Meter) clear() { m.edge.clear(); m.inet.clear() }
+func (m *Meter) sample(lans []Network, epoch string, exclude []string, relays []relayMatch) (map[Pair]Bytes, map[Pair]int64, string) {
+	spec, _ := edgeRules(lans, exclude, relays)
+	s, status := m.edge.sync("netdev", spec, epoch, func(s tableSnapshot) bool {
+		if !s.Complete || s.Rules != strings.Count(spec, " return\n")+strings.Count(spec, " return comment ")+strings.Count(spec, "jump ") {
+			return false
 		}
-		if !errors.Is(err, errForeign) {
-			_, err = command(preamble+spec, "nft", "-f", "-")
-			if err == nil {
-				s, err = readTable()
+		for _, k := range []string{"up4", "down4", "up6", "down6"} {
+			if s.Sets[k] != strings.Contains(spec, "set "+k+" ") {
+				return false
 			}
 		}
-		if err != nil || !s.Complete {
-			logErr("netdev", err)
-			m.prev = nil
-			m.retry = now + 30
-			return nil, nil, "unavailable"
+		seen := map[string]bool{}
+		for i, l := range lans {
+			if seen[l.L3] {
+				continue
+			}
+			seen[l.L3] = true
+			if s.Devices[fmt.Sprintf("rx%d", i)] != l.L3 || s.Devices[fmt.Sprintf("tx%d", i)] != l.L3 {
+				return false
+			}
 		}
-		m.installed = spec
-		m.handle = s.Handle
-		m.prev = s.Data
-		return nil, nil, "starting"
-	}
+		return true
+	})
 	prev := m.prev
 	m.prev = s.Data
+	if status != "" {
+		return nil, nil, status
+	}
+	if s.Full {
+		m.prev = nil
+		return nil, nil, "capacity"
+	}
 	if prev == nil {
 		return nil, nil, "starting"
 	}
@@ -312,9 +453,6 @@ func (m *Meter) sample(lan Network, now int64, relays []relayMatch) (map[Pair]By
 		if d.Down > 0 || d.Up > 0 {
 			deltas[k] = d
 		}
-	}
-	if s.Full {
-		return deltas, s.Fresh, "capacity"
 	}
 	return deltas, s.Fresh, ""
 }
