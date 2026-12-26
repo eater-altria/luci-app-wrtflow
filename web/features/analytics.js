@@ -646,7 +646,21 @@ export function mount(root, ctx) {
   const exportButtons = root.querySelectorAll('[data-export]')
   let reportRevision
   const currentHistory = () => ctx.historyCurrent?.(reportRevision) ?? true
-  const unwatch = ctx.watchHistory?.(() => enableExport(false))
+  const panels = root.querySelectorAll('.an-results > article:not(.an-summary)')
+  const unwatch = ctx.watchHistory?.(waitForHistory)
+  function waitForHistory() {
+    enableExport(false)
+    heatID++
+    stopLayout?.()
+    stopLayout = null
+    heatData = report = null
+    heatRoot.replaceChildren()
+    clearIdentities()
+    for (const panel of panels) panel.hidden = true
+    el('.an-results').hidden = false
+    el('.an-summary').innerHTML = '<p>设备修改尚在核对，暂不显示分析报告。</p>'
+    status.textContent = ''
+  }
   function enableExport(enabled) {
     for (const button of exportButtons) {
       button.hidden = !!ctx.privacy
@@ -708,6 +722,7 @@ export function mount(root, ctx) {
         keys: [...chosen]
       })
       if (disposed || ctx.signal.aborted || serial !== id) return
+      if (ctx.historyCurrent?.(revision) === false) return waitForHistory()
       if (!explicit && freezeLateRead(id, paused, from, to)) return
       if (!validReport(data) || data.current.from !== from || data.current.to !== to)
         throw new Error('invalid_report')
@@ -721,6 +736,7 @@ export function mount(root, ctx) {
         }
       }
       el('.an-results').hidden = false
+      for (const panel of panels) panel.hidden = false
       summary(fallback)
       redrawIdentities()
       enableExport(true)
@@ -730,6 +746,7 @@ export function mount(root, ctx) {
       return syncHeat(explicit)
     } catch {
       if (disposed || serial !== id || ctx.signal.aborted) return
+      if (ctx.historyCurrent?.(revision) === false) return waitForHistory()
       if (!explicit && freezeLateRead(id, paused, from, to)) return
       heatID++
       heatData = null

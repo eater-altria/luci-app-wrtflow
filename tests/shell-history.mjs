@@ -20,10 +20,26 @@ async function scenario(mode) {
   })
   context.setDefaultTimeout(9000)
   const errors = []
+  const disableStorage = () =>
+    Object.defineProperty(window, 'localStorage', {
+      get() {
+        throw new DOMException('disabled', 'SecurityError')
+      }
+    })
+  if (mode === 'bus') await context.addInitScript(disableStorage)
+  if (mode === 'lostChannel')
+    await context.addInitScript(() => {
+      const post = BroadcastChannel.prototype.postMessage
+      BroadcastChannel.prototype.postMessage = function (data) {
+        if (data.value !== 0) return post.call(this, data)
+      }
+    })
+
   async function tab(view) {
     const p = await context.newPage()
     p.on('pageerror', (err) => errors.push(err.message))
     p.on('dialog', (d) => d.accept())
+    if (mode === 'reader' && view === 'analytics') await p.addInitScript(disableStorage)
     await p.goto(server.base + '/#' + view)
     await p.waitForSelector(view === 'devices' ? '[data-manage]' : '.an-summary p')
     await p.click('#pause')
@@ -62,6 +78,31 @@ async function scenario(mode) {
     await Promise.all([writer.waitForRequest('**/manage'), writer.click('[data-apply]')])
     await writer.evaluate(() => (location.hash = 'analytics'))
     await writer.waitForSelector('.an-summary p')
+    if (mode === 'quota') {
+      const filled = await writer.evaluate(() => {
+        let size = 0
+        for (let step = 4194304; step; step >>= 1) {
+          try {
+            localStorage.setItem('quota', 'x'.repeat(size + step))
+            size += step
+          } catch (e) {
+            if (e.name !== 'QuotaExceededError') throw e
+          }
+        }
+        return [size, Object.keys(localStorage).filter((k) => k.startsWith('wrtflow.history.v1.')).length]
+      })
+      assert.ok(filled[0] > 0)
+      assert.equal(filled[1], 1)
+    }
+    const waiting = async (p) => {
+      await p.waitForSelector('.an-summary p')
+      assert.equal(await p.locator('.an-list [data-device]').count(), 0)
+      assert.equal(await p.locator('.an-summary .an-cards').count(), 0)
+      assert.match(await p.innerText('.an-summary p'), /核对/)
+    }
+    await waiting(writer)
+    await waiting(analytics)
+
     assert.ok(await list.isHidden('#download'))
     assert.ok(await list.isDisabled('.export'))
     for (const p of [writer, analytics]) {
@@ -91,6 +132,7 @@ async function scenario(mode) {
           privacy
         )
         assert.ok(await writer.isDisabled(json))
+        await waiting(writer)
       }
     }
     for (const p of [list, writer, analytics]) {
@@ -117,7 +159,14 @@ async function scenario(mode) {
       await analytics.click('.an-action')
       await held
     }
+    // With storage disabled, a tab opened after dispatch sees only completion.
+    const late = mode === 'bus' ? await tab('analytics') : null
     release()
+    if (late) {
+      await late.waitForFunction(() => document.querySelectorAll('.an-list [data-device]').length === 7)
+      assert.equal(JSON.parse(await download(late, json)).devices.length, 7)
+      assert.equal(await late.getAttribute('#pause', 'title'), '恢复刷新')
+    }
     if (mode === 'never') {
       for (const p of [list, analytics, writer]) {
         await p.waitForFunction(() => document.querySelector('#sync').title.includes('未确认'))
@@ -126,6 +175,8 @@ async function scenario(mode) {
       await analytics.click('.an-action')
       await analytics.waitForSelector('.an-summary p')
       assert.ok(await analytics.isDisabled(csv))
+      await waiting(analytics)
+      await waiting(writer)
     } else {
       for (const p of [analytics, writer]) {
         const report = JSON.parse(await download(p, json))
@@ -142,6 +193,14 @@ async function scenario(mode) {
       assert.equal(updated.rows.filter((r) => r.role === 'device').length, 7)
       assert.equal(await list.locator('#rows tr').count(), 7)
       if (mode !== 'lost') assert.equal(await analytics.inputValue('[name=bill]'), '14')
+    }
+    if (mode === 'quota') {
+      assert.deepEqual(
+        await list.evaluate(() =>
+          Object.keys(localStorage).filter((k) => k.startsWith('wrtflow.history.v1.'))
+        ),
+        []
+      )
     }
     assert.equal(writes, 1)
     assert.deepEqual(errors, [])
@@ -219,7 +278,8 @@ async function batch() {
 }
 try {
   await batch()
-  for (const mode of ['confirmed', 'lost', 'never']) await scenario(mode)
+  for (const mode of ['confirmed', 'quota', 'bus', 'reader', 'lostChannel', 'lost', 'never'])
+    await scenario(mode)
 } finally {
   await browser.close()
 }

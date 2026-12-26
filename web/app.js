@@ -120,6 +120,9 @@ const prefix = historyKey + '.'
 // A stale marker can only be retired on a fresh page, never by a paused tab.
 const markerLifetime = 60000
 const pendingWrites = new Map()
+// A stale storage entry must not override an acknowledgement received via
+// the channel if storage permissions changed after dispatch.
+const confirmedWrites = new Set()
 const writeWarning = '设备写入结果未确认，导出已暂停。请一分钟后核对档案并重新加载页面。'
 const pendingWarning = '正在核对设备修改，当前排行可能已过期，导出已暂停。'
 const warning = document.createElement('div')
@@ -139,15 +142,19 @@ function snapshot(initial = false) {
   let token = ''
   try {
     token = localStorage.getItem(historyKey) || ''
+    // A suspended tab can miss the completion broadcast while retaining
+    // the start in memory. A durable completion supersedes that exact ID.
+    const complete = token.startsWith(prefix) ? token : prefix + token
+    markers.delete(complete)
     for (const key of Object.keys(localStorage)) {
-      if (!key.startsWith(prefix)) continue
+      if (!key.startsWith(prefix) || key === complete || confirmedWrites.has(key)) continue
       const value = Number(localStorage.getItem(key))
       if (!value) continue
       if (initial && Math.abs(value) < Date.now()) {
         localStorage.removeItem(key)
         continue
       }
-      markers.set(key, value)
+      if (!markers.has(key)) markers.set(key, value)
     }
   } catch {}
   return { token, markers }
@@ -196,34 +203,66 @@ function syncWrites(skipRead = false, force = false) {
 }
 monitorWrites()
 window.addEventListener('storage', (e) => {
+  if (e.key === historyKey && e.newValue)
+    rememberWrite(e.newValue.startsWith(prefix) ? e.newValue : prefix + e.newValue, 0)
   if (!e.key || e.key === historyKey || e.key.startsWith(prefix)) syncWrites()
 })
 window.addEventListener('pageshow', () => syncWrites())
+function rememberWrite(id, value) {
+  if (value) {
+    if (!confirmedWrites.has(id)) pendingWrites.set(id, value)
+    return
+  }
+  pendingWrites.delete(id)
+  if (confirmedWrites.has(id)) return
+  confirmedWrites.add(id)
+  setTimeout(() => confirmedWrites.delete(id), markerLifetime)
+}
 if (bus)
   bus.onmessage = ({ data }) => {
     if (typeof data?.id !== 'string' || !data.id.startsWith(prefix) || !Number.isSafeInteger(data.value))
       return
-    if (data.value) pendingWrites.set(data.id, data.value)
-    else pendingWrites.delete(data.id)
-    syncWrites(false, true)
+    rememberWrite(data.id, data.value)
+    // A channel-only reader may have opened after dispatch and missed the
+    // pending marker. Completion alone must invalidate its current report.
+    syncWrites(false, !data.value && shared.token !== data.id.slice(prefix.length))
   }
-const fallbackWrites = new Set()
-function publish(id, value, skipRead = false) {
-  if (value) pendingWrites.set(id, value)
-  else pendingWrites.delete(id)
+
+function completeStorage(id) {
+  // The suffix fits in less space than the pending marker we release.
+  const token = id.slice(prefix.length)
+  let saved = false
   try {
-    if (value) localStorage.setItem(id, String(value))
-    else {
-      localStorage.setItem(historyKey, id)
-      localStorage.removeItem(id)
-    }
+    localStorage.setItem(historyKey, token)
+    saved = true
+  } catch {}
+  // Never couple removal to allocating a new key: quota can run out in flight.
+  try {
+    localStorage.removeItem(id)
   } catch {
-    fallbackWrites.add(id)
+    try {
+      localStorage.setItem(id, '0')
+    } catch {}
   }
-  if (fallbackWrites.has(id)) {
+  if (!saved) {
+    try {
+      localStorage.setItem(historyKey, token)
+    } catch {}
+  }
+}
+
+function publish(id, value, skipRead = false) {
+  rememberWrite(id, value)
+  if (value) {
+    try {
+      localStorage.setItem(id, String(value))
+    } catch {}
+  } else completeStorage(id)
+  // Storage availability can differ across tabs or change mid-operation.
+  // Compare snapshots to coalesce the two delivery paths.
+  try {
     bus?.postMessage({ id, value })
-    if (value <= 0) fallbackWrites.delete(id)
-  }
+  } catch {}
   syncWrites(skipRead, true)
 }
 
@@ -316,6 +355,7 @@ async function readAnalytics(method, args, signal) {
     return readAPI(method, args, signal)
   const key = JSON.stringify(args)
   const ticket = (page.reading = {})
+  const version = revision
   try {
     // Restore the last displayed report through the normal rendering callback
     // when pausing an in-flight poll. Never replay across mounts or queries.
@@ -325,6 +365,7 @@ async function readAnalytics(method, args, signal) {
     if (
       page === s.page &&
       page.reading === ticket &&
+      historyCurrent(version) &&
       !signal.aborted &&
       result?.current?.from === args.from &&
       result.current.to === args.to
