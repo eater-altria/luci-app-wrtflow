@@ -14,7 +14,7 @@ function valid(v, pattern, maxlen) {
 }
 
 function writable() {
-	return !!ctx.authsession && ('write' in ctx.authacl?.['access-group']?.['luci-app-wrtflow-config']);
+	return !!ctx.authsession && ('write' in ctx.authacl?.['access-group']?.['luci-app-wrtflow-manage']);
 }
 
 function fail(code, reason) {

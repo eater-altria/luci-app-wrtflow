@@ -69,7 +69,7 @@
     },
     "depends": {
       "acl": [
-        "luci-app-wrtflow-config"
+        "luci-app-wrtflow-manage"
       ]
     }
   },

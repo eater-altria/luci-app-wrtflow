@@ -13,7 +13,7 @@
     }
   },
   "luci-app-wrtflow-config": {
-    "description": "管理 WRTFlow 计量、设备、存储、告警及外部服务",
+    "description": "配置 WRTFlow UCI 计量规则与存储路径",
     "read": {
       "uci": [
         "wrtflow"
@@ -22,7 +22,12 @@
     "write": {
       "uci": [
         "wrtflow"
-      ],
+      ]
+    }
+  },
+  "luci-app-wrtflow-manage": {
+    "description": "管理 WRTFlow 设备、计量、存储、告警及外部服务",
+    "write": {
       "ubus": {
         "wrtflow": [
           "manage"
