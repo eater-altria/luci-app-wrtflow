@@ -19,10 +19,10 @@ return view.extend({
 			_('更改目录不会自动移动旧数据。先备份，选择专用目录，路径须以 /wrtflow 结尾。/tmp 中的数据重启后会丢失。'));
 		path.default = '/usr/lib/wrtflow';
 		path.rmempty = false;
-		const validPath = value => value.length <= 240 && !/\\|[\x00-\x1f]|\/\.?\.?($|\/)/.test(value);
+		const validPath = value => new TextEncoder().encode(value).byteLength <= 240 && !/\\|[\x00-\x1f]|\/\.?\.?($|\/)/.test(value);
 		path.validate = function(section, value) {
 			return validPath(value) && /^\/(?:etc|mnt|tmp|usr\/lib)\//.test(value) && value.endsWith('/wrtflow')
-				|| _('使用 /etc、/mnt、/tmp 或 /usr/lib 下的专用目录。');
+				|| _('使用 /etc、/mnt、/tmp 或 /usr/lib 下的专用目录，路径最多 240 字节。');
 		};
 		const mount = main.option(form.Value, 'mount', _('外部挂载点'),
 			_('仅适用于 /mnt 下的目录。留空时要求历史目录的上一级已挂载。使用卷内子目录时，请填写实际挂载点。'));

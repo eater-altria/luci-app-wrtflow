@@ -179,7 +179,13 @@ test('settings in an offline browser', async (t) => {
       'system',
       { profile: 'advanced', interval: 1, saveMinutes: 15, downMbps: 400, upMbps: 12.5 }
     ])
-    for (const path of ['/root/wrtflow', '/mnt/../wrtflow', '/mnt//wrtflow', '/tmp/wrong']) {
+    for (const path of [
+      '/root/wrtflow',
+      '/mnt/../wrtflow',
+      '/mnt//wrtflow',
+      '/tmp/wrong',
+      '/tmp/' + '测'.repeat(80) + '/wrtflow'
+    ]) {
       await page.fill('[name=backupDir]', path)
       await click('[data-config=storage] button')
       assert.equal(await page.evaluate(() => saves.length), 1)

@@ -52,7 +52,8 @@ const facts = (items) =>
 function validDir(path) {
   return (
     path === '' ||
-    (/^\/(mnt|tmp|etc|usr\/lib)\//.test(path) &&
+    (new TextEncoder().encode(path).byteLength <= 240 &&
+      /^\/(mnt|tmp|etc|usr\/lib)\//.test(path) &&
       path.endsWith('/wrtflow') &&
       !/[\\\0\r\n]/.test(path) &&
       path
@@ -395,7 +396,7 @@ export function mount(root, ctx) {
       else {
         const dir = form.elements.namedItem('backupDir')
         if (!validDir(dir.value)) {
-          dir.setCustomValidity('请输入以 /wrtflow 结尾的有效目录，或留空使用历史目录。')
+          dir.setCustomValidity('备份路径须在 240 字节以内，以 /wrtflow 结尾。留空使用历史目录。')
           dir.reportValidity()
           return
         }
