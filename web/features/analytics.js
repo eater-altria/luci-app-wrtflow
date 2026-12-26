@@ -43,8 +43,21 @@ function comparison(from, to, mode) {
   }
   const endDate = new Date(to * 1000)
   const midnight = endDate.getHours() === 0 && endDate.getMinutes() === 0 && endDate.getSeconds() === 0
-  const start = shift(from),
-    end = midnight ? shift(to - 1, true) : shift(to)
+  const start = shift(from)
+  let end = midnight ? shift(to - 1, true) : shift(to)
+  // Once a shorter previous month is exhausted, the comparison must not
+  // move backwards on each extra day of the current month.
+  if (mode === 'month') {
+    const first = new Date(from * 1000)
+    const year = first.getFullYear(),
+      month = first.getMonth()
+    if (
+      from === +new Date(year, month, 1) / 1000 &&
+      to <= +new Date(year, month + 1, 1) / 1000 &&
+      endDate.getDate() > new Date(year, month, 0).getDate()
+    )
+      end = from
+  }
   if (start > 0 && end > start && end - start <= maxSpan && end <= 4133980800)
     return { from: start, to: end }
   const duration = to - from
@@ -134,7 +147,18 @@ function download(kind, data) {
     for (const type of ['current', 'previous']) {
       const s = data[type]
       if (s)
-        rows.push([s.from, s.to, type, 'wan', 'WAN', s.bytes?.down, s.bytes?.up, s.bytes?.total, s.covered])
+        rows.push([
+          s.from,
+          s.to,
+          type,
+          'wan',
+          'WAN',
+          s.bytes?.down,
+          s.bytes?.up,
+          s.bytes?.total,
+          s.covered,
+          ''
+        ])
     }
     for (const type of ['devices', 'groups', 'interfaces'])
       for (const r of data[type])
@@ -431,8 +455,21 @@ export function mount(root, ctx) {
       ['全期估算', billing.estimate]
     ]
     const span = (s) => s.to - s.from
-    const coverage = (s) =>
-      duration(span(s)) + ' · 覆盖 ' + duration(s.covered) + '（' + percent(s.covered / span(s)) + '）'
+    const coverage = (s) => {
+      const seconds = span(s)
+      const ratio = s.covered / seconds
+      const share = ratio < 1 && ratio > 0.999 ? '>99.9%' : percent(ratio)
+      const gap = seconds - s.covered
+      return (
+        duration(seconds) +
+        ' · 覆盖 ' +
+        duration(s.covered) +
+        '（' +
+        esc(share) +
+        '）' +
+        (gap > 0 ? ' · 缺测 ' + duration(gap) : '')
+      )
+    }
     const change = (current, previous) => {
       if (!previous || !Number.isFinite(current)) return '—'
       const delta = (current / previous - 1) * 100
@@ -530,12 +567,40 @@ export function mount(root, ctx) {
       onSelect: select
     })
   }
-  let rankedKeys = []
+  let rankedKeys = [],
+    deviceKeys = [],
+    openGroup = null
+  // An older daemon may omit membership. Never infer it from names or
+  // fetch a newer directory while viewing a frozen report.
+  function membershipAvailable() {
+    const seen = new Set()
+    for (const { deviceIndexes: indexes } of report.groups) {
+      if (!Array.isArray(indexes) || !indexes.length || indexes.length > report.devices.length) return false
+      for (const i of indexes) {
+        if (!Number.isSafeInteger(i) || i < 0 || i >= report.devices.length || seen.has(i)) return false
+        seen.add(i)
+      }
+    }
+    return seen.size === report.devices.length
+  }
+  function members(row) {
+    if (row.key !== openGroup) return ''
+    return (
+      '<ul class="an-members">' +
+      row.deviceIndexes
+        .map((i) => {
+          const d = report.devices[i]
+          return `<li class="an-flex"><button type="button" data-device="${i}">${esc(label(d))}</button><span>${bytes(d.bytes?.total)}</span></li>`
+        })
+        .join('') +
+      '</ul>'
+    )
+  }
   function ranking() {
     const list = el('.an-list')
     const focused = list.contains(document.activeElement) ? document.activeElement.dataset : null
-    const action = focused?.device != null ? 'device' : 'line'
-    const key = focused && rankedKeys[focused[action]]
+    const action = focused?.device != null ? 'device' : focused?.group != null ? 'group' : 'line'
+    const key = focused && (action === 'device' ? deviceKeys : rankedKeys)[focused[action]]
     const tab = el('.an-tab').value,
       sort = el('.an-sort').value
     const amount = (r) => (sort === 'live' ? r.live?.total : r.bytes?.[sort])
@@ -546,18 +611,34 @@ export function mount(root, ctx) {
       (report.fallback ? '部分设备缺少目录，按原始记录显示。' : '') +
       (tab === 'interfaces' ? '接口可能重复计量，不计算占比。' : '占比按本期全部终端合计计算。') +
       ' 实时仅显示落在本期内、最近 30 秒的最新样本，导出不含实时速率。'
+    const grouped = tab === 'groups'
+    const available = grouped && membershipAvailable()
     rankedKeys = report[tab].map((r) => r.key)
+    deviceKeys = grouped ? report.devices.map((r) => r.key) : rankedKeys
+    if (!available || !rankedKeys.includes(openGroup)) openGroup = null
+    if (grouped)
+      el('.an-help').textContent += available
+        ? ' 展开分组查看本期成员，选择设备进入详情。'
+        : ' 成员信息不可用。'
     list.innerHTML =
       rows
         .map(({ r, i }, n) => {
           const name = esc(label(r)) + (!ctx.privacy && r.key === 'g:' ? '（系统分类）' : '')
+          let control = ''
+          if (!grouped)
+            control = `<button data-line="${i}" aria-pressed="${chosen.has(r.key)}">${chosen.has(r.key) ? '移除' : '叠加'}</button>`
+          else if (available) {
+            const expanded = openGroup === r.key
+            const text = (expanded ? '收起' : '展开') + '成员 · ' + r.deviceIndexes.length + ' 台'
+            control = `<button type="button" data-group="${i}" aria-expanded="${expanded}" aria-label="${text} · ${name}">${text}</button>`
+          }
           return `<div><div class="an-flex"><b>${n + 1}</b>${tab === 'devices' ? `<button data-device="${i}">${name}</button>` : `<strong>${name}</strong>`} ${bytes(r.bytes?.total)} ${pct(r.sharePct)}
- ${tab === 'groups' ? '' : `<button data-line="${i}" aria-pressed="${chosen.has(r.key)}">${chosen.has(r.key) ? '移除' : '叠加'}</button>`}</div>
- <p class="an-rates"><span>↓ ${bytes(r.bytes?.down)}</span> <span>↑ ${bytes(r.bytes?.up)}</span> <span class="an-live">实时 ${rate(r.live?.total)}</span> <span>↓ ${rate(r.live?.down)}</span> <span>↑ ${rate(r.live?.up)}</span></p></div>`
+ ${control}</div>
+ <p class="an-rates"><span>↓ ${bytes(r.bytes?.down)}</span> <span>↑ ${bytes(r.bytes?.up)}</span> <span class="an-live">实时 ${rate(r.live?.total)}</span> <span>↓ ${rate(r.live?.down)}</span> <span>↑ ${rate(r.live?.up)}</span></p>${grouped ? members(r) : ''}</div>`
         })
         .join('') || '暂无记录'
     if (key) {
-      const index = rankedKeys.indexOf(key)
+      const index = (action === 'device' ? deviceKeys : rankedKeys).indexOf(key)
       const button = list.querySelector('[data-' + action + '="' + index + '"]')
       if (button) {
         button.focus({ preventScroll: true })
@@ -679,6 +760,9 @@ export function mount(root, ctx) {
     chart()
   }
   function clearIdentities() {
+    if (!report) openGroup = null
+    rankedKeys = []
+    deviceKeys = []
     cleanup?.()
     cleanup = null
     for (const selector of ['.an-list', '.an-chart', '.an-peaks', '.an-point'])
@@ -777,6 +861,13 @@ export function mount(root, ctx) {
     const b = e.target.closest('button')
     if (!b || !report) return
     const d = b.dataset
+    if (d.group != null) {
+      const key = report.groups[+d.group].key
+      openGroup = openGroup === key ? null : key
+      b.focus({ preventScroll: true })
+      ranking()
+      return
+    }
     if (d.device != null) select(report.devices[+d.device].key)
     if (d.line != null) {
       const key = report[el('.an-tab').value][+d.line].key

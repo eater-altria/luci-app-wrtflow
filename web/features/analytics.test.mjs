@@ -761,3 +761,140 @@ for (const [zone, start, end, period, wantFrom, wantTo] of [
     )
     assert.deepEqual(compare, { from: Date.parse(wantFrom) / 1000, to: Date.parse(wantTo) / 1000 })
   })
+
+async function rankPage(t) {
+  const page = await analyticsPage(t)
+  await page.setViewportSize({ width: 320, height: 760 })
+  for (const path of ['../style.css', 'analytics.css'])
+    await page.addStyleTag({ path: fileURLToPath(new URL(path, import.meta.url)) })
+  await page.evaluate(() => {
+    window.routes = []
+    window.queries = []
+    window.context = {
+      from: 1700000000,
+      to: 1700086400,
+      paused: true,
+      signal: new AbortController().signal,
+      go: (...args) => routes.push(args),
+      refresh: (fn) => (window.refresh = fn),
+      read: async (method, q) => {
+        queries.push(q)
+        const current = { from: q.from, to: q.to, covered: 86399, windows: 0, resolution: 5 }
+        const devices = [
+          { key: 'd:a', name: 'PrivatePhone', bytes: { down: 5, up: 0, total: 5 }, covered: 5 },
+          { key: 'd:b', name: 'OtherPhone' }
+        ]
+        if (window.reverse) devices.reverse()
+        return {
+          current,
+          previous: { ...current, ...q.compare, covered: 86400 },
+          billing: current,
+          step: 60,
+          devices,
+          groups: [
+            {
+              key: 'g:secret',
+              name: 'SecretGroup',
+              deviceIndexes: window.invalid ? [99] : [window.reverse ? 1 : 0]
+            },
+            { key: 'g:', name: '未设置分组', deviceIndexes: [window.reverse ? 0 : 1] }
+          ],
+          interfaces: [],
+          calendar: {},
+          events: [],
+          heat: Array(168).fill({ covered: 0, down: 0, up: 0 }),
+          lines: [{ key: 'wan', name: 'WAN', points: [[q.from, q.from + 5, 5, 0, 5]] }]
+        }
+      }
+    }
+    app.mount(document.querySelector('main'), context)
+  })
+  await page.waitForSelector('.an-summary h2')
+  return page
+}
+test('D08 ten CSV fields including both WAN periods', async (t) => {
+  const p = await rankPage(t)
+  const [file] = await Promise.all([p.waitForEvent('download'), p.click('[data-export=csv]')])
+  const rows = (await readFile(await file.path(), 'utf8'))
+    .trim()
+    .split(/\r?\n/)
+    .map((row) => row.split(','))
+  assert.deepEqual(
+    rows.map((row) => row.length),
+    Array(7).fill(10)
+  )
+  for (const row of rows.slice(1, 3)) assert.equal(row.at(-1), '""')
+})
+test('D08 incomplete coverage cannot round to full', async (t) => {
+  const p = await rankPage(t)
+  const lines = await p.locator('.an-summary p').allTextContents()
+  assert.match(lines[0], /99\.9%/)
+  assert.match(lines[1], /100%/)
+})
+test('D08 group follows the report device across refresh and privacy', async (t) => {
+  const p = await rankPage(t)
+  await p.selectOption('.an-tab', 'groups')
+  const group = p.locator('[data-group="0"]')
+  assert.equal(await group.count(), 1)
+  await group.focus()
+  await p.keyboard.press('Enter')
+  const member = p.locator('.an-members [data-device]')
+  assert.equal(await member.count(), 1)
+  assert.equal(await member.textContent(), 'PrivatePhone')
+  assert.equal(await p.evaluate(() => queries.length), 1)
+  await member.focus()
+  await p.evaluate(async () => {
+    window.reverse = true
+    await refresh()
+  })
+  assert.equal(await p.evaluate(() => document.activeElement.textContent), 'PrivatePhone')
+  await p.keyboard.press('Enter')
+  assert.deepEqual(await p.evaluate(() => routes), [['devices', 'd:a']])
+  for (const colorScheme of ['light', 'dark']) {
+    await p.emulateMedia({ colorScheme })
+    assert.ok(
+      await p.evaluate(
+        () =>
+          document.documentElement.scrollWidth <= innerWidth &&
+          [...document.querySelectorAll('.an-list button')].every(
+            (b) =>
+              b.offsetHeight >= 44 && b.offsetWidth >= 44 && b.getBoundingClientRect().right <= innerWidth
+          )
+      )
+    )
+  }
+  await p.evaluate(async () => {
+    context.privacy = true
+    await refresh()
+  })
+  assert.doesNotMatch(await p.locator('.an-list').innerHTML(), /Phone|SecretGroup|g:secret|d:a/)
+  assert.match(await member.innerText(), /设备/)
+  await group.click()
+  assert.equal(await member.count(), 0)
+  await p.evaluate(async () => {
+    window.invalid = true
+    await refresh()
+  })
+  assert.equal(await p.locator('.an-list [data-group="0"]').count(), 0)
+})
+test('D08 civil day, Monday week and month compare only elapsed local time', async (t) => {
+  const p = await rankPage(t)
+  for (const [period, from, to, start, end] of [
+    ['day', '2024-03-13', '2024-03-13T13:47:12', '2024-03-12', '2024-03-12T13:47:12'],
+    ['week', '2024-03-11', '2024-03-13T13:47:12', '2024-03-04', '2024-03-06T13:47:12'],
+    ['month', '2024-03-01', '2024-03-13T13:47:12', '2024-02-01', '2024-02-13T13:47:12'],
+    ['month', '2024-03-01', '2024-03-31T13:47:12', '2024-02-01', '2024-03-01']
+  ]) {
+    const epoch = (s) => Date.parse(s + 'Z') / 1000
+    const q = await p.evaluate(
+      ([period, from, to]) => {
+        Object.assign(context, { from, to })
+        document.querySelector('[name=period]').value = period
+        document.querySelector('form').requestSubmit()
+        return queries.at(-1)
+      },
+      [period, epoch(from), epoch(to)]
+    )
+    assert.deepEqual([q.from, q.to, q.compare.from, q.compare.to], [from, to, start, end].map(epoch))
+  }
+})

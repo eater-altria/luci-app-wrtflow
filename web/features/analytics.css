@@ -244,3 +244,20 @@
     --cell: 44px;
   }
 }
+.an .an-members {
+  display: grid;
+  gap: 8px;
+  margin: 10px 0 0;
+  padding: 0 0 0 10px;
+  border-inline-start: 2px solid var(--separator);
+  list-style: none;
+}
+.an .an-members li {
+  min-width: 0;
+  justify-content: space-between;
+  font-size: var(--text-footnote);
+}
+.an .an-members button {
+  overflow-wrap: anywhere;
+  text-align: start;
+}

@@ -560,3 +560,33 @@ func TestAnalyticsSeenWithoutCounters(t *testing.T) {
 		}
 	}
 }
+
+func TestAnalyticsGroupDeviceIndexes(t *testing.T) {
+	h := newHistory(7)
+	h.tiers[2] = []Frame{{100, 105, true, []Value{{"d:a", Bytes{1, 0}}, {"d:alias", Bytes{5, 0}}, {"d:b", Bytes{9, 0}}, {"d:c", Bytes{4, 0}}}}}
+	r := newRuntime(h.snapshot, nil)
+	r.SetDevices([]DeviceInfo{{Key: "d:a", Members: []string{"d:a", "d:alias"}, Group: "desk"}, {Key: "d:b"}, {Key: "d:c", Group: "desk"}, {Key: "d:future", Group: "desk", First: 200}})
+	p := analyticsFixture(t, r, analyticsArgs{analyticsRange: analyticsRange{100, 105}, Zone: "UTC", BillDay: 1})
+	raw, err := json.Marshal(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var output struct {
+		Groups []struct {
+			Key           string
+			DeviceIndexes []int
+		}
+	}
+	if err = json.Unmarshal(raw, &output); err != nil {
+		t.Fatal(err)
+	}
+	got := map[string][]string{}
+	for _, g := range output.Groups {
+		for _, i := range g.DeviceIndexes {
+			got[g.Key] = append(got[g.Key], p.Devices[i].Key)
+		}
+	}
+	if len(p.Devices) != 3 || len(got) != 2 || fmt.Sprint(got["g:desk"]) != "[d:a d:c]" || fmt.Sprint(got["g:"]) != "[d:b]" {
+		t.Fatalf("groups=%v devices=%d", got, len(p.Devices))
+	}
+}

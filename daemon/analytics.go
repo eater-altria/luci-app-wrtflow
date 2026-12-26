@@ -99,6 +99,8 @@ type analyticsSummary struct {
 	Util       map[string]float64 `json:"utilPct"`
 }
 type analyticsRow struct {
+	// Group rows refer to the final device order in this same report.
+	DeviceIndexes                     []int            `json:"deviceIndexes,omitempty"`
 	Key                               string           `json:"key"`
 	Name                              string           `json:"name"`
 	Amount                            *analyticsTriple `json:"bytes"`
@@ -763,6 +765,9 @@ func analyticsRead(ctx context.Context, r *Runtime, op string, raw json.RawMessa
 		}
 	}
 	p.Devices = analyticsRows(devices, true, live, s.End)
+	for i, row := range p.Devices {
+		row.group.DeviceIndexes = append(row.group.DeviceIndexes, i)
+	}
 	p.Groups = analyticsRows(groups, true, live, s.End)
 	p.Interfaces = analyticsRows(links, false, 0, 0)
 	return p, ctx.Err()
