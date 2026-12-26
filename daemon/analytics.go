@@ -14,6 +14,7 @@ import (
 func init() { register("analytics", func() Module { return Module{Read: analyticsRead} }) }
 
 var analyticsLimit = errors.New("analytics_limit")
+var analyticsMAC = regexp.MustCompile(`^d:(?:[0-9a-f]{2}:){5}[0-9a-f]{2}$`)
 var analyticsZone = regexp.MustCompile("^[A-Za-z0-9_+/-]{1,80}$")
 
 type analyticsRange struct {
@@ -311,6 +312,9 @@ func analyticsRead(ctx context.Context, r *Runtime, op string, raw json.RawMessa
 	observed := map[string]bool{}
 	selected := map[string]bool{}
 	for _, k := range q.Keys {
+		if selected[k] || k == "wan" {
+			return nil, errInvalid
+		}
 		selected[k] = true
 	}
 	var coverage []analyticsRange
@@ -375,7 +379,7 @@ func analyticsRead(ctx context.Context, r *Runtime, op string, raw json.RawMessa
 		if groups[g] == nil {
 			label := g
 			if label == "" {
-				label = "未分组"
+				label = "未设置分组"
 			}
 			groups[g] = &analyticsRow{Key: "g:" + g, Name: label}
 		}
@@ -438,26 +442,27 @@ func analyticsRead(ctx context.Context, r *Runtime, op string, raw json.RawMessa
 	if len(owners) > 8192 || len(devices)+len(links) > 4096 {
 		return nil, analyticsLimit
 	}
+	// A previously selected identity may have disappeared in this period
+	// or become a member of another device. Do not echo stale identities.
+	keys := []string{"wan"}
 	for _, k := range q.Keys {
-		if strings.HasPrefix(k, "d:") {
+		if devices[k] != nil {
 			p.Step = max(p.Step, clientSpan)
+		} else if links[k] == nil {
+			if analyticsMAC.MatchString(k) || strings.HasPrefix(k, "i:") && validInterface.MatchString(k[2:]) {
+				continue
+			}
+			return nil, errInvalid
 		}
+		keys = append(keys, k)
 	}
 	p.Step = max(1, p.Step, q.Step, p.Current.Resolution, (q.To-q.From+239)/240)
 	lines := map[string]*analyticsLine{}
-	for _, k := range append([]string{"wan"}, q.Keys...) {
+	for _, k := range keys {
 		name := "WAN"
-		if lines[k] != nil {
-			return nil, errInvalid
-		}
-		if k != "wan" {
-			row := devices[k]
-			if row == nil {
-				row = links[k]
-			}
-			if row == nil {
-				return nil, errInvalid
-			}
+		if row := devices[k]; row != nil {
+			name = row.Name
+		} else if row := links[k]; row != nil {
 			name = row.Name
 		}
 		line := &analyticsLine{Key: k, Name: name}

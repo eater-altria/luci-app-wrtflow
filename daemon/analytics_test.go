@@ -228,3 +228,48 @@ func TestAnalyticsSavedPeak(t *testing.T) {
 		}
 	}
 }
+
+func TestAnalyticsStaleOverlays(t *testing.T) {
+	const a = "d:02:00:00:00:00:01"
+	const b = "d:02:00:00:00:00:02"
+	h := newHistory(7)
+	h.tiers[2] = []Frame{
+		{100, 105, false, []Value{{"i:wan", Bytes{1, 0}}, {"wan", Bytes{1, 0}}}},
+		{105, 110, true, []Value{{b, Bytes{8, 0}}, {"i:wan", Bytes{9, 0}}, {"wan", Bytes{9, 0}}}},
+	}
+	r := newRuntime(func() *History { return h }, nil)
+	r.SetDevices([]DeviceInfo{{Key: a, Members: []string{a, b}, Name: "PrivatePhone", First: 106, Last: 110}})
+	q := analyticsArgs{analyticsRange: analyticsRange{100, 105}, Zone: "UTC", BillDay: 1, Keys: []string{a, "i:wan", "i:gone"}}
+	p := analyticsFixture(t, r, q)
+	if len(p.Lines) != 2 || p.Lines[1].Key != "i:wan" || p.Current.Amount.Down != 1 || len(p.Devices) != 0 {
+		t.Fatal(p.Lines)
+	}
+	q.analyticsRange = analyticsRange{105, 110}
+	q.Keys = []string{b, a, "i:wan"}
+	p = analyticsFixture(t, r, q)
+	if len(p.Lines) != 3 || p.Lines[1].Key != a || p.Lines[1].Points[0][2] != 8 {
+		t.Fatal(p.Lines)
+	}
+	r.SetDevices([]DeviceInfo{{Key: a, First: 200, Last: 200}, {Key: b}})
+	p = analyticsFixture(t, r, q)
+	if len(p.Lines) != 3 || p.Lines[1].Key != b {
+		t.Fatal(p.Lines)
+	}
+	for _, keys := range [][]string{{a, a}, {"d:bad"}, {"i:"}, {"s:bad"}} {
+		q.Keys = keys
+		raw, _ := json.Marshal(q)
+		if _, err := analyticsRead(context.Background(), r, "report", raw); err != errInvalid {
+			t.Fatal(keys, err)
+		}
+	}
+}
+func TestAnalyticsGroupLabels(t *testing.T) {
+	h := newHistory(7)
+	h.tiers[2] = []Frame{{100, 105, true, []Value{{"d:a", Bytes{940, 0}}, {"d:b", Bytes{60, 0}}}}}
+	r := newRuntime(func() *History { return h }, nil)
+	r.SetDevices([]DeviceInfo{{Key: "d:a", Group: "未分组"}, {Key: "d:b"}})
+	p := analyticsFixture(t, r, analyticsArgs{analyticsRange: analyticsRange{100, 105}, Zone: "UTC", BillDay: 1})
+	if len(p.Groups) != 2 || p.Groups[0].Name != "未分组" || p.Groups[0].Name == p.Groups[1].Name || p.Groups[1].Key != "g:" || p.Groups[1].Amount.Total != 60 {
+		t.Fatal(p.Groups[0].Name, p.Groups[1].Name)
+	}
+}

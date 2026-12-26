@@ -168,6 +168,7 @@ export function mount(root, ctx) {
     cleanup,
     serial = 0,
     disposed = false,
+    privacy = ctx.privacy,
     active = {},
     pending = null
   const rate = (n) => (Number.isFinite(n) ? format(n, true, ctx.bits) : '—')
@@ -195,7 +196,7 @@ export function mount(root, ctx) {
  <p class="an-help"></p><div class="an-list"></div></article>
  <article><div class="an-flex"><h2>WAN 热力图</h2><select class="an-dir" aria-label="热力指标">${options({ total: '合计', down: '下载', up: '上传' })}</select></div>
  <p>颜色越深流量越大，灰色表示无采样。点选查看流量与覆盖时间。</p><output></output><div class="an-heat"></div></article>
- ${ctx.privacy ? '' : '<div class="an-flex"><button data-export="csv">导出排行 CSV</button><button data-export="json">导出报告 JSON</button></div>'}
+ <div class="an-flex"><button hidden disabled data-export="csv">导出排行 CSV</button><button hidden disabled data-export="json">导出报告 JSON</button></div>
  </div></div>`
   const el = (s) => root.querySelector(s)
   const form = el('form'),
@@ -329,7 +330,7 @@ export function mount(root, ctx) {
     el('.an-list').innerHTML =
       rows
         .map(({ r, i }, n) => {
-          const name = esc(label(r))
+          const name = esc(label(r)) + (!ctx.privacy && r.key === 'g:' ? '（系统分类）' : '')
           return `<div><div class="an-flex"><b>${n + 1}</b>${tab === 'devices' ? `<button data-device="${i}">${name}</button>` : `<strong>${name}</strong>`} ${bytes(r.bytes?.total)} ${pct(r.sharePct)}
  ${tab === 'groups' ? '' : `<button data-line="${i}" aria-pressed="${chosen.has(r.key)}">${chosen.has(r.key) ? '移除' : '叠加'}</button>`}</div>
  <p>↓ ${bytes(r.bytes?.down)}　↑ ${bytes(r.bytes?.up)} · 实时 ${rate(r.live?.total)}（↓ ${rate(r.live?.down)}　↑ ${rate(r.live?.up)}）</p></div>`
@@ -343,7 +344,22 @@ export function mount(root, ctx) {
       : '所选区间无 WAN 采样'
   }
   const exportButtons = root.querySelectorAll('[data-export]')
-  const enableExport = (enabled) => exportButtons.forEach((button) => (button.disabled = !enabled))
+  function enableExport(enabled) {
+    for (const button of exportButtons) {
+      button.hidden = !!ctx.privacy
+      button.disabled = !!ctx.privacy || !enabled
+    }
+  }
+  function redrawIdentities() {
+    if (ctx.privacy) for (const tab of Object.keys(tabs)) report[tab].forEach(label)
+    ranking()
+    chart()
+  }
+  function clearIdentities() {
+    cleanup?.()
+    cleanup = null
+    for (const selector of ['.an-list', '.an-chart', '.an-peaks']) el(selector).replaceChildren()
+  }
   async function load() {
     const id = ++serial
     const { from, to } = ctx
@@ -364,20 +380,26 @@ export function mount(root, ctx) {
       if (!validReport(data) || data.current.from !== from || data.current.to !== to)
         throw new Error('invalid_report')
       report = data
-      if (ctx.privacy) for (const tab of Object.keys(tabs)) report[tab].forEach(label)
+      let removed = 0
+      for (const key of chosen) {
+        if (!report.lines.some((line) => line.key === key)) {
+          chosen.delete(key)
+          removed++
+        }
+      }
       el('.an-results').hidden = false
       summary()
-      ranking()
+      redrawIdentities()
       heat()
-      chart()
       enableExport(true)
-      status.textContent = data.current.covered ? '' : '本期无 WAN 采样，请检查采集状态或更换区间。'
+      status.textContent =
+        (removed ? `本期有 ${removed} 条叠加曲线无记录，已移除。` : '') +
+        (data.current.covered ? '' : '本期无 WAN 采样，请检查采集状态或更换区间。')
     } catch {
       if (disposed || serial !== id || ctx.signal.aborted) return
       report = null
       chosen.clear()
-      cleanup?.()
-      cleanup = null
+      clearIdentities()
       el('.an-results').hidden = true
       status.textContent = '读取失败。请检查区间和时区，点击应用重试。'
     } finally {
@@ -420,7 +442,16 @@ export function mount(root, ctx) {
       download(d.export, report)
   }
   ctx.refresh(() => {
-    if (!disposed && (!pending || pending.from !== ctx.from || pending.to !== ctx.to)) return load()
+    if (disposed || ctx.signal.aborted) return
+    if (privacy !== ctx.privacy) {
+      privacy = ctx.privacy
+      enableExport(false)
+      clearIdentities()
+      if (report) redrawIdentities()
+    }
+    // Host callbacks are serialized. Do not let an old read hold up a new range.
+    // load owns the generation check and handles its own errors.
+    if (!pending || pending.from !== ctx.from || pending.to !== ctx.to) void load()
   })
   readForm()
   return () => {
