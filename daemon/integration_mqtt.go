@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"crypto/tls"
 	"encoding/binary"
@@ -19,11 +20,13 @@ import (
 var intTopic = regexp.MustCompile("^[a-zA-Z0-9_-]{1,32}/(binary_sensor|sensor)/[a-f0-9]{24}$")
 
 type intManifest struct {
-	Topics  []string `json:"topics"`
-	Pending int      `json:"pending"`
-	Partial bool     `json:"partial,omitempty"`
+	Topics     []string `json:"topics"`
+	Pending    int      `json:"pending"`
+	Partial    bool     `json:"partial,omitempty"`
+	Unverified bool     `json:"unverified,omitempty"`
 }
 type intSnapshot struct {
+	Legacy []string `json:"legacy,omitempty"`
 	intManifest
 	Version  int                    `json:"version"`
 	Scope    string                 `json:"scope"`
@@ -48,13 +51,14 @@ func (m intManifest) valid() bool {
 	return true
 }
 func (s *intService) stateLocked() intSnapshot {
-	return intSnapshot{intManifest: intManifest{s.topics, s.pending, s.partial}, Version: 1, Scope: s.scope, Revision: s.revision, Archived: s.archived}
+	return intSnapshot{Legacy: s.legacy, intManifest: intManifest{s.topics, s.pending, s.partial, s.unverified}, Version: 1, Scope: s.scope, Revision: s.revision, Archived: s.archived}
 }
 func (s *intService) snapshot() any {
 	s.Lock()
 	defer s.Unlock()
 	v := s.stateLocked()
 	v.Topics = slices.Clone(v.Topics)
+	v.Legacy = slices.Clone(v.Legacy)
 	v.Archived = map[string]intManifest{}
 	for k, m := range s.archived {
 		m.Topics = slices.Clone(m.Topics)
@@ -63,6 +67,7 @@ func (s *intService) snapshot() any {
 	return v
 }
 func (s *intService) setLocked(v intSnapshot) {
+	s.unverified, s.legacy = v.Unverified, v.Legacy
 	s.topics, s.pending, s.partial = v.Topics, v.Pending, v.Partial
 	s.scope, s.revision, s.archived = v.Scope, v.Revision, v.Archived
 }
@@ -76,8 +81,16 @@ func (s *intService) restore(b json.RawMessage) error {
 			return errInvalid
 		}
 	}
+	if !(intManifest{Topics: v.Legacy}).valid() {
+		return errInvalid
+	}
 	if v.Scope == "" && len(v.Topics) > 0 {
-		v.Partial = true
+		if len(v.Legacy) > 0 {
+			return errInvalid
+		}
+		// A legacy topic has an ID but no broker identity. Never infer ownership.
+		v.Legacy = v.Topics
+		v.intManifest = intManifest{Partial: true}
 	}
 	s.Lock()
 	s.setLocked(v)
@@ -88,7 +101,7 @@ func (s *intService) restore(b json.RawMessage) error {
 // Only the MQTT worker changes manifests. The platform invokes Snapshot
 // synchronously during Checkpoint, so no module lock may span this call.
 func (s *intService) commitManifest(before intSnapshot, scope string, next intManifest) bool {
-	if before.Scope == scope && before.Pending == next.Pending && before.Partial == next.Partial && slices.Equal(before.Topics, next.Topics) {
+	if before.Scope == scope && before.Pending == next.Pending && before.Partial == next.Partial && before.Unverified == next.Unverified && slices.Equal(before.Topics, next.Topics) {
 		return true
 	}
 	archived := map[string]intManifest{}
@@ -97,14 +110,14 @@ func (s *intService) commitManifest(before intSnapshot, scope string, next intMa
 			archived[k] = m
 		}
 	}
-	if before.Scope != "" && before.Scope != scope && len(before.Topics) > 0 {
+	if before.Scope != "" && before.Scope != scope && (len(before.Topics) > 0 || before.Partial || before.Unverified) {
 		if len(archived) >= 16 {
 			return false
 		}
 		archived[before.Scope] = before.intManifest
 	}
 	s.Lock()
-	s.setLocked(intSnapshot{next, 1, scope, before.Revision + 1, archived})
+	s.setLocked(intSnapshot{Legacy: before.Legacy, intManifest: next, Version: 1, Scope: scope, Revision: before.Revision + 1, Archived: archived})
 	save := s.checkpoint
 	s.Unlock()
 	if save != nil && save() != nil {
@@ -157,6 +170,10 @@ func (m *intSession) send(messages []intMessage, deadline time.Time) bool {
 		ids := map[uint16]bool{}
 		frames := make([]string, 0, len(window))
 		for _, msg := range window {
+			// A deletion may have reached the broker even if its PUBACK is lost.
+			if msg.value == "" && strings.HasSuffix(msg.topic, "/config") {
+				delete(m.confirmed, msg.topic)
+			}
 			m.seq++
 			if m.seq == 0 {
 				m.seq++
@@ -193,7 +210,7 @@ func (m *intSession) send(messages []intMessage, deadline time.Time) bool {
 			return false
 		}
 		for _, msg := range window {
-			if strings.HasSuffix(msg.topic, "/config") {
+			if msg.value != "" && strings.HasSuffix(msg.topic, "/config") {
 				m.confirmed[msg.topic] = true
 			}
 		}
@@ -281,16 +298,30 @@ func (s *intService) batch(m *intSession, c intBroker, points []intPoint, first 
 	base := prefix + "availability"
 	s.Lock()
 	before := s.stateLocked()
+	fresh := s.fresh
 	s.Unlock()
 	scope := intScope(c)
 	current := before.intManifest
 	if before.Scope != "" && before.Scope != scope {
-		current = before.Archived[scope]
+		var found bool
+		current, found = before.Archived[scope]
+		if !found {
+			current.Unverified = true
+		}
 	}
 	old := slices.Clone(current.Topics)
 	hadDiscovery := current.Pending > 0
 	partial := current.Partial || c.Cleanup && len(old) == 0 && (before.Scope != scope || before.Revision == 0)
 	next := make([]string, 0, len(points))
+	if !c.Discovery && !c.Cleanup && points != nil {
+		selected := make([]intPoint, 0, len(points))
+		for _, p := range points {
+			if p.value != "" || slices.Contains(old, intTopicKey(c.ID, p)) {
+				selected = append(selected, p)
+			}
+		}
+		points = selected
+	}
 	for _, p := range points {
 		next = append(next, intTopicKey(c.ID, p))
 	}
@@ -314,7 +345,10 @@ func (s *intService) batch(m *intSession, c intBroker, points []intPoint, first 
 		}
 		config, state := intPaths(k)
 		if !slices.Contains(next, k) {
-			remove = append(remove, intMessage{config, ""}, intMessage{state, ""}, intMessage{state + "/availability", ""})
+			if hadDiscovery || c.Cleanup {
+				remove = append(remove, intMessage{config, ""}, intMessage{state + "/availability", ""})
+			}
+			remove = append(remove, intMessage{state, ""})
 		} else if !c.Discovery && first && hadDiscovery {
 			remove = append(remove, intMessage{config, ""}, intMessage{state + "/availability", ""})
 		}
@@ -325,7 +359,7 @@ func (s *intService) batch(m *intSession, c intBroker, points []intPoint, first 
 	if !m.send(remove, deadline) {
 		return false
 	}
-	manifest := intManifest{Topics: next, Partial: partial}
+	manifest := intManifest{Topics: next, Partial: partial, Unverified: current.Unverified || before.Scope == "" && !fresh}
 	if c.Discovery {
 		manifest.Pending = len(next)
 	}
@@ -402,6 +436,9 @@ func (s *intService) publish(ctx context.Context, r *Runtime, c intConfig) {
 			finished = true
 			s.Lock()
 			if ctx.Err() == nil {
+				var nonce [16]byte
+				rand.Read(nonce[:])
+				s.reviewRef = fmt.Sprintf("%x", nonce)
 				s.cleaned = true
 			}
 			s.Unlock()
@@ -417,4 +454,34 @@ func (s *intService) publish(ctx context.Context, r *Runtime, c intConfig) {
 	if m != nil {
 		m.Close()
 	}
+}
+
+// Only a completed cleanup can be acknowledged. The worker is parked in this
+// mode. The gateway serializes writes and persists the updated snapshot.
+func (s *intService) reviewRefLocked() string {
+	if !s.cleaned || !s.cfg.MQTT.Enabled || !s.cfg.MQTT.Cleanup || s.scope != intScope(s.cfg.MQTT) || !(s.partial || s.unverified) {
+		return ""
+	}
+	return s.reviewRef
+}
+func (s *intService) confirmCleanup(_ context.Context, _ *Runtime, op string, raw json.RawMessage) (any, error) {
+	if op != "confirmCleanup" {
+		return nil, errMethod
+	}
+	var q struct {
+		Ref     string `json:"ref"`
+		Confirm string `json:"confirm"`
+	}
+	if len(raw) > 512 || decodeArgs(raw, &q) != nil || !intObject(raw) || q.Confirm != "verified" || q.Ref == "" {
+		return nil, errInvalid
+	}
+	s.Lock()
+	defer s.Unlock()
+	if q.Ref != s.reviewRefLocked() {
+		return nil, errInvalid
+	}
+	s.partial = false
+	s.unverified = false
+	s.revision++
+	return map[string]bool{"ok": true}, nil
 }
