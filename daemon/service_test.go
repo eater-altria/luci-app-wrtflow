@@ -130,12 +130,12 @@ func TestServiceBackupRestoreGuardrails(t *testing.T) {
 		t.Fatal(saved)
 	}
 	app.server.publish(app.r, serviceFrame(t0+5), 5, true)
-	call("restore", fmt.Sprintf(`{"name":%q,"confirm":"delete"}`, saved[0].Name), false)
-	call("restore", fmt.Sprintf(`{"name":%q,"confirm":"restore"}`, saved[0].Name), true)
+	call("restore", fmt.Sprintf(`{"name":%q,"ref":%q,"confirm":"delete"}`, saved[0].Name, saved[0].Ref), false)
+	call("restore", fmt.Sprintf(`{"name":%q,"ref":%q,"confirm":"restore"}`, saved[0].Name, saved[0].Ref), true)
 	if app.r.History().last() != t0+5 || len(d.info().Backups) != 2 {
 		t.Fatal("restore or automatic rollback failed")
 	}
-	call("delete", fmt.Sprintf(`{"name":%q,"confirm":"delete"}`, saved[0].Name), true)
+	call("delete", fmt.Sprintf(`{"name":%q,"ref":%q,"confirm":"delete"}`, saved[0].Name, saved[0].Ref), true)
 	if len(d.info().Backups) != 1 {
 		t.Fatal("backup delete")
 	}

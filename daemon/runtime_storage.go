@@ -2,8 +2,12 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -13,6 +17,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 )
 
@@ -27,12 +32,22 @@ type storageConfig struct {
 
 type backupEntry struct {
 	Name  string `json:"name"`
+	Ref   string `json:"ref"`
 	Kind  string `json:"kind"`
 	Bytes int64  `json:"bytes"`
 	At    int64  `json:"at"`
 }
 
+type diskReceipt struct {
+	ID     string `json:"jobId"`
+	Op     string `json:"op"`
+	Result string `json:"result"`
+	At     int64  `json:"at"`
+}
+
 type diskStatus struct {
+	JobID         string        `json:"jobId"`
+	Jobs          []diskReceipt `json:"jobs"`
 	LegacyBytes   int64         `json:"legacyBytes,omitempty"`
 	LegacyChanged bool          `json:"legacyChanged,omitempty"`
 	Path          string        `json:"path"`
@@ -53,6 +68,7 @@ type diskStatus struct {
 }
 
 type diskJob struct {
+	id, ref  string
 	op, name string
 	config   *storageConfig
 	at       int64
@@ -81,6 +97,7 @@ type diskWorker struct {
 	interrupted *int64
 	stopping    bool
 	planned     *storageConfig
+	rescan      atomic.Bool
 }
 
 func validMount(dir, mount string) bool {
@@ -111,8 +128,12 @@ func (d *diskWorker) validate(raw json.RawMessage) (any, error) {
 func (d *diskWorker) module() Module {
 	return Module{Validate: d.validate, Apply: func(r *Runtime, v any) {
 		c := v.(storageConfig)
-		d.options.Store(&c)
 		d.mu.Lock()
+		old := d.options.Swap(&c)
+		if old != nil && (old.BackupDir != c.BackupDir || old.BackupMount != c.BackupMount) {
+			d.status.Backups = []backupEntry{}
+			d.rescan.Store(true)
+		}
 		d.status.Limit = int64(c.LimitMiB) * MiB
 		d.status.NextBackup = 0
 		if c.BackupHours > 0 {
@@ -147,17 +168,19 @@ func (d *diskWorker) read(ctx context.Context, r *Runtime, op string, raw json.R
 }
 
 func (d *diskWorker) write(ctx context.Context, r *Runtime, op string, raw json.RawMessage) (any, error) {
-	var name string
+	var name, ref string
 	switch op {
 	case "restore", "delete":
 		var q struct {
 			Name    string `json:"name"`
+			Ref     string `json:"ref"`
 			Confirm string `json:"confirm"`
 		}
-		if decodeArgs(raw, &q) != nil || q.Confirm != op || len(q.Name) > 100 {
+		if decodeArgs(raw, &q) != nil || q.Confirm != op || len(q.Name) > 100 || len(q.Ref) != 32 {
 			return nil, errInvalid
 		}
 		name = q.Name
+		ref = q.Ref
 		kind, base, ok := strings.Cut(name, "/")
 		if !ok || !backupName.MatchString(base) || (kind != "local" && kind != "scheduled" && kind != "manual") {
 			return nil, errInvalid
@@ -179,22 +202,38 @@ func (d *diskWorker) write(ctx context.Context, r *Runtime, op string, raw json.
 	if !d.sys.clock.Load() || d.rebase.Load() {
 		return nil, errors.New("clock_unstable")
 	}
-	if !d.queue(op, name, r.now().Unix()) {
-		return nil, errors.New("busy")
+	var nonce [12]byte
+	if _, err := rand.Read(nonce[:]); err != nil {
+		return nil, errors.New("unavailable")
 	}
-	return map[string]bool{"accepted": true}, nil
+	id := hex.EncodeToString(nonce[:])
+	if err := d.enqueue(diskJob{id: id, op: op, name: name, ref: ref, at: r.now().Unix()}); err != nil {
+		return nil, err
+	}
+	return map[string]any{"accepted": true, "jobId": id}, nil
 }
 
 // A single outstanding task prevents repeated clicks from triggering multiple
 // restores. Capture the policy at enqueue time, including its backup directory.
 func (d *diskWorker) queue(op, name string, now int64) bool {
+	return d.enqueue(diskJob{op: op, name: name, at: now}) == nil
+}
+
+func (d *diskWorker) enqueue(job diskJob) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.status.Busy || d.stopping || len(d.jobs) != 0 {
-		return false
+		return errors.New("busy")
 	}
-	job := diskJob{op: op, name: name, config: d.options.Load(), at: now}
-	if op == "restore" {
+	job.config = d.options.Load()
+	if job.op == "restore" || job.op == "delete" {
+		if job.ref == "" || !slices.ContainsFunc(d.status.Backups, func(entry backupEntry) bool {
+			return entry.Name == job.name && entry.Ref == job.ref
+		}) {
+			return errors.New("backup_changed")
+		}
+	}
+	if job.op == "restore" {
 		d.server.Lock()
 		job.cutoff = d.server.h.last()
 		d.server.h.restoreBoundary = job.cutoff
@@ -203,10 +242,15 @@ func (d *diskWorker) queue(op, name string, now int64) bool {
 	select {
 	case d.jobs <- job:
 		d.status.Busy = true
-		d.status.LastOp, d.status.LastAt, d.status.LastResult = op, now, "running"
-		return true
+		d.status.LastOp, d.status.LastAt, d.status.LastResult = job.op, job.at, "running"
+		d.status.JobID = job.id
+		if job.id != "" {
+			recent := d.status.Jobs
+			d.status.Jobs = append([]diskReceipt{{job.id, job.op, "running", job.at}}, recent[:min(len(recent), 7)]...)
+		}
+		return nil
 	default:
-		return false
+		return errors.New("busy")
 	}
 }
 
@@ -247,6 +291,33 @@ func (d *diskWorker) checkSource(dir string) error {
 		d.guards[dir] = &Store{dir: dir, identity: fi, mountPoint: d.store.backupMountPoint}
 	}
 	return d.guards[dir].check()
+}
+
+// Bind a confirmation to the actual volume, directory, file and revision.
+// This is an identity check, not an authorization token or an integrity seal.
+func backupRef(dir string, fi os.FileInfo) string {
+	stat, ok := fi.Sys().(*syscall.Stat_t)
+	if !ok {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(fmt.Sprintf("%s\x00%s\x00%d:%d:%d:%d", dir, fi.Name(), stat.Dev, stat.Ino, fi.Size(), fi.ModTime().UnixNano())))
+	return hex.EncodeToString(sum[:16])
+}
+
+func (d *diskWorker) confirm(j diskJob) (string, error) {
+	dir, base, err := d.resolve(j.config, j.name)
+	if err != nil {
+		return "", err
+	}
+	if err = d.checkSource(dir); err != nil {
+		return "", err
+	}
+	path := filepath.Join(dir, base)
+	fi, err := os.Lstat(path)
+	if err != nil || !fi.Mode().IsRegular() || j.ref == "" || j.ref != backupRef(dir, fi) {
+		return "", errors.New("backup_changed")
+	}
+	return path, nil
 }
 
 func (d *diskWorker) inventory(c *storageConfig) ([]backupEntry, error) {
@@ -293,7 +364,7 @@ func (d *diskWorker) inventory(c *storageConfig) ([]backupEntry, error) {
 			if err != nil || at <= 0 {
 				continue
 			}
-			files = append(files, backupEntry{Name: kind + "/" + item.Name(), At: at, Bytes: fi.Size(), Kind: kind})
+			files = append(files, backupEntry{Name: kind + "/" + item.Name(), Ref: backupRef(dir, fi), At: at, Bytes: fi.Size(), Kind: kind})
 		}
 	}
 	sort.Slice(files, func(i, j int) bool {
@@ -473,8 +544,12 @@ func (d *diskWorker) refresh(c *storageConfig, now int64) {
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if current := d.options.Load(); c.BackupDir != current.BackupDir || c.BackupMount != current.BackupMount {
+		return
+	}
+	d.rescan.Store(false)
 	st := &d.status
-	st.Path, st.Bytes, st.Limit, st.Written, st.LastSave = d.store.dir, d.store.usage, d.store.limit, d.store.writtenBytes, d.store.saved
+	st.Path, st.Bytes, st.Limit, st.Written, st.LastSave = d.store.dir, d.store.usage, int64(d.options.Load().LimitMiB)*MiB, d.store.writtenBytes, d.store.saved
 	st.Problem = d.server.currentStatus().StoreError
 	if err != nil && st.Problem == "" {
 		st.Problem = "backup_unavailable"
@@ -509,7 +584,14 @@ func (d *diskWorker) execute(j diskJob) error {
 		return nil
 	}
 	if j.op == "delete" {
-		return d.remove(c, j.name)
+		path, err := d.confirm(j)
+		if err != nil {
+			return err
+		}
+		if err = os.Remove(path); err != nil {
+			return err
+		}
+		return syncDirectory(filepath.Dir(path))
 	}
 	_, err := d.save(d.options.Load(), now, j.op == "maintain" || d.lastCompact != now/day)
 	d.synchronize(err)
@@ -529,14 +611,11 @@ func (d *diskWorker) execute(j diskJob) error {
 			return d.rotate(c)
 		}
 	case "restore":
-		dir, base, e := d.resolve(c, j.name)
+		file, e := d.confirm(j)
 		if e != nil {
 			return e
 		}
-		if e = d.checkSource(dir); e != nil {
-			return e
-		}
-		next, e := d.store.restore(filepath.Join(dir, base), now)
+		next, e := d.store.restore(file, now)
 		if e != nil {
 			if _, pending := os.Lstat(filepath.Join(d.store.dir, journal)); pending == nil {
 				d.interrupted = &j.cutoff
@@ -553,6 +632,7 @@ func (d *diskWorker) execute(j diskJob) error {
 
 func (d *diskWorker) perform(j diskJob) {
 	d.mu.Lock()
+	d.status.JobID = j.id
 	d.status.LastOp = j.op
 	d.status.Busy = true
 	d.status.LastResult = "running"
@@ -593,6 +673,12 @@ func (d *diskWorker) perform(j diskJob) {
 		if !d.loaded {
 			d.status.Problem = "unavailable"
 		}
+	}
+	if j.id != "" && len(d.status.Jobs) > 0 && d.status.Jobs[0].ID == j.id {
+		// Published status slices may still be in use by concurrent readers.
+		recent := slices.Clone(d.status.Jobs)
+		recent[0].Result, recent[0].At = d.status.LastResult, now
+		d.status.Jobs = recent
 	}
 	if j.op == "scheduled" && j.config == d.options.Load() {
 		d.status.NextBackup = now + int64(j.config.BackupHours)*hour
@@ -644,6 +730,8 @@ func (d *diskWorker) run(ctx context.Context, done chan<- struct{}) {
 				d.queue("reload", "", now)
 			} else if st.NextBackup > 0 && st.NextBackup <= now {
 				d.queue("scheduled", "", now)
+			} else if d.loaded && d.rescan.Load() {
+				d.refresh(d.options.Load(), now)
 			}
 		}
 	}

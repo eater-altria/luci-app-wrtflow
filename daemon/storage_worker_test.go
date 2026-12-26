@@ -19,7 +19,7 @@ func TestA03RestoreQueue(t *testing.T) {
 	name := d.info().Backups[0].Name
 	now += 5
 	a.server.publish(a.r, serviceFrame(t0+5), 5, true)
-	_, err := d.write(context.Background(), a.r, "restore", []byte(fmt.Sprintf(`{"name":%q,"confirm":"restore"}`, name)))
+	_, err := d.write(context.Background(), a.r, "restore", []byte(fmt.Sprintf(`{"name":%q,"confirm":"restore","ref":%q}`, name, d.info().Backups[0].Ref)))
 	if err != nil {
 		t.Fatal(err)
 	}

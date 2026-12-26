@@ -12,13 +12,13 @@ storage 包含整数 days（1–36500 天）、limitMiB（1–4096）、backupHo
 
 ## 存储任务
 
-storage.status 接受空对象，返回 path、bytes、limit、earliest、estimatedDays、writtenBytes、lastSave、problem、busy、lastOp、lastResult、lastAt、nextBackup 和 backups。备份项使用 name、at、bytes、kind，类型为 manual、scheduled 或 local。name 为服务器提供的相对标识，按原值回传。
+storage.status 接受空对象，返回 path、bytes、limit、earliest、estimatedDays、writtenBytes、lastSave、problem、busy、jobId、jobs、lastOp、lastResult、lastAt、nextBackup 和 backups。备份项使用 name、ref、at、bytes、kind，类型为 manual、scheduled 或 local。name 为服务器提供的相对标识，按原值回传。
 
 | 方法 | 参数 | 用途 |
 | --- | --- | --- |
 | storage.backup | {} | 创建历史备份 |
-| storage.restore | {name, confirm:"restore"} | 从所选备份替换历史 |
-| storage.delete | {name, confirm:"delete"} | 删除所选备份 |
+| storage.restore | {name, ref, confirm:"restore"} | 从所选备份替换历史 |
+| storage.delete | {name, ref, confirm:"delete"} | 删除所选备份 |
 | storage.maintain | {confirm:"maintain"} | 整理过期与超额历史 |
 
-恢复、删除和清理均需用户确认。提交返回 accepted 为 true 仅表示已接收。页面重新读取状态，核对操作名、结果及相对提交前的状态变化。删除还会核对备份列表。无任务编号时，同秒同类操作可能无法区分，无法验证的结果保留为待核实，不自动重发写入。备份仅包含历史，不包含配置或凭据。
+恢复、删除和清理均需用户确认。恢复与删除都要携带最新清单提供的 ref。提交返回 accepted 为 true 仅表示已接收。页面重新读取状态，核对 jobs 中同一 jobId 的操作、结果和时间。保留最近 8 条管理任务。无法验证的结果保留为待核实，不自动重发写入。备份仅包含历史，不包含配置或凭据。

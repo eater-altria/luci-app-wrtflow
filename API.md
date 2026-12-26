@@ -232,16 +232,16 @@ stream.addEventListener('reset', async () => {
 
 ### 存储和备份
 
-[存储契约](contracts/storage.md) 和 [设置说明](contracts/settings.md) 列出保留策略及挂载要求。`storage.status` 读取 `{}`，返回 `path,bytes,limit,earliest,estimatedDays,writtenBytes,lastSave,problem,busy,lastOp,lastResult,lastAt,backups,nextBackup`。容量用字节，预计保留天数可为 null。backups 项含 `name,kind,bytes,at`。配置另用 `config.get` 读取。
+[存储契约](contracts/storage.md) 和 [设置说明](contracts/settings.md) 列出保留策略及挂载要求。`storage.status` 读取 `{}`，返回 `path,bytes,limit,earliest,estimatedDays,writtenBytes,lastSave,problem,busy,jobId,jobs,lastOp,lastResult,lastAt,backups,nextBackup`。容量用字节，预计保留天数可为 null。backups 项含 `name,ref,kind,bytes,at`。配置另用 `config.get` 读取。
 
 | 写方法 | 参数 | 作用 |
 | --- | --- | --- |
 | `storage.backup` | `{}` | 创建历史备份 |
-| `storage.restore` | `{name,confirm:"restore"}` | 从指定备份恢复历史 |
-| `storage.delete` | `{name,confirm:"delete"}` | 删除指定备份 |
+| `storage.restore` | `{name,ref,confirm:"restore"}` | 从指定备份恢复历史 |
+| `storage.delete` | `{name,ref,confirm:"delete"}` | 删除指定备份 |
 | `storage.maintain` | `{confirm:"maintain"}` | 执行维护、压缩与清理 |
 
-name 使用服务端返回的标识，最长 100 字节，不能传文件路径。四种写操作返回 `{accepted:true}` 仅表示入队。轮询 status，核对 lastOp、lastAt 和 lastResult（running、ok、failed）。时钟未稳定或已有任务时可返回 `clock_unstable`、`busy`。历史备份不包含模块配置和凭据。
+name 使用服务端返回的标识，最长 100 字节，不能传文件路径。恢复和删除必须回传 name 与 ref，切换目录、文件替换或清单变化时重新读取并确认。四种写操作返回 `{accepted:true,jobId}` 仅表示入队。轮询 storage.status，核对 jobs 中同一 jobId 的 op、at 与 result（running、ok、failed）。保留最近 8 条管理任务，任务缺失时无法确认结果。时钟未稳定或已有任务时可返回 `clock_unstable`、`busy`。历史备份不包含模块配置和凭据。
 
 `storage` 配置含 `days`（1–36500 天）、`limitMiB`（1–4096）、`backupHours`（0–8760，0 关闭定时备份）、`backupCount`（1–32）、`backupDir,backupMount`。备份目录留空跟随历史，否则应位于 `/mnt/`、`/tmp/`、`/etc/` 或 `/usr/lib/` 下并以 `/wrtflow` 结尾。外置卷应核实挂载点，嵌套目录可指定实际 `backupMount`。历史目录由 UCI `main.history` 维护。实际覆盖还受配额、内存和降采样影响。
 
