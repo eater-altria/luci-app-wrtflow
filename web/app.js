@@ -1,11 +1,21 @@
-import { $, icon, esc, datesFor, stamp, quickDates, csv, rowName, total } from './lib.js'
-import { chart } from './chart.js'
+import { columns, preferences, displayData, privateExport } from './display.js'
+import { cards, overview } from './overview.js'
+import * as modules from 'wrtflow:features'
+import { connect, request as readAPI } from './api.js'
+import { views, resolveRoute } from './views.js'
+import { featureHost } from './host.js'
+import { $, setClock, icon, esc, datesFor, stamp, quickDates, csv, rowName, total } from './lib.js'
+import { chart, exportPlot } from './chart.js'
 import { nav, summary, distribution, table, devices, interfaces, help, title } from './panels.js'
 
 for (const node of document.querySelectorAll('[data-icon]')) node.outerHTML = icon(node.dataset.icon)
 const container = $('dashboard')
 const renderChart = chart()
 const s = {
+  order: Object.keys(cards),
+  hidden: [],
+  available: new Set(Object.keys(modules)),
+  privacy: false,
   view: 'overview',
   target: 'wan',
   range: 'live',
@@ -36,6 +46,99 @@ const unavailable = {
   network: '暂时无法连接路由器，稍后会自动重试。'
 }
 
+const zone = Intl.DateTimeFormat().resolvedOptions().timeZone
+let toastTimer
+function toast(text) {
+  if (failure === 'session') return
+  $('toast').textContent = text
+  $('toast').hidden = false
+  clearTimeout(toastTimer)
+  toastTimer = setTimeout(() => ($('toast').hidden = true), 4000)
+}
+function expireSession() {
+  if (failure === 'session') return
+  failure = 'session'
+  clearTimeout(timer)
+  clearTimeout(toastTimer)
+  controller?.abort()
+  controller = null
+  Object.assign(s, {
+    page: null,
+    info: null,
+    events: [],
+    names: null,
+    visible: null,
+    pinned: null,
+    filter: ''
+  })
+  host.dispose()
+  extension.dispose()
+  data = exportData = exportSvg = null
+  renderChart(null, s)
+  for (const dialog of document.querySelectorAll('dialog')) dialog.close()
+  for (const id of ['feature', 'detail', 'notice', 'toast', 'dashboard', 'skeleton']) {
+    $(id).hidden = true
+    $(id).replaceChildren()
+  }
+  for (const id of ['event-list', 'export-info', 'help', 'period', 'date-note']) $(id).replaceChildren()
+  container.setAttribute('aria-busy', 'false')
+  document.title = $('heading').title = $('heading').textContent = 'WRTFlow'
+  nav(s, null)
+  syncState()
+  document.body.classList.add('no-side')
+  document.querySelectorAll('.top,.filters,.sidebar,#tabs').forEach((el) => el.remove())
+  $('error').innerHTML =
+    icon('triangle-alert') +
+    '<span>' +
+    unavailable.session +
+    '</span><button data-action="login">重新登录</button>'
+  $('error').hidden = false
+  $('error').querySelector('button').focus()
+}
+function featureError(err) {
+  if (err?.message === 'session' || failure === 'session') return expireSession()
+  if (s.external) failure = 'unavailable'
+  if (!s.external && err?.message === 'unavailable') {
+    $('device-extension').hidden = true
+    return
+  }
+  const el = $(s.external ? 'feature' : 'device-extension')
+  el.hidden = false
+  if (!el.childElementCount) {
+    el.innerHTML = '<div role="alert" class="banner">页面加载失败<button>重试</button></div>'
+    el.querySelector('button').onclick = () => load()
+  } else toast('页面刷新失败，请稍后再试')
+}
+const host = featureHost($('feature'), connect, featureError)
+const extension = featureHost($('device-extension'), connect, featureError)
+function ctx() {
+  const now = currentTime()
+  const [start, end] = datesFor(s.range, now, s.custom)
+  const page = s.page
+  return {
+    now,
+    from: start < 0 ? now + start : start,
+    to: end || now,
+    zone,
+    target: s.target,
+    privacy: s.privacy,
+    bits: s.bits,
+    data,
+    go: (...args) => {
+      if (page === s.page) go(...args)
+    },
+    toast: (text) => {
+      if (page === s.page) toast(text)
+    },
+    updateDevices({ names, visible, pinned }) {
+      if (page !== s.page || s.view !== 'devices') return
+      if (names !== undefined) s.names = names instanceof Map ? names : new Map(Object.entries(names || {}))
+      if (visible !== undefined) s.visible = visible ? new Set(visible) : null
+      if (pinned !== undefined) s.pinned = new Map((pinned || []).map((k, i) => [k, i]))
+      render()
+    }
+  }
+}
 function syncState() {
   const paused = s.paused
   const btn = $('pause')
@@ -49,29 +152,33 @@ function syncState() {
     ? '更新失败'
     : paused
       ? '已暂停'
-      : !data
+      : !data && !s.external
         ? '正在连接'
         : s.range === 'custom'
           ? '历史记录'
-          : '更新于 ' + stamp(data.last || data.now, 'hms')
+          : '更新于 ' + stamp(s.external ? currentTime() : data.last || data.now, 'hms')
   $('last-update').textContent = statusLabel
   status.title = statusLabel
   btn.hidden = s.range === 'custom'
-  for (const b of document.querySelectorAll('[data-range]'))
+  btn.disabled = !s.external && container.hidden && !paused
+  for (const b of $('presets').querySelectorAll('[data-range]'))
     b.setAttribute('aria-pressed', b.dataset.range === s.range)
   $('calendar').setAttribute('aria-pressed', s.range === 'custom')
-  for (const b of document.querySelectorAll('[data-line]'))
+  for (const b of container.querySelectorAll('[data-line]'))
     b.setAttribute('aria-pressed', s.lines[b.dataset.line])
   document.querySelector('.export').disabled = !data || !!failure
 }
 
 function render() {
-  nav(s, data)
+  const shown = displayData(s, data)
+  nav(s, shown)
   syncState()
-  if (!data) return
-  summary(s, data)
-  distribution(s, data)
-  table(s, data)
+  if (!data || s.external) return
+  s.events = s.privacy ? [] : s.info?.events || []
+  if (s.view === 'overview') overview(s, shown)
+  summary(s, shown)
+  distribution(s, shown)
+  table(s, shown)
   renderChart(data, s)
 }
 function schedule() {
@@ -90,9 +197,31 @@ function schedule() {
 }
 
 async function load(interactive = true) {
+  if (failure === 'session') return
   clearTimeout(timer)
   controller?.abort()
   const request = (controller = new AbortController())
+  if (interactive) $('skeleton').hidden = false
+  if (s.external) {
+    failure = false
+    const context = ctx()
+    $('period').textContent = stamp(context.from) + ' – ' + stamp(context.to)
+    await host.update(modules[s.view], context)
+    if (request === controller) {
+      $('skeleton').hidden = true
+      controller = null
+      syncState()
+      schedule()
+    }
+    return
+  }
+  const info =
+    s.view === 'overview'
+      ? readAPI('system.summary', { zone }, request.signal).catch((err) => {
+          if (request === controller && err?.message === 'session') expireSession()
+          return null
+        })
+      : null
   const timeout = setTimeout(() => request.abort(), 9000)
   const [from, to] = datesFor(s.range, currentTime(), s.custom)
   const params = new URLSearchParams({ from, to, target: s.target })
@@ -124,40 +253,50 @@ async function load(interactive = true) {
     received = Date.now()
     failure = false
     container.hidden = false
+    $('skeleton').hidden = true
     $('error').hidden = true
     render()
+    if (info) {
+      const nextInfo = await info
+      if (request !== controller) return
+      s.info = nextInfo
+      s.events = s.privacy ? [] : nextInfo?.events || []
+      overview(s, data)
+      renderChart(data, s)
+    }
+    clearTimeout(timeout)
+    if (s.view === 'devices' && modules[s.view]) {
+      $('device-extension').hidden = false
+      await extension.update(modules[s.view], ctx())
+    }
   } catch (err) {
     if (request !== controller) return
+    request.abort()
     if (
       !Object.hasOwn(unavailable, err.message) &&
       err.name !== 'AbortError' &&
       !(err instanceof TypeError && err.message.includes('fetch'))
     )
       console.error(err)
+    if (err.message === 'session') return expireSession()
     failure = Object.hasOwn(unavailable, err.message) ? err.message : 'network'
-    const login = failure === 'session',
-      back = failure === 'unknown_target'
-    if (interactive || login) container.hidden = true
+    const back = failure === 'unknown_target'
+    if (interactive) container.hidden = true
     $('error').innerHTML =
       icon('triangle-alert') +
       '<span>' +
       unavailable[failure] +
       '</span><button data-action="' +
-      (login ? 'login' : back ? 'back' : 'retry') +
+      (back ? 'back' : 'retry') +
       '">' +
-      (login ? '重新登录' : back ? '返回列表' : '重试') +
+      (back ? '返回列表' : '重试') +
       '</button>'
     $('error').hidden = false
-    if (login) {
-      data = null
-      $('detail').hidden = true
-      $('notice').hidden = true
-      nav(s, null)
-    }
     syncState()
   } finally {
     clearTimeout(timeout)
     if (request === controller) {
+      $('skeleton').hidden = true
       container.setAttribute('aria-busy', 'false')
       controller = null
       schedule()
@@ -166,30 +305,39 @@ async function load(interactive = true) {
 }
 
 function route() {
-  const [view, detail] = location.hash.slice(1).split('/')
-  s.view = ['overview', 'devices', 'interfaces'].includes(view) ? view : 'overview'
-  const id = detail && /^(i|d):[a-zA-Z0-9_.:-]{1,50}$/.test(detail) ? detail : ''
-  s.target =
-    s.view === 'devices'
-      ? id.startsWith('d:')
-        ? id
-        : 'devices'
-      : s.view === 'interfaces' && id.startsWith('i:')
-        ? id
-        : 'wan'
+  if (failure === 'session') return
+  s.info = null
+  s.events = []
+  host.dispose()
+  extension.dispose()
+  Object.assign(s, resolveRoute(location.hash), { page: {}, names: null, visible: null, pinned: null })
+  if (s.external && !s.available.has(s.view)) Object.assign(s, resolveRoute('#overview'))
+  failure = false
+  $('feature').hidden = !s.external
+  $('device-extension').hidden = s.view !== 'devices' || !modules[s.view]
+  $('overview-cards').hidden = s.view !== 'overview'
+  $('notice').hidden =
+    $('detail').hidden =
+    $('error').hidden =
+    document.querySelector('.back').hidden =
+      true
+  container.hidden = true
+  document.querySelector('.export').hidden = s.external
+  document.title = $('heading').textContent = views.find(([v]) => v === s.view)[2]
+  $('menu').close()
   s.filter = ''
   s.limit = 30
   $('search').value = ''
   s.sort = 'all'
   s.asc = false
   s.lines = { down: true, up: true }
-  nav(s, data)
+  nav(s, displayData(s, data))
   syncState()
   window.scrollTo({ top: 0, behavior: 'instant' })
   load()
 }
 function go(view, target) {
-  const hash = '#' + view + (target ? '/' + target : '')
+  const hash = '#' + view + (target ? '/' + encodeURIComponent(target).replaceAll('%3A', ':') : '')
   if (hash === location.hash) route()
   else location.hash = hash
 }
@@ -233,24 +381,31 @@ $('date-form').addEventListener('submit', (e) => {
   range('custom', [a, b])
 })
 
-let exportData = null
+let exportData = null,
+  exportSvg
 function exportDialog() {
   if (!data) return
-  exportData = data
+  exportSvg = exportPlot()
+  exportData = displayData(s, data)
   $('export-info').textContent =
-    title(s, data) +
+    title(s, exportData) +
     '，' +
     stamp(data.from, 'export') +
     ' 至 ' +
     stamp(data.to, 'export') +
-    '。流量按字节导出。'
-  for (const b of document.querySelectorAll('[data-save]')) {
+    '。流量按字节导出。' +
+    (s.privacy ? '身份信息已隐藏。' : '')
+  for (const b of $('download').querySelectorAll('[data-save]')) {
     b.disabled =
-      b.dataset.save === 'series'
-        ? !data.covered
-        : b.dataset.save === 'devices'
-          ? !devices(data).length
-          : !interfaces(data).length
+      b.dataset.save === 'svg'
+        ? !exportSvg
+        : b.dataset.save === 'json'
+          ? false
+          : b.dataset.save === 'series'
+            ? !data.covered
+            : b.dataset.save === 'devices'
+              ? !devices(data).length
+              : !interfaces(data).length
   }
   $('download').showModal()
 }
@@ -259,12 +414,16 @@ function save(kind) {
   if (!d) return
   const from = stamp(d.from, 'export'),
     to = stamp(d.to, 'export')
+  if (kind === 'svg') return download(exportSvg, 'image/svg+xml', 'trend.svg')
+  if (kind === 'json')
+    return download(JSON.stringify(s.privacy ? privateExport(d) : d), 'application/json', 'traffic.json')
+  const target = s.privacy ? privateExport(d).target : d.target
   const rows =
     kind === 'series'
       ? [
           ['对象', '开始时间', '结束时间', '下载 (B)', '上传 (B)', '总计 (B)', '有效采样 (s)'],
           ...d.series.map(([a, b, x, y, n]) => [
-            d.target,
+            target,
             stamp(a, 'export'),
             stamp(b, 'export'),
             n ? x : '',
@@ -299,11 +458,17 @@ function save(kind) {
             total(r)
           ])
         ]
-  const blob = new Blob([csv(rows)], { type: 'text/csv;charset=utf-8' })
+  download(
+    csv(rows),
+    'text/csv',
+    kind + '-' + from.replace(/[-: ]/g, '') + '-' + to.replace(/[-: ]/g, '') + '.csv'
+  )
+}
+function download(content, mime, name) {
+  const blob = new Blob([content], { type: mime + ';charset=utf-8' })
   const link = document.createElement('a')
   link.href = URL.createObjectURL(blob)
-  link.download =
-    'wrtflow-' + kind + '-' + from.replace(/[-: ]/g, '') + '-' + to.replace(/[-: ]/g, '') + '.csv'
+  link.download = 'wrtflow-' + name
   document.body.append(link)
   link.click()
   link.remove()
@@ -311,7 +476,150 @@ function save(kind) {
   $('download').close()
 }
 
+function showOrder() {
+  $('card-order').innerHTML = s.order
+    .map((id, i) => {
+      const title = cards[id][0]
+      return `<div><label><input type="checkbox" data-show="${id}" ${s.hidden.includes(id) ? '' : 'checked'}>${title}</label>
+    <button data-shift="-1" data-id="${id}" aria-label="上移${title}" ${i === 0 ? 'disabled' : ''}>${icon('arrow-up')}</button>
+    <button data-shift="1" data-id="${id}" aria-label="下移${title}" ${i === s.order.length - 1 ? 'disabled' : ''}>${icon('arrow-down')}</button></div>`
+    })
+    .join('')
+}
+$('card-order').onchange = (e) => {
+  const {
+    checked,
+    dataset: { show }
+  } = e.target
+  s.hidden = s.hidden.filter((id) => id !== show)
+  if (!checked) s.hidden.push(show)
+  saveDisplay()
+  render()
+}
+$('card-order').onclick = (e) => {
+  const b = e.target.closest('button')
+  if (!b) return
+  const { id, shift } = b.dataset
+  const i = s.order.indexOf(id)
+  s.order.splice(i, 1)
+  s.order.splice(i + Number(shift), 0, id)
+  showOrder()
+  $('card-order')
+    .querySelector('[data-show="' + id + '"]')
+    .focus()
+  saveDisplay()
+  render()
+}
+const storeKey = 'wrtflow.display.v1'
+function saveDisplay() {
+  try {
+    localStorage.setItem(storeKey, JSON.stringify(preferences(s)))
+  } catch {
+    toast('无法保存偏好，仅本次浏览有效')
+  }
+}
+function applyDisplay(prefs) {
+  Object.assign(s, preferences(prefs))
+  setClock(s.hour12)
+  for (const id of Object.keys(columns))
+    document.querySelector('.ranking').classList.toggle('omit-' + id, s.omitted.includes(id))
+}
+function displayControls() {
+  const option = (name, label, checked) =>
+    `<label><input type="checkbox" data-option="${name}" ${checked ? 'checked' : ''}>${label}</label>`
+  $('settings-options').innerHTML =
+    option('privacy', '隐私模式', s.privacy) +
+    '<p class="note">隐藏看板和导出中的设备标识。地址栏中的详情链接仍包含原始键。</p>' +
+    option('bits', '速率使用比特每秒', s.bits) +
+    option('hour12', '使用 12 小时制', s.hour12) +
+    (document.fullscreenEnabled
+      ? '<button class="text-button" data-action="fullscreen">' +
+        icon(document.fullscreenElement ? 'minimize' : 'maximize') +
+        (document.fullscreenElement ? '退出全屏' : '进入全屏') +
+        '</button>'
+      : '') +
+    '<h3>列表显示列</h3>' +
+    Object.entries(columns)
+      .map(([id, label]) => option(id, label, !s.omitted.includes(id)))
+      .join('')
+}
+function refreshDisplay() {
+  applyDisplay(s)
+  if (s.privacy) {
+    s.filter = $('search').value = ''
+    $('toast').hidden = true
+    for (const id of ['events', 'download', 'about']) $(id).close()
+    exportData = exportSvg = null
+    for (const id of ['event-list', 'export-info', 'help', 'toast']) $(id).replaceChildren()
+    // Hidden plots have zero width, so a resize-based redraw cannot clear them.
+    renderChart(null, s)
+    if (s.external || s.view !== 'overview') {
+      $('overview-cards').replaceChildren()
+      $('overview-cards')._html = null
+    }
+  }
+  render()
+  if (s.external) load(false)
+  else if (s.view === 'devices' && data && modules[s.view]) extension.update(modules[s.view], ctx())
+}
+$('settings-options').onchange = (e) => {
+  const {
+    checked,
+    dataset: { option }
+  } = e.target
+  if (Object.hasOwn(columns, option)) {
+    s.omitted = s.omitted.filter((id) => id !== option)
+    if (!checked) s.omitted.push(option)
+  } else if (['privacy', 'bits', 'hour12'].includes(option)) s[option] = checked
+  saveDisplay()
+  refreshDisplay()
+}
+applyDisplay(null)
+try {
+  applyDisplay(JSON.parse(localStorage.getItem(storeKey)))
+} catch {}
+window.addEventListener('storage', (e) => {
+  if (failure === 'session' || e.key !== storeKey) return
+  try {
+    applyDisplay(JSON.parse(e.newValue))
+  } catch {
+    return
+  }
+  if ($('preferences').open) {
+    displayControls()
+    showOrder()
+  }
+  refreshDisplay()
+})
 const actions = {
+  fullscreen: async () => {
+    $('preferences').close()
+    try {
+      if (document.fullscreenElement) await document.exitFullscreen()
+      else await document.documentElement.requestFullscreen()
+    } catch {
+      toast('浏览器未允许全屏显示')
+    }
+  },
+
+  preferences: () => {
+    $('menu').close()
+    displayControls()
+    showOrder()
+    $('preferences').showModal()
+  },
+  events: () => {
+    $('event-list').innerHTML = s.events
+      .slice()
+      .sort((a, b) => b.at - a.at)
+      .map(
+        (e) =>
+          '<p><time>' + stamp(e.at) + '</time> ' + esc(s.privacy ? '事件详情已隐藏' : e.message) + '</p>'
+      )
+      .join('')
+    $('events').showModal()
+  },
+  menu: () => $('menu').showModal(),
   back: () => go(s.view),
   sidebar: () => {
     const closed = document.body.classList.toggle('no-side')
@@ -326,6 +634,7 @@ const actions = {
       if (controller) {
         controller.abort()
         controller = null
+        $('skeleton').hidden = true
         container.setAttribute('aria-busy', 'false')
       }
       render()
@@ -336,11 +645,12 @@ const actions = {
   },
   unit: () => {
     s.bits = !s.bits
-    render()
+    saveDisplay()
+    refreshDisplay()
   },
   dates: dateDialog,
   about: () => {
-    help(data)
+    help(displayData(s, data))
     $('about').showModal()
   },
   export: exportDialog,
@@ -349,10 +659,11 @@ const actions = {
   login: () => location.reload(),
   more: () => {
     s.limit += 30
-    table(s, data)
+    render()
   }
 }
 document.addEventListener('click', (e) => {
+  if (e.target.closest('#feature,#device-extension')) return
   const btn = e.target.closest('button,tr[data-target]')
   if (!btn || btn.disabled) return
   const v = btn.dataset
@@ -365,7 +676,7 @@ document.addEventListener('click', (e) => {
   else if (v.sort) {
     s.asc = s.sort === v.sort ? !s.asc : v.sort === 'name'
     s.sort = v.sort
-    table(s, data)
+    render()
   } else if (v.line) {
     const other = v.line === 'down' ? 'up' : 'down'
     s.lines[v.line] = !s.lines[v.line]
@@ -383,12 +694,12 @@ $('source-options').addEventListener('change', (e) => {
 $('search').addEventListener('input', (e) => {
   s.filter = e.target.value
   s.limit = 30
-  if (data) table(s, data)
+  if (data) render()
 })
 $('sort').addEventListener('change', (e) => {
   s.sort = e.target.value
   s.asc = s.sort === 'name'
-  table(s, data)
+  render()
 })
 $('metric').addEventListener('change', (e) => {
   s.metric = e.target.value
@@ -396,7 +707,7 @@ $('metric').addEventListener('change', (e) => {
 })
 $('share-mode').addEventListener('change', (e) => {
   s.share = e.target.value
-  distribution(s, data)
+  render()
 })
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) clearTimeout(timer)

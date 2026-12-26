@@ -10,7 +10,7 @@
 </head>
 <body>
   <!--__ICONS__-->
-  <a href="#main" class="skip">跳到流量图表</a>
+  <a href="#main" class="skip">跳到主内容</a>
   <aside class="sidebar" aria-label="侧边栏">
     <div class="brand">
       <svg viewBox="0 0 44 44" aria-hidden="true" class="logomark">
@@ -28,12 +28,13 @@
       </svg>
       <div><strong>流量监测</strong><div id="router" class="muted">WRTFlow</div></div>
     </div>
-    <nav class="nav" id="navigation" aria-label="流量视图"></nav>
+    <nav class="nav" id="navigation" aria-label="网络视图"></nav>
     <section class="shortcuts">
       <h2>快速查看</h2>
       <div id="links"></div>
     </section>
     <div class="sidebar-foot">
+      <button data-action="preferences"><i data-icon="sliders-horizontal"></i>显示偏好</button>
       <button data-action="about"><i data-icon="info"></i>统计说明</button>
       <a class="return" href="/cgi-bin/luci/admin/status/overview"><i data-icon="arrow-up-left"></i>返回 LuCI</a>
     </div>
@@ -48,7 +49,7 @@
         <div class="tools">
           <div class="sync" id="sync"><span class="status-dot"></span><span id="last-update">正在连接</span></div>
           <button class="icon-button" id="pause" data-action="pause" aria-label="暂停刷新" title="暂停刷新"><i data-icon="pause"></i></button>
-          <button class="export" data-action="export" aria-label="导出 CSV" title="导出 CSV"><i data-icon="share"></i><span>导出</span></button>
+          <button class="export" data-action="export" aria-label="导出数据" title="导出数据"><i data-icon="share"></i><span>导出</span></button>
           <button class="icon-button mobile-info" data-action="about" aria-label="统计说明"><i data-icon="info"></i></button>
         </div>
       </header>
@@ -68,9 +69,13 @@
       </div>
       <div id="notice" class="notice" role="status" hidden></div>
       <div class="banner" id="error" role="alert" hidden></div>
+      <div id="skeleton" role="status" hidden><span class="sr">正在加载</span></div>
+      <div id="feature" hidden></div>
       <div id="detail" hidden></div>
 
       <div id="dashboard" aria-busy="true">
+        <section id="overview-cards" aria-label="网络概况" hidden></section>
+        <div id="device-extension" hidden></div>
         <div class="visuals">
           <section class="panel timeline" aria-labelledby="trend-title">
             <div class="panel-heading">
@@ -96,6 +101,12 @@
               <div class="chart-cursor" id="cursor" hidden><div></div><div></div></div>
               <div class="tooltip" id="tooltip" hidden></div>
               <div id="chart-empty" class="empty">正在读取采样记录…</div>
+            </div>
+            <div class="plot-tools">
+              <button id="peak" class="text-button" title="定位最高采样点"></button>
+              <button id="zoom-in" aria-label="放大时段"><i data-icon="plus"></i></button>
+              <button id="zoom-out" aria-label="缩小时段"><i data-icon="minus"></i></button>
+              <button id="reset-zoom" aria-label="重置缩放"><i data-icon="rotate-ccw"></i></button>
             </div>
             <div class="chart-foot">
               <div class="legend" role="group" aria-label="显示曲线">
@@ -152,7 +163,23 @@
       </div>
     </div>
   </main>
-  <nav class="tabs nav" id="tabs" aria-label="流量视图"></nav>
+  <nav class="tabs nav" id="tabs" aria-label="网络视图"></nav>
+  <dialog id="events" aria-labelledby="events-heading">
+    <div class="dialog-head"><h2 id="events-heading">最近事件</h2><button class="icon-button" data-action="close" aria-label="关闭"><i data-icon="x"></i></button></div>
+    <div id="event-list"></div>
+  </dialog>
+  <dialog id="preferences" aria-labelledby="display-heading">
+    <div class="dialog-head"><h2 id="display-heading">显示偏好</h2><button class="icon-button" data-action="close" aria-label="关闭"><i data-icon="x"></i></button></div>
+    <div id="settings-options"></div>
+    <h3>首页卡片</h3><div id="card-order"></div>
+    <div class="dialog-actions"><button class="primary" data-action="close">完成</button></div>
+  </dialog>
+  <dialog id="menu" aria-labelledby="menu-title">
+    <div class="dialog-head"><h2 id="menu-title">更多</h2><button data-action="close" class="icon-button" aria-label="关闭"><i data-icon="x"></i></button></div>
+    <div id="extra-links" class="choices"></div>
+    <button class="text-button" data-action="preferences"><i data-icon="sliders-horizontal"></i>显示偏好</button>
+  </dialog>
+  <div id="toast" role="status" hidden></div>
   <dialog id="dates" aria-labelledby="dates-title">
     <form id="date-form">
       <div class="dialog-head">
@@ -188,14 +215,16 @@
   </dialog>
   <dialog id="download" aria-labelledby="download-title">
     <div class="dialog-head">
-      <h2 id="download-title">导出 CSV</h2>
+      <h2 id="download-title">导出数据</h2>
       <button class="icon-button" data-action="close" aria-label="关闭"><i data-icon="x"></i></button>
     </div>
     <p class="note" id="export-info"></p>
     <div class="choices">
-      <button data-save="series"><i data-icon="chart-line"></i>当前趋势<i data-icon="download"></i></button>
-      <button data-save="devices"><i data-icon="monitor-smartphone"></i>终端设备<i data-icon="download"></i></button>
-      <button data-save="interfaces"><i data-icon="ethernet-port"></i>网络接口<i data-icon="download"></i></button>
+      <button data-save="svg"><i data-icon="image"></i>趋势图 SVG<i data-icon="download"></i></button>
+      <button data-save="json"><i data-icon="file-json"></i>流量数据 JSON<i data-icon="download"></i></button>
+      <button data-save="series"><i data-icon="chart-line"></i>当前趋势 CSV<i data-icon="download"></i></button>
+      <button data-save="devices"><i data-icon="monitor-smartphone"></i>终端设备 CSV<i data-icon="download"></i></button>
+      <button data-save="interfaces"><i data-icon="ethernet-port"></i>网络接口 CSV<i data-icon="download"></i></button>
     </div>
   </dialog>
   <script>/*__JS__*/</script>

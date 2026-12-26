@@ -37,11 +37,19 @@ export function format(n, rate = false, bits = false) {
 }
 export const percent = (part) => (part > 0 && part < 0.0005 ? '<0.1%' : numeric(100 * part, 1) + '%')
 export const pad = (value) => String(value).padStart(2, '0')
+let hour12 = false
+export function setClock(value) {
+  hour12 = value
+}
 export function stamp(seconds, fields = 'full') {
   if (!seconds) return '—'
   const d = new Date(seconds * 1000)
   const md = pad(d.getMonth() + 1) + '/' + pad(d.getDate())
-  const hm = pad(d.getHours()) + ':' + pad(d.getMinutes())
+  const short = hour12 && fields !== 'export' && fields !== 'input'
+  const hour = short
+    ? (d.getHours() < 12 ? '上午' : '下午') + pad(d.getHours() % 12 || 12)
+    : pad(d.getHours())
+  const hm = hour + ':' + pad(d.getMinutes())
   const hms = hm + ':' + pad(d.getSeconds())
   const ymd = d.getFullYear() + '-' + md.replace('/', '-')
   return { md, hm, hms, ymd, full: md + ' ' + hm, export: ymd + ' ' + hms, input: ymd + 'T' + hm }[fields]

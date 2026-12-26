@@ -1,0 +1,226 @@
+import './shell-build.mjs'
+import { chromium } from 'playwright-core'
+import { once } from 'node:events'
+import { readFile } from 'node:fs/promises'
+import assert from 'node:assert/strict'
+import { preview } from '../tools/preview.mjs'
+
+process.chdir('build/shell')
+const server = preview()
+server.listen(0, '127.0.0.1')
+await once(server, 'listening')
+const origin = 'http://127.0.0.1:' + server.address().port
+const browser = await chromium.launch({ channel: process.env.CHROME_CHANNEL || 'chrome' })
+const errors = []
+try {
+  const regressions = []
+  const p = await browser.newPage({
+    viewport: { width: 1440, height: 900 },
+    reducedMotion: 'reduce',
+    timezoneId: 'Asia/Shanghai'
+  })
+  p.setDefaultTimeout(5000)
+  p.on('pageerror', (e) => errors.push(e.message))
+  await p.route('**/session', (r) => r.fulfill({ json: { version: 1, data: { writable: false } } }))
+  await p.route('**/api', (r) => {
+    const body = JSON.parse(new URLSearchParams(r.request().postData()).get('request'))
+    assert.equal(body.method, 'system.summary')
+    assert.equal(body.args.zone, 'Asia/Shanghai')
+    return r.fulfill({
+      json: {
+        version: 1,
+        data: {
+          today: { covered: 20, down: 2000, up: 300 },
+          month: null,
+          online: 8,
+          downMbps: 500,
+          upMbps: 100,
+          signals: { 'quality.rtt': 15 },
+          events: [{ at: Math.floor(Date.now() / 1000) - 60, kind: 'wan.down', message: '<b>断网</b>' }],
+          issues: [],
+          activeAlerts: 0
+        }
+      }
+    })
+  })
+  await p.goto(origin)
+  await p.waitForSelector('#dashboard[aria-busy=false]')
+  assert.equal(await p.locator('.overview-item').count(), 8)
+  assert.equal(await p.innerText('[data-card=month] strong'), '—')
+  assert.equal(await p.locator('#plot-area .event-marker').count(), 1)
+  await p.click('[data-card=events]')
+  assert.match(await p.innerText('#event-list'), /<b>/)
+  assert.equal(await p.locator('#event-list b').count(), 0)
+  await p.keyboard.press('Escape')
+  await p.click('.sidebar [data-action=preferences]')
+  if (await p.evaluate(() => document.fullscreenEnabled)) {
+    await p.click('[data-action=fullscreen]')
+    await p.waitForFunction(() => !!document.fullscreenElement)
+    await p.evaluate(() => document.exitFullscreen())
+    await p.click('.sidebar [data-action=preferences]')
+  }
+  await p.click('[data-id=today][data-shift="-1"]')
+  await p.click('[data-show=online]')
+  await p.click('#preferences .primary')
+  await p.reload()
+  await p.waitForSelector('#dashboard[aria-busy=false]')
+  assert.equal(await p.getAttribute('.overview-item:first-child', 'data-card'), 'today')
+  assert.equal(await p.locator('[data-card=online]').count(), 0)
+  for (const width of [320, 375, 390, 430, 768, 899, 900, 1024, 1440, 1920]) {
+    await p.setViewportSize({ width, height: 900 })
+    for (const colorScheme of ['light', 'dark']) {
+      await p.emulateMedia({ colorScheme })
+      await p.evaluate(
+        () => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+      )
+      const overflow = await p.evaluate(() => document.documentElement.scrollWidth - innerWidth)
+      assert.equal(overflow, 0, String(width))
+      if ([390, 1440].includes(width))
+        await p.screenshot({ path: 'home-' + width + '-' + colorScheme + '.png' })
+    }
+  }
+  await p.setViewportSize({ width: 390, height: 900 })
+  await p.click('#tabs [data-action=menu]')
+  await p.click('#menu [data-action=preferences]')
+  assert.equal(
+    await p.evaluate(
+      () =>
+        document.querySelector('#preferences').scrollWidth -
+        document.querySelector('#preferences').clientWidth
+    ),
+    0
+  )
+  await p.click('#preferences .primary')
+  await p.setViewportSize({ width: 1440, height: 900 })
+  const max = () => p.getAttribute('#plot-area', 'aria-valuemax').then(Number)
+  const before = await max()
+  await p.click('#zoom-in')
+  assert.ok((await max()) < before)
+  await p.dblclick('#plot-area')
+  assert.equal(await max(), before)
+  await p.evaluate(async () => {
+    const area = document.getElementById('plot-area')
+    const rect = area.getBoundingClientRect()
+    const touch = (type, x) =>
+      area.dispatchEvent(new PointerEvent(type, { pointerType: 'touch', clientX: rect.left + x }))
+    touch('pointerdown', 100)
+    await new Promise((resolve) => setTimeout(resolve, 550))
+    const at = area.getAttribute('aria-valuenow')
+    touch('pointermove', 300)
+    if (area.getAttribute('aria-valuenow') !== at) throw Error('long press did not lock cursor')
+    touch('pointerup', 300)
+  })
+  await p.click('#peak')
+  assert.ok(await p.isVisible('#tooltip'))
+  async function exported(kind) {
+    await p.click('[data-action=export]')
+    const [file] = await Promise.all([p.waitForEvent('download'), p.click('[data-save=' + kind + ']')])
+    return readFile(await file.path(), 'utf8')
+  }
+  assert.match(await exported('svg'), /<svg xmlns=/)
+  assert.ok(JSON.parse(await exported('json')).series.length)
+  await p.evaluate(() => {
+    const plot = document.getElementById('plot-area')
+    const marker = plot.querySelector('.event-marker').getBoundingClientRect()
+    plot.dispatchEvent(new PointerEvent('pointermove', { clientX: marker.x + 1 }))
+  })
+  assert.match(await p.getAttribute('#plot-area', 'aria-valuetext'), /断网/)
+  await p.click('.sidebar [data-action=preferences]')
+  await p.click('[data-option=privacy]')
+  await p.click('#preferences .primary')
+  const markerText = await p.evaluate(() =>
+    ['plot-area', 'tooltip', 'event-list'].map((id) => document.getElementById(id).outerHTML).join('')
+  )
+  if (markerText.includes('断网')) regressions.push('M5 event text retained')
+  for (const kind of ['svg', 'json'])
+    assert.doesNotMatch(await exported(kind), /断网|iPhone|192\.168|02:00:00:00/)
+  await p.click('.sidebar [data-action=preferences]')
+  await p.click('[data-option=privacy]')
+  await p.click('#preferences .primary')
+  const go = (v) => p.click('#navigation [data-view=' + v + ']')
+  await p.route('**/session', (r) => r.fulfill({ json: { version: 1, error: 'unavailable' } }), {
+    times: 1
+  })
+  await go('quality')
+  await p.click('#feature .banner button')
+  await p.fill('#feature input', 'draft')
+  await p.click('[data-range=hour]')
+  await p.waitForFunction(() => document.querySelector('#feature output').textContent === '3600')
+  assert.equal(await p.inputValue('#feature input'), 'draft')
+  await go('analytics')
+  await p.click('.multi-chart button')
+  assert.ok(await p.evaluate(() => window.aborted && window.cleaned && window.selected === 'd:1'))
+  assert.equal(await p.locator('.multi-chart x').count(), 0)
+  assert.equal((await p.getAttribute('.multi-chart g path', 'd')).split('M').length, 3)
+  await p.evaluate(() => (location.hash = 'analytics/empty'))
+  await p.waitForSelector('.multi-chart:has-text("暂无记录")')
+  assert.equal(await p.locator('.multi-chart svg text').count(), 0)
+  await go('devices')
+  await p.waitForFunction(() => !!window.updateDevices)
+  await p.evaluate(() => {
+    const keys = Array.from(document.querySelectorAll('#rows tr'), (e) => e.dataset.target).slice(0, 2)
+    window.updateDevices({ visible: keys, pinned: [keys[1]], names: { [keys[1]]: 'Alias' } })
+  })
+  assert.equal(await p.locator('#rows tr').count(), 2)
+  if ((await p.innerText('#count')) !== '2')
+    regressions.push('L2 filtered ' + (await p.innerText('#count')))
+  assert.match(await p.innerText('#rows tr:first-child'), /Alias/)
+  await p.fill('#search', 'Alias')
+  assert.equal(await p.locator('#rows tr').count(), 1)
+  if ((await p.innerText('#count')) !== '1 / 2')
+    regressions.push('L2 search ' + (await p.innerText('#count')))
+  await p.click('.sidebar [data-action=preferences]')
+  for (const key of ['privacy', 'bits', 'down', 'hour12']) await p.click('[data-option=' + key + ']')
+  await p.click('#preferences .primary')
+  await p.waitForSelector('#dashboard[aria-busy=false]')
+  assert.equal(await p.inputValue('#search'), '')
+  assert.equal(await p.isVisible('#rows td:nth-child(2)'), false)
+  assert.match(await p.innerText('#unit'), /bit/)
+  assert.match(await p.innerText('#period'), /[上下]午/)
+  const sensitive = /Alias|iPhone|192\.168|02:00:00:00|客厅电视|pppoe-wan/
+  assert.doesNotMatch(await p.innerText('body'), sensitive)
+  for (const kind of ['json', 'devices', 'series', 'svg'])
+    assert.doesNotMatch(await exported(kind), sensitive)
+  await p.reload()
+  await p.waitForSelector('#dashboard[aria-busy=false]')
+  assert.doesNotMatch(await p.innerText('body'), sensitive)
+  await p.route('**/session', (r) => r.fulfill({ contentType: 'text/html', body: 'legacy' }))
+  await p.reload()
+  await p.waitForSelector('#dashboard[aria-busy=false]')
+  assert.ok(await p.isVisible('#rows'))
+  assert.equal(await p.isVisible('#device-extension'), false)
+  for (const target of ['expired', 'caught']) {
+    const page = await browser.newPage()
+    page.setDefaultTimeout(3000)
+    page.on('pageerror', (e) => errors.push(e.message))
+    let reads = 0
+    await page.route('**/session', (r) =>
+      r.fulfill({ json: { version: 1, data: { writable: true, token: 'fixture' } } })
+    )
+    await page.route('**/api', (r) => {
+      reads++
+      return r.fulfill({ json: { version: 1, error: 'session' } })
+    })
+    await page.goto(origin + '/#quality/' + target)
+    await page.fill('#feature input', 'sensitive draft')
+    assert.equal(await page.evaluate(() => window.qualityContext.writable), true)
+    await page.click('[data-range=hour]')
+    await page.waitForFunction(() => document.querySelector('#skeleton').hidden)
+    if (
+      !(await page.isVisible('#error [data-action=login]')) ||
+      (await page.isVisible('#feature input')) ||
+      !(await page.evaluate(() => window.aborted && window.cleaned && !window.qualityContext.writable))
+    )
+      regressions.push('M3 ' + target)
+    await page.evaluate(() => window.dispatchEvent(new Event('online')))
+    await page.waitForTimeout(200)
+    if (reads !== 1) regressions.push('M3 retry ' + target)
+    await page.close()
+  }
+  assert.deepEqual(regressions, [])
+  assert.deepEqual(errors, [])
+  console.log('feature lifecycle, device filters, chart interaction and exports passed')
+} finally {
+  await browser.close()
+  server.close()
+}

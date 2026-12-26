@@ -16,7 +16,7 @@ export function plotModel(series, metric, bits, lines) {
     d: n ? d / (rate ? n : 1) : 0,
     u: n ? u / (rate ? n : 1) : 0
   }))
-  const max = Math.max(0, ...values.map((p) => Math.max(lines.down ? p.d : 0, lines.up ? p.u : 0)))
+  const max = values.reduce((m, p) => Math.max(m, lines.down ? p.d : 0, lines.up ? p.u : 0), 0)
   const factor = rate && bits ? 8 : 1
   const i = Math.min(6, Math.max(0, Math.floor(Math.log10(max * factor || 1) / 3)))
   const scale = 1000 ** i / factor
@@ -76,7 +76,10 @@ function seriesPath(points, key, base, kind) {
     }
     run = []
   }
+  let end
   for (const p of points) {
+    if (p.a > end) finish(false)
+    end = p.z
     if (!p.n) {
       finish(false)
       continue
@@ -105,12 +108,20 @@ export function chart() {
     current = -1,
     w,
     mode
+  let windowRange,
+    hold,
+    pinned = false,
+    peakIndex = 0
   const area = $('plot-area'),
     cursor = $('cursor'),
     tip = $('tooltip')
   function hide() {
+    clearTimeout(hold)
+    pinned = false
     current = -1
     cursor.hidden = tip.hidden = true
+    tip.replaceChildren()
+    area.removeAttribute('aria-valuetext')
   }
   function focus(index) {
     if (!points.length) return
@@ -120,9 +131,13 @@ export function chart() {
     const dateKey = data.to - data.from > 86400 ? 'full' : data.step >= 60 ? 'hm' : 'hms'
     const time = stamp(p.a, dateKey) + ' – ' + stamp(p.z, dateKey)
     const [down, up] = [tpl.d, tpl.u].map((n) => format(n, mode.rate, options.bits))
+    const messages = (options.events || [])
+      .filter((e) => e.at >= p.a && e.at < p.z)
+      .map((e) => e.message || e.kind)
+      .join(' · ')
     const label = time + '，' + (p.n ? '下载 ' + down + '，上传 ' + up : '暂无记录')
     area.setAttribute('aria-valuenow', current)
-    area.setAttribute('aria-valuetext', label)
+    area.setAttribute('aria-valuetext', label + ' ' + messages)
     cursor.hidden = tip.hidden = false
     cursor.style.left = p.x + 'px'
     const [d, u] = cursor.children
@@ -141,6 +156,7 @@ export function chart() {
           up +
           '</b></div>'
         : '<div>暂无记录</div>')
+    if (messages) tip.innerHTML += '<p>' + esc(messages) + '</p>'
     const width = tip.offsetWidth
     tip.style.left =
       Math.max(0, Math.min(w - width, p.x + width + 14 <= w ? p.x + 14 : p.x - width - 14)) + 'px'
@@ -150,7 +166,17 @@ export function chart() {
     w = area.clientWidth
     const height = area.clientHeight
     if (!w || !height) return
-    const empty = !data.covered || !data.series.length
+    const series = windowRange
+      ? data.series.filter(([a, z]) => a < windowRange[1] && z > windowRange[0])
+      : data.series
+    if (windowRange && !series.length) {
+      windowRange = null
+      return draw()
+    }
+    const empty = !data.covered || !series.length
+    $('zoom-out').disabled = $('reset-zoom').disabled = !windowRange
+    $('zoom-in').disabled = series.length < 3
+    document.querySelector('.plot-tools').hidden = empty
     area.hidden = false
     area.tabIndex = empty ? -1 : 0
     area.setAttribute('aria-disabled', String(empty))
@@ -164,7 +190,7 @@ export function chart() {
       hide()
       return
     }
-    mode = plotModel(data.series, options.metric, options.bits, options.lines)
+    mode = plotModel(series, options.metric, options.bits, options.lines)
     const { peak, values, scale, unit } = mode
     const labelWidth = Math.max(...[0, 1, 2, 3, 4].map((i) => numeric((i * peak) / 4).length))
     const font = parseFloat(getComputedStyle(document.documentElement).fontSize)
@@ -211,7 +237,7 @@ export function chart() {
         '</text>'
     }
     const dateKey = span >= 4 * 86400 ? 'md' : span > 86400 ? 'full' : span >= 1800 ? 'hm' : 'hms'
-    const width = { md: 3.6, full: 6.9, hm: 3.35, hms: 4.7 }[dateKey] * font
+    const width = Math.max(3.6, stamp(values[0].a, dateKey).length * 0.65) * font
     const ticks = Math.max(1, Math.min(6, length, Math.floor((right - left) / width)))
     let lastLabel = ''
     for (let i = 0; i <= ticks; i++) {
@@ -233,6 +259,23 @@ export function chart() {
     }
     if (options.lines.down) body += seriesPath(points, 'd', base, 'download')
     if (options.lines.up) body += seriesPath(points, 'u', base, 'upload')
+    for (const event of options.events || []) {
+      if (event.at < values[0].a || event.at >= values.at(-1).z) continue
+      body += marker(tx(event.at), top, base, event)
+    }
+    peakIndex = values.findIndex(
+      (p) => p.n && ((options.lines.down && p.d === mode.max) || (options.lines.up && p.u === mode.max))
+    )
+    $('peak').disabled = peakIndex < 0
+    $('peak').textContent =
+      peakIndex < 0 ? '无采样' : '区间峰值 ' + format(mode.max, mode.rate, options.bits)
+    if (peakIndex >= 0)
+      body +=
+        '<circle cx="' +
+        points[peakIndex].x +
+        '" cy="' +
+        y(mode.max) +
+        '" r="4" fill="var(--bg-cell)" stroke="var(--ink)" stroke-width="2"/>'
     area.innerHTML =
       '<svg aria-hidden="true" width="' +
       w +
@@ -275,8 +318,43 @@ export function chart() {
       if (Math.abs(points[i].x - x) < Math.abs(points[idx].x - x)) idx = i
     focus(idx)
   }
-  area.addEventListener('pointerdown', follow)
-  area.addEventListener('pointermove', follow)
+  function zoom(factor) {
+    if (!points.length) return
+    const count = Math.max(2, Math.ceil(points.length * factor))
+    const anchor = points[current < 0 ? Math.floor(points.length / 2) : current]
+    const center = data.series.findIndex(([a]) => a === anchor.a)
+    const first = Math.max(0, Math.min(data.series.length - count, center - Math.floor(count / 2)))
+    windowRange =
+      count >= data.series.length ? null : [data.series[first][0], data.series[first + count - 1][1]]
+    hide()
+    draw()
+  }
+  $('zoom-in').onclick = () => zoom(0.5)
+  $('zoom-out').onclick = () => zoom(2)
+  $('reset-zoom').onclick = area.ondblclick = () => {
+    windowRange = null
+    hide()
+    draw()
+  }
+  $('peak').onclick = () => {
+    if (peakIndex >= 0) {
+      area.focus()
+      focus(peakIndex)
+    }
+  }
+  area.addEventListener('pointerdown', (e) => {
+    hide()
+    follow(e)
+    if (e.pointerType === 'touch')
+      hold = setTimeout(() => {
+        pinned = true
+        follow(e)
+      }, 500)
+  })
+  area.addEventListener('pointerup', () => clearTimeout(hold))
+  area.addEventListener('pointermove', (e) => {
+    if (!pinned) follow(e)
+  })
   area.addEventListener('pointerleave', (e) => {
     if (e.pointerType !== 'touch') hide()
   })
@@ -307,9 +385,164 @@ export function chart() {
   })
   new ResizeObserver(draw).observe(area)
   return (next, opts) => {
-    if (data && (next.target !== data.target || next.step !== data.step || next.to < data.to)) hide()
+    if (!next) {
+      hide()
+      data = mode = options = windowRange = null
+      points = []
+      area.replaceChildren()
+      return
+    }
+    if (
+      data &&
+      (next.target !== data.target ||
+        next.step !== data.step ||
+        next.to < data.to ||
+        options.page !== opts.page ||
+        options.range !== opts.range ||
+        options.custom !== opts.custom)
+    ) {
+      windowRange = null
+      hide()
+    }
     data = next
-    options = opts
+    options = { ...opts, events: opts.privacy ? [] : opts.events }
     draw()
   }
+}
+
+function marker(x, top, base, event) {
+  return `<path class="event-marker" stroke="var(--warning)" stroke-dasharray="3 3" d="M${pt(x, top)}V${base}"><title>${esc(event.message || event.kind)}</title></path>`
+}
+
+export function multiChart(root, { lines, events = [], bits = false, metric = 'speed', onSelect }) {
+  const box = document.createElement('div')
+  box.className = 'multi-chart'
+  root.replaceChildren(box)
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg')
+  const legend = document.createElement('div')
+  const readout = document.createElement('div')
+  box.append(svg, readout, legend)
+  svg.setAttribute('aria-label', '各对象双向合计趋势')
+  svg.setAttribute('role', 'img')
+  const rate = metric === 'speed'
+  let from = Infinity,
+    to = -Infinity,
+    max = null
+  const series = lines.map(({ key, name, color, points }, i) => {
+    const tone =
+      typeof color === 'string' && /^(#[a-f0-9]{3,8}|var\(--[a-z0-9-]+\)|[a-z]+)$/i.test(color)
+        ? color
+        : `var(--slice-${i % 5})`
+    const button = document.createElement('button')
+    button.type = 'button'
+    button.textContent = name
+    button.style.setProperty('--tone', tone)
+    button.disabled = !onSelect
+    button.onclick = () => onSelect?.(key)
+    legend.append(button)
+    const values = points.map(([a, z, d, u, n]) => {
+      from = Math.min(from, a)
+      to = Math.max(to, z)
+      const value = n > 0 && Number.isFinite(d) && Number.isFinite(u) ? (d + u) / (rate ? n : 1) : null
+      if (value != null) max = Math.max(max, value)
+      return { a, z, value }
+    })
+    return { key, name, tone, values }
+  })
+  function draw() {
+    const width = box.clientWidth
+    if (!width) return
+    svg.setAttribute('viewBox', `0 0 ${width} 220`)
+    if (!(to > from) || max === null) {
+      readout.textContent = '暂无记录'
+      return
+    }
+    const x = (t) => 8 + ((width - 16) * (t - from)) / (to - from)
+    const y = (v) => 190 - (154 * v) / (max || 1)
+    const time = (t) => stamp(t, to - from > 86400 ? 'full' : 'hms')
+    let body = `<text x="8" y="16">${format(max, rate, bits)}</text><path stroke="var(--line)" d="M8 190H${width - 8}"/><text x="8" y="212">${time(from)}</text><text x="${width - 8}" y="212" text-anchor="end">${time(to)}</text>`
+    for (const e of events || []) if (e.at >= from && e.at < to) body += marker(x(e.at), 28, 190, e)
+    series.forEach(({ tone, values, name }, i) => {
+      let path = '',
+        end,
+        connected = false
+      for (const { a, z, value } of values) {
+        if (value == null) {
+          connected = false
+          continue
+        }
+        const pos = pt(x((a + z) / 2), y(value))
+        path += (connected && end === a ? 'L' : 'M') + pos + 'h0'
+        connected = true
+        end = z
+      }
+      body += `<g data-index="${i}"><title>${esc(name)}</title><path d="${path}" fill="none" stroke="${tone}" stroke-width="3" stroke-linecap="round"/><path d="${path}" fill="none" stroke="transparent" stroke-width="14" stroke-linecap="round"/></g>`
+    })
+    svg.innerHTML = body
+    svg.onclick = (e) => {
+      const group = e.target.closest('g[data-index]')
+      if (group) onSelect?.(series[group.dataset.index].key)
+    }
+    svg.onpointermove = svg.onpointerdown = (e) => {
+      const t = from + ((e.clientX - svg.getBoundingClientRect().left - 8) / (width - 16)) * (to - from)
+      const labels = series.map(({ name, values }) => {
+        const p = values.find((p) => p.a <= t && t < p.z)
+        return name + ' ' + (p?.value == null ? '—' : format(p.value, rate, bits))
+      })
+      for (const event of events || [])
+        if (Math.abs(x(t) - x(event.at)) < 8) labels.push(event.message || event.kind)
+      readout.textContent = [time(t), ...labels].join(' · ')
+    }
+  }
+  const observer = new ResizeObserver(draw)
+  observer.observe(box)
+  draw()
+  return () => {
+    observer.disconnect()
+    box.remove()
+  }
+}
+
+// Inline presentation properties so the file can be opened outside the dashboard.
+export function exportPlot() {
+  const svg = $('plot-area').querySelector('svg')
+  if (!svg) return null
+  const copy = svg.cloneNode(true)
+  const elements = svg.querySelectorAll('*')
+  copy.querySelectorAll('*').forEach((el, i) => {
+    const style = getComputedStyle(elements[i])
+    for (const key of [
+      'fill',
+      'stroke',
+      'stroke-width',
+      'stroke-dasharray',
+      'stroke-linecap',
+      'stroke-linejoin',
+      'stop-color',
+      'font-size'
+    ]) {
+      if (key === 'fill' && el.getAttribute(key)?.startsWith('url(')) continue
+      el.style.setProperty(key, style.getPropertyValue(key))
+    }
+  })
+  const width = svg.clientWidth,
+    height = svg.clientHeight
+  copy.setAttribute('height', height + 30)
+  copy.setAttribute('viewBox', `0 -30 ${width} ${height + 30}`)
+  const bg = document.createElementNS(svg.namespaceURI, 'rect')
+  bg.setAttribute('width', width)
+  bg.setAttribute('height', height + 30)
+  bg.setAttribute('y', -30)
+  bg.setAttribute('fill', getComputedStyle(document.documentElement).getPropertyValue('--bg-cell'))
+  copy.prepend(bg)
+  const caption = document.createElementNS(svg.namespaceURI, 'text')
+  caption.setAttribute('y', -10)
+  caption.setAttribute('fill', getComputedStyle(document.body).color)
+  caption.setAttribute('font-size', 12)
+  caption.textContent =
+    $('unit').textContent +
+    ' · ' +
+    Array.from(document.querySelectorAll('.legend [aria-pressed=true]'), (b) => b.textContent).join(' / ')
+  copy.append(caption)
+  return new XMLSerializer().serializeToString(copy)
 }
