@@ -3,6 +3,7 @@ import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { readFile, rename, writeFile } from 'node:fs/promises'
 import { arch, cpus, platform, release } from 'node:os'
+import { pathToFileURL } from 'node:url'
 import { chromium } from 'playwright-core'
 import { buildFixture, livePreview } from './preview-live.mjs'
 
@@ -15,43 +16,30 @@ function parameter(key, fallback, maximum) {
 const rounds = parameter('BENCH_ROUNDS', 12, 100)
 const timeout = parameter('BENCH_TIMEOUT_MS', 15000, 120000)
 const viewport = { width: 1440, height: 1000 }
-const output = '.work/browser-benchmark.json'
-const html = await readFile('build/root/usr/share/wrtflow/index.html')
-const bin = buildFixture()
-const report = {
-  schema: 'wrtflow-browser-v1',
-  started: new Date().toISOString(),
-  environment: {
-    os: [platform(), release(), arch()].join(' '),
-    cpu: cpus()[0]?.model,
-    node: process.version,
-    go: execFileSync('go', ['version'], { encoding: 'utf8' }).trim(),
-    gomaxprocs: process.env.GOMAXPROCS ?? null,
-    playwright: JSON.parse(await readFile('node_modules/playwright-core/package.json', 'utf8')).version,
-    htmlSha256: createHash('sha256').update(html).digest('hex')
-  },
-  settings: {
-    rounds,
-    timeoutMs: timeout,
-    viewport,
-    devices: [10, 80, 200, 500],
-    clients: [1, 4],
-    redraws: 8
-  },
-  groups: []
-}
 
 // Installed before the production bundle, in each new document. Only the
 // browser's own time origin and frame clock are used for navigation metrics.
 function observe() {
   const m = (window.__bench = { startEpochMs: performance.timeOrigin })
   let chartBefore = false,
-    readyBefore = false
+    previousOnline = null
   function visible(el, plot = false) {
     if (!el?.checkVisibility({ visibilityProperty: true, opacityProperty: true })) return false
     const box = el.getBoundingClientRect()
     if (!(box.width > 0) || (!box.height && el.localName !== 'path')) return false
     return !plot || (box.right > 0 && box.left < innerWidth && box.bottom > 0 && box.top < innerHeight)
+  }
+  function hasName(entry) {
+    const label = entry?.querySelector(':scope > .truncate')
+    if (!visible(entry) || !visible(label)) return false
+    // The direct text is the name. The nested small can remain visible
+    // independently, even when the label inherits visibility: hidden.
+    const text = [...label.childNodes].find((n) => n.nodeType === Node.TEXT_NODE && n.data.trim())
+    if (!text) return false
+    const range = document.createRange()
+    range.selectNodeContents(text)
+    const box = range.getBoundingClientRect()
+    return box.width > 0 && box.height > 0
   }
   function frame() {
     const error = document.querySelector('#error:not([hidden])')
@@ -79,14 +67,15 @@ function observe() {
     const online = document.querySelector('#overview-cards [data-card=online] strong')
     const entry = document.querySelector('#rows tr[data-target] button.entry')
     m.onlineVisible = visible(online) && /^\d+$/.test(online.textContent.trim())
-    m.rankingVisible = visible(entry) && !!entry.innerText.trim()
+    m.displayedOnline = m.onlineVisible ? Number(online.textContent.trim()) : null
+    m.rankingVisible = hasName(entry)
     const ready = chart && loaded && m.onlineVisible && m.rankingVisible
-    if (ready && readyBefore) {
-      m.readyMs = performance.now()
+    if (ready && previousOnline === m.displayedOnline) {
+      m.candidateReadyMs = performance.now()
       return
     }
     chartBefore = chart
-    readyBefore = ready
+    previousOnline = ready ? m.displayedOnline : null
     requestAnimationFrame(frame)
   }
   requestAnimationFrame(frame)
@@ -149,7 +138,7 @@ async function navigate({ page, sample, base }) {
   await page.goto(base + '/#overview', { waitUntil: 'load', timeout })
   const metrics = await page.evaluate(async () => {
     const m = window.__bench
-    while (!m.readyMs && !m.failure) await new Promise(requestAnimationFrame)
+    while (!m.candidateReadyMs && !m.failure) await new Promise(requestAnimationFrame)
     return { ...m, loadMs: performance.getEntriesByType('navigation')[0].loadEventEnd }
   })
   Object.assign(sample, metrics)
@@ -199,8 +188,11 @@ async function validate({ sample, responses, page }, devices) {
     })
   )
   if (pair.length !== 2) throw Error('expected dashboard and summary')
-  if (!sample.errors.length && (sample.actualDevices !== devices || sample.online !== devices))
-    throw Error('unexpected device count')
+  if (sample.errors.length) return
+  if (sample.actualDevices !== devices || sample.online !== devices) throw Error('unexpected device count')
+  if (sample.displayedOnline !== sample.online || sample.displayedOnline !== devices)
+    throw Error('displayed online count does not match summary and fixture')
+  sample.readyMs = sample.candidateReadyMs
 }
 
 async function timed(client, phase, work, budget = timeout) {
@@ -221,7 +213,7 @@ async function timed(client, phase, work, budget = timeout) {
   }
 }
 
-async function round(browser, base, group, index) {
+async function round(browser, base, group, index, redraws) {
   const clients = await Promise.all(
     Array.from({ length: group.clients }, (_, i) => prepare(browser, base, i + 1))
   )
@@ -244,7 +236,7 @@ async function round(browser, base, group, index) {
           if (c.sample.errors.length) return
           const requests = []
           c.page.on('request', (r) => requests.push(r.resourceType()))
-          c.sample.redrawMs = await c.page.evaluate(redraw, report.settings.redraws)
+          c.sample.redrawMs = await c.page.evaluate(redraw, redraws)
           if (requests.length || c.responses.length !== 2)
             throw Error('unexpected request during measurement')
         })
@@ -285,40 +277,70 @@ function summarize(group) {
   }
 }
 
-async function save() {
-  await writeFile(output + '.tmp', JSON.stringify(report, null, 2) + '\n')
-  await rename(output + '.tmp', output)
-}
+export { prepare, navigate, timed, validate }
 
-const browser = await chromium.launch({
-  channel: 'chrome',
-  args: ['--disable-background-networking', '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1']
-})
-report.environment.chrome = browser.version()
-try {
-  for (const devices of report.settings.devices) {
-    const server = await livePreview({ bin, count: devices, writable: false })
-    try {
-      for (const clients of report.settings.clients) {
-        const group = { devices, clients, runs: [] }
-        report.groups.push(group)
-        for (let i = 1; i <= rounds; i++) {
-          group.runs.push(await round(browser, server.base, group, i))
-          group.summary = summarize(group)
-          await save()
-          if (group.summary.failed) process.exitCode = 1
-        }
-        console.error(devices, clients, JSON.stringify(group.summary))
-      }
-    } finally {
-      await server.stop()
-    }
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  const output = '.work/browser-benchmark.json'
+  const html = await readFile('build/root/usr/share/wrtflow/index.html')
+  const bin = buildFixture()
+  const report = {
+    schema: 'wrtflow-browser-v1',
+    started: new Date().toISOString(),
+    environment: {
+      os: [platform(), release(), arch()].join(' '),
+      cpu: cpus()[0]?.model,
+      node: process.version,
+      go: execFileSync('go', ['version'], { encoding: 'utf8' }).trim(),
+      gomaxprocs: process.env.GOMAXPROCS ?? null,
+      playwright: JSON.parse(await readFile('node_modules/playwright-core/package.json', 'utf8')).version,
+      htmlSha256: createHash('sha256').update(html).digest('hex')
+    },
+    settings: {
+      rounds,
+      timeoutMs: timeout,
+      viewport,
+      devices: [10, 80, 200, 500],
+      clients: [1, 4],
+      redraws: 8
+    },
+    groups: []
   }
-  report.finished = new Date().toISOString()
-} catch (err) {
-  report.fatal = err.message
-  throw err
-} finally {
-  await browser.close()
-  await save()
+
+  async function save() {
+    await writeFile(output + '.tmp', JSON.stringify(report, null, 2) + '\n')
+    await rename(output + '.tmp', output)
+  }
+
+  const browser = await chromium.launch({
+    channel: process.env.CHROME_CHANNEL || 'chrome',
+    args: ['--disable-background-networking', '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1']
+  })
+  report.environment.chrome = browser.version()
+  try {
+    for (const devices of report.settings.devices) {
+      const server = await livePreview({ bin, count: devices, writable: false })
+      try {
+        for (const clients of report.settings.clients) {
+          const group = { devices, clients, runs: [] }
+          report.groups.push(group)
+          for (let i = 1; i <= rounds; i++) {
+            group.runs.push(await round(browser, server.base, group, i, report.settings.redraws))
+            group.summary = summarize(group)
+            await save()
+            if (group.summary.failed) process.exitCode = 1
+          }
+          console.error(devices, clients, JSON.stringify(group.summary))
+        }
+      } finally {
+        await server.stop()
+      }
+    }
+    report.finished = new Date().toISOString()
+  } catch (err) {
+    report.fatal = err.message
+    throw err
+  } finally {
+    await browser.close()
+    await save()
+  }
 }
