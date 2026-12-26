@@ -237,6 +237,38 @@ func (d *diskWorker) prepare() error {
 	return err
 }
 
+// Inspect all readable rows before deciding whether the directory can
+// be used in place. Corrupt rollback files travel in the sealed copy too.
+// They may only be isolated after publication and private proof commit.
+func inspectMigration(files []segment) (legacy, damaged bool, err error) {
+	err = validateInventory(files, func(f segment) (storedArchive, error) {
+		a, bad, e := inspectArchive(f)
+		legacy = legacy || a.Version == 1
+		if bad != nil {
+			damaged = true
+			return storedArchive{}, nil
+		}
+		return a, e
+	})
+	return
+}
+
+// Reconcile the surviving sources, including expired days. A conflict,
+// unsupported format, or device error still blocks startup.
+func (s *Store) validateActive(files []segment) error {
+	if err := validateInventory(files, s.readLive); err != nil {
+		return err
+	}
+	if !s.damaged {
+		return nil
+	}
+	remaining, err := s.files()
+	if err != nil {
+		return err
+	}
+	return validateSources(remaining, nil)
+}
+
 func (d *diskWorker) prepareMigration() error {
 	s := d.store
 	s.limit = int64(d.options.Load().LimitMiB) * MiB
@@ -277,11 +309,16 @@ func (d *diskWorker) prepareMigration() error {
 		// A restore supersedes all old segments. Otherwise classify the entire
 		// directory before allowing in-place compaction or quota eviction.
 		if pending == "" {
-			legacy := false
-			if err = validateSources(files, func(a storedArchive) error { legacy = legacy || a.Version == 1; return nil }); err != nil {
-				return fmt.Errorf("migration_archive: %w", err)
+			legacy, damaged, e := inspectMigration(files)
+			if e != nil {
+				return fmt.Errorf("migration_archive: %w", e)
 			}
 			if !legacy {
+				if damaged {
+					if e = s.validateActive(files); e != nil {
+						return fmt.Errorf("migration_archive: %w", e)
+					}
+				}
 				d.r.SetSignals("migration", nil)
 				d.prepared = true
 				return nil
@@ -305,8 +342,8 @@ func (d *diskWorker) prepareMigration() error {
 	var origin archiveOrigin
 	data, err := readPrivate(filepath.Join(dst, "origin.json"), 2048)
 	if err != nil || migrationHash(data) != proof.Receipt || decodeArgs(data, &origin) != nil || origin.Version != 2 || origin.ID != proof.ID ||
-		!origin.Source.valid() || !origin.Seed.valid() || origin.Seed.EmptyFiles != 0 || origin.Journal != "" && !validMigrationHash(origin.Journal) ||
-		origin.Journal == "" && (origin.Seed != origin.Source || origin.Source.Count == 0) {
+		!origin.Source.valid() || !origin.Seed.valid() || origin.Journal != "" && (origin.Seed.EmptyFiles != 0 || !validMigrationHash(origin.Journal)) ||
+		origin.Journal == "" && (origin.Seed != origin.Source || origin.Source.Count == origin.Source.EmptyFiles) {
 		return errMigrationReceipt
 	}
 	if pending != "" && pending != origin.Journal {
@@ -330,8 +367,9 @@ func (d *diskWorker) prepareMigration() error {
 		if e != nil || actual != origin.Seed {
 			return errMigrationReceipt
 		}
-		if err = validateOverlaps(current); err != nil {
-			return err
+		_, damaged, e := inspectMigration(current)
+		if e != nil {
+			return e
 		}
 		if err = dir.Sync(); err != nil {
 			return err
@@ -342,6 +380,11 @@ func (d *diskWorker) prepareMigration() error {
 		if err = proof.save(proofPath); err != nil {
 			return err
 		}
+		if damaged {
+			if e = next.validateActive(current); e != nil {
+				return fmt.Errorf("migration_active: %w", e)
+			}
+		}
 	} else if _, e := os.Lstat(filepath.Join(active, journal)); os.IsNotExist(e) {
 		if len(current) == 0 {
 			if proof.Generation == 0 {
@@ -351,7 +394,7 @@ func (d *diskWorker) prepareMigration() error {
 				return errMigrationReceipt
 			}
 		}
-		if e = validateSources(current, nil); e != nil {
+		if e = next.validateActive(current); e != nil {
 			return fmt.Errorf("migration_active: %w", e)
 		}
 	} else if e != nil {
@@ -512,7 +555,12 @@ func (s *Store) seedUpgrade(root, proofPath string, files []segment, pending str
 		return p, errMigrationSource
 	}
 	// Validate the complete copied inventory before publishing it.
-	if err = validateSources(copied, nil); err != nil {
+	if pending != "" {
+		err = validateSources(copied, nil)
+	} else {
+		_, _, err = inspectMigration(copied)
+	}
+	if err != nil {
 		return p, err
 	}
 	if err = writePrivate(filepath.Join(active, ".migration-id"), []byte(p.ID)); err != nil {

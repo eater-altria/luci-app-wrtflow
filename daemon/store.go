@@ -29,6 +29,7 @@ type firstObservation struct {
 }
 
 type Store struct {
+	retirePending                bool
 	firstRow                     firstObservation
 	rebuild                      *segment
 	entryCount                   int
@@ -585,32 +586,64 @@ func (s *Store) prune(h *History, now int64, compact bool) error {
 // Remove only expired files before a write. At quota enforcement time
 // remove the oldest remaining files until the footprint is within budget.
 func (s *Store) discard(files []segment, cut int64, quota bool) ([]segment, error) {
-	// Avoid re-decoding every sharded hour just because the oldest
-	// daily file starts before the cutoff. Check the actual victim days.
+	// The daily unlink can be visible after a failed directory sync.
+	// Never treat that absence as permission to remove its sources.
+	if s.retirePending {
+		if err := s.check(); err != nil {
+			return nil, err
+		}
+		if err := s.syncHistory(); err != nil {
+			return nil, err
+		}
+		s.retirePending = false
+	}
+	// Plan against the original inventory before unlinking anything.
+	// The daily file sorts first. While it remains, its older inputs may
+	// still be needed to verify a row straddling the retention cutoff.
 	remaining := s.usage
-	for rest := files; len(rest) > 0 && (rest[0].start < cut || quota && remaining > s.limit); {
-		group := dayGroup(rest)
-		rest = rest[len(group):]
+	var remove []bool
+	for off := 0; off < len(files) && (files[off].start < cut || quota && remaining > s.limit); {
+		group := dayGroup(files[off:])
+		daily := group[0].width == day
+		if daily && group[0].start+day > cut && (!quota || remaining <= s.limit) {
+			off += len(group)
+			continue
+		}
 		removing := false
-		for _, f := range group {
+		for i, f := range group {
 			if f.start+f.width <= cut || quota && remaining > s.limit {
-				removing = true
+				if remove == nil {
+					remove = make([]bool, len(files))
+				}
+				remove[off+i] = true
 				remaining -= f.bytes
+				removing = true
 			}
 		}
 		if removing {
 			if err := validateOverlaps(group); err != nil {
 				return nil, err
 			}
+			if daily && len(group) > 1 {
+				// Once the day is retired, all intermediate suffixes of
+				// the sorted hour/shard stream must be independently valid.
+				if err := validateOverlaps(group[1:]); err != nil {
+					return nil, err
+				}
+			}
 		}
+		off += len(group)
+	}
+	if remove == nil {
+		return files, nil
 	}
 	keep := files[:0]
 	for i, f := range files {
-		expired := f.start+f.width <= cut
-		if !expired && (!quota || s.usage <= s.limit) {
+		if !remove[i] {
 			keep = append(keep, f)
 			continue
 		}
+		expired := f.start+f.width <= cut
 		if err := s.check(); err != nil {
 			return nil, err
 		}
@@ -641,6 +674,14 @@ func (s *Store) discard(files []segment, cut int64, quota bool) ([]segment, erro
 				return nil, errors.Join(err, s.setMigrationEmpty(false))
 			}
 			return nil, err
+		}
+		// Persist retirement of a mixed daily file before removing
+		// any of the source files it depends on, even on a quota pass.
+		if f.width == day && i+1 < len(files) && files[i+1].start < f.start+day {
+			if err := s.syncHistory(); err != nil {
+				s.retirePending = true
+				return nil, err
+			}
 		}
 		if !expired {
 			s.pruned = true
@@ -1082,37 +1123,53 @@ func (idx *recoveryIndex) finish() {
 var errQuarantined = errors.New("damaged segment quarantined")
 var errUnknownVersion = errors.New("unsupported archive version")
 
-// Only live Store operations may quarantine files. Backup verification and
-// migration use readArchive directly and never change their sources.
-func (s *Store) readLive(f segment) (storedArchive, error) {
+// Classification and live quarantine require the same repeatable
+// format failure. A read-only caller receives the file identity as
+// evidence of confirmed damage, without touching rollback sources.
+func inspectArchive(f segment) (storedArchive, os.FileInfo, error) {
 	a, err := readArchive(f)
 	if err == nil {
-		return a, nil
+		return a, nil, nil
 	}
 	var pathErr *os.PathError
 	if errors.As(err, &pathErr) || errors.Is(err, errUnknownVersion) || errors.Is(err, invalidBackup) {
-		return storedArchive{}, err
+		return storedArchive{}, nil, err
 	}
 	before, e := os.Lstat(f.path)
 	if e != nil {
-		return storedArchive{}, e
+		return storedArchive{}, nil, e
 	}
 	if !before.Mode().IsRegular() {
-		return storedArchive{}, err
+		return storedArchive{}, nil, invalidBackup
 	}
-	// Confirm a repeatable format error on the same regular file. A transient
-	// short read, a device error or a concurrent replacement must never move it.
 	again, e := readArchive(f)
 	if e == nil {
-		return again, nil
+		return again, nil, nil
 	}
 	if errors.As(e, &pathErr) || e.Error() != err.Error() {
+		return storedArchive{}, nil, e
+	}
+	current, e := os.Lstat(f.path)
+	if e != nil {
+		return storedArchive{}, nil, e
+	}
+	if !os.SameFile(before, current) || before.Size() != current.Size() || !before.ModTime().Equal(current.ModTime()) {
+		return storedArchive{}, nil, errors.New("segment changed during validation")
+	}
+	// Preserve only the decoded version as a rollback-protection hint.
+	// A damaged legacy row must never reach the timeline.
+	return storedArchive{archive: archive{Version: again.Version}}, before, err
+}
+
+func (s *Store) readLive(f segment) (storedArchive, error) {
+	a, before, err := inspectArchive(f)
+	if before == nil {
+		return a, err
+	}
+	if e := s.check(); e != nil {
 		return storedArchive{}, e
 	}
-	if e = s.check(); e != nil {
-		return storedArchive{}, e
-	}
-	if e = s.reserveEntry(f.path); e != nil {
+	if e := s.reserveEntry(f.path); e != nil {
 		return storedArchive{}, e
 	}
 	dir, e := os.MkdirTemp(s.dir, ".damaged-")

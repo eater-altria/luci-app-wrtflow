@@ -91,6 +91,10 @@ func validateSources(files []segment, check func(storedArchive) error) error {
 		}
 		return a, err
 	}
+	return validateInventory(files, read)
+}
+
+func validateInventory(files []segment, read func(segment) (storedArchive, error)) error {
 	for len(files) > 0 {
 		group := dayGroup(files)
 		files = files[len(group):]
