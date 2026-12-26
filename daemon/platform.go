@@ -110,23 +110,24 @@ func register(name string, factory func() Module) {
 }
 
 type Runtime struct {
-	mu        sync.RWMutex
-	history   func() *History
-	status    func() Status
-	latest    Sample
-	devices   []DeviceInfo
-	signals   map[string]map[string]float64
-	events    []Event
-	seq       uint64
-	notices   chan Event
-	backlog   []Event
-	dropped   uint64
-	changed   chan struct{}
-	modules   map[string]Module
-	order     []string
-	bandwidth [2]float64
-	now       func() time.Time
-	state     *stateStore
+	mu         sync.RWMutex
+	history    func() *History
+	status     func() Status
+	latest     Sample
+	devices    []DeviceInfo
+	signals    map[string]map[string]float64
+	events     []Event
+	seq        uint64
+	bootCursor uint64
+	notices    chan Event
+	backlog    []Event
+	dropped    uint64
+	changed    chan struct{}
+	modules    map[string]Module
+	order      []string
+	bandwidth  [2]float64
+	now        func() time.Time
+	state      *stateStore
 }
 
 // Checkpoint persists the module's public state before it performs an

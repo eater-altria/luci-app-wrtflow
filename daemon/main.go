@@ -54,6 +54,10 @@ func (s *Server) snapshot() *History {
 func (s *Server) budgets(profile string, days int) {
 	s.Lock()
 	defer s.Unlock()
+	s.applyBudget(profile, days)
+}
+
+func (s *Server) applyBudget(profile string, days int) {
 	p := profiles[profile]
 	if n := len(newHistory(days).tiers) - len(s.h.tiers); n > 0 {
 		s.h.tiers = append(make([][]Frame, n), s.h.tiers...)
@@ -125,6 +129,10 @@ func newService(ctx context.Context, c serviceOptions, now func() time.Time) (*s
 	r.modules["system"], r.modules["storage"] = sys.module(), disk.module()
 	r.order = append(r.order, "system", "storage")
 	state.load(r)
+	// A client can have seen events newer than the last checkpoint. Start a
+	// fresh cursor range after every restart, also on systems without an RTC.
+	r.seq = max(r.seq+1<<16, uint64(time.Now().UnixMicro()))
+	r.bootCursor = r.seq
 	config := openSettings(c.config, r)
 	if sys.options.Load() == nil || disk.options.Load() == nil {
 		return nil, errInvalid

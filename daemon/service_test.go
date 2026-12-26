@@ -21,7 +21,7 @@ func isolatedService(t *testing.T) (*service, serviceOptions) {
 	}
 	t.Cleanup(func() { os.RemoveAll(tmp) })
 	c := serviceOptions{days: 3650, limit: 16, history: filepath.Join(tmp, "wrtflow"), config: filepath.Join(tmp, "settings"), router: "test"}
-	app, err := newService(t.Context(), c, func() time.Time { return time.Unix(t0+1200, 0) })
+	app, err := newService(context.Background(), c, func() time.Time { return time.Unix(t0+1200, 0) })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -86,7 +86,7 @@ func TestFullServiceSocketAndRestart(t *testing.T) {
 	if st := app.disk.info(); st.LastResult != "ok" || st.LastSave != t0+1200 || st.Written == 0 {
 		t.Fatal(st)
 	}
-	reloaded, err := newService(t.Context(), c, app.r.now)
+	reloaded, err := newService(context.Background(), c, app.r.now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -108,7 +108,7 @@ func TestServiceBackupRestoreGuardrails(t *testing.T) {
 	app.server.publish(app.r, serviceFrame(t0), 5, true)
 	call := func(op, args string, want bool) {
 		t.Helper()
-		_, err := app.api.call(t.Context(), apiRequest{1, "storage." + op, json.RawMessage(args)}, true)
+		_, err := app.api.call(context.Background(), apiRequest{1, "storage." + op, json.RawMessage(args)}, true)
 		if (err == nil) != want {
 			t.Fatalf("%s %s %v", op, args, err)
 		}
@@ -186,7 +186,7 @@ func TestSnapshotRestoreLiveTail(t *testing.T) {
 func TestConcurrentServiceQueriesAndSave(t *testing.T) {
 	app, _ := isolatedService(t)
 	var wg sync.WaitGroup
-	ctx, cancel := context.WithCancel(t.Context())
+	ctx, cancel := context.WithCancel(context.Background())
 	tasks := app.r.run(ctx)
 	done := make(chan struct{})
 	go app.disk.run(ctx, done)
@@ -229,7 +229,7 @@ func TestEventDeliveryBurst(t *testing.T) {
 	for i := 0; i < 600; i++ {
 		r.Emit("device.new", fmt.Sprint(i), "discovery", "info")
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 	wg := r.run(ctx)
 	for i := 1; i <= 600; i++ {
@@ -258,7 +258,7 @@ func TestEventDeliveryBurst(t *testing.T) {
 func TestRejectManagementDuringClockChange(t *testing.T) {
 	app, _ := isolatedService(t)
 	app.sys.clock.Store(false)
-	if _, err := app.disk.write(t.Context(), app.r, "backup", []byte("{}")); err == nil || errors.Is(err, errMethod) {
+	if _, err := app.disk.write(context.Background(), app.r, "backup", []byte("{}")); err == nil || errors.Is(err, errMethod) {
 		t.Fatal(err)
 	}
 }
@@ -271,7 +271,7 @@ func TestDashboardLogicalIdentityAndMissingCounters(t *testing.T) {
 	app.r.SetDevices([]DeviceInfo{{Key: a, Name: "Machine", State: "online", Members: []string{a, b}, First: t0}, {Key: c, Name: "New", State: "unknown", Members: []string{c}, First: t0 + 500}})
 	fetch := func(target string) Result {
 		args, _ := json.Marshal(Query{t0, t0 + 15, target})
-		out, err := app.api.call(t.Context(), apiRequest{1, "history.dashboard", args}, false)
+		out, err := app.api.call(context.Background(), apiRequest{1, "history.dashboard", args}, false)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -305,7 +305,7 @@ func TestGatewayRejectsDuplicateSettings(t *testing.T) {
 		`{"version":1,"method":"config.set","args":{"module":"system","config":{"interval":3,"inter\u0076al":4}}}`,
 		`{"version":1,"method":"config.set","args":{"module":"system","config":{"profile":"advanced"},"config":{}}}`,
 	} {
-		output := app.api.response(t.Context(), []byte(input), true)
+		output := app.api.response(context.Background(), []byte(input), true)
 		if !strings.Contains(string(output), "invalid_arguments") {
 			t.Errorf("duplicate accepted %s", output)
 		}

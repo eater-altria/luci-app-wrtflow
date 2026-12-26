@@ -179,6 +179,7 @@ type sampleTiming struct {
 }
 
 type History struct {
+	restoreBoundary                    int64
 	sampleDuration                     float64 // one-shot monotonic input from the sampler
 	latestTiming                       sampleTiming
 	durable                            *atomic.Int64
@@ -296,7 +297,7 @@ func (h *History) insert(t int, f Frame, p []peakRate) {
 // Read the pending and uncertain fences before the durable watermark:
 // the writer publishes a replacement before releasing either fence.
 func (h *History) protected(t int64) bool {
-	if t == h.pending.Load() || t == h.uncertain.Load() || t == h.replayEnd.Load() {
+	if t == h.restoreBoundary || t == h.pending.Load() || t == h.uncertain.Load() || t == h.replayEnd.Load() {
 		return true
 	}
 	durable := h.durable.Load()

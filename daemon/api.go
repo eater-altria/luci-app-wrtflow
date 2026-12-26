@@ -88,7 +88,7 @@ func (g *gateway) events(ctx context.Context, args json.RawMessage) (any, error)
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	events := make([]Event, 0)
-	reset := q.After > r.seq || (len(r.events) > 0 && q.After > 0 && r.events[0].ID > q.After+1)
+	reset := q.After > r.seq || q.After > 0 && (q.After <= r.bootCursor || len(r.events) > 0 && r.events[0].ID > q.After+1)
 	for _, e := range r.events {
 		if reset || e.ID > q.After {
 			events = append(events, e)

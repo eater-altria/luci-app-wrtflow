@@ -154,6 +154,7 @@ func (sys *systemService) health(r *Runtime) []Issue {
 		{"quality.dnsDown", "DNS 探测异常", "检查网络质量页面中各 DNS 目标。"},
 		{"quality.ipv6Down", "IPv6 探测异常", "检查前缀分配和 IPv6 路由。"},
 		{"nikki.down", "Nikki 控制器不可用", "核对服务与控制器地址及授权。"},
+		{"state.failed", "设备、事件或模块状态未写入", "检查配置分区可用空间、写权限和状态大小。"},
 		{"runtime.eventDrops", "事件积压超过处理上限，部分通知可能缺失", "检查系统负载和外部服务。参考状态中的丢弃计数。"},
 	} {
 		if signals[v.key] > 0 {
@@ -223,7 +224,7 @@ func publishSystem(r *Runtime, s Sample, st Status) {
 	if !s.Valid || s.DeviceError == "unavailable" {
 		signals["collectorFailed"] = 1
 	}
-	if st.StoreError != "" && st.StoreError != "pruned" {
+	if (st.StoreError != "" && st.StoreError != "pruned") || r.Signals()["state.failed"] > 0 {
 		signals["storeFailed"] = 1
 	}
 	if st.DiskLimit > 0 {

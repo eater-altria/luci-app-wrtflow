@@ -41,6 +41,7 @@ type diskStatus struct {
 	Written       int64         `json:"writtenBytes"`
 	LastSave      int64         `json:"lastSave"`
 	Problem       string        `json:"problem"`
+	StateProblem  string        `json:"stateProblem,omitempty"`
 	Busy          bool          `json:"busy"`
 	LastOp        string        `json:"lastOp"`
 	LastResult    string        `json:"lastResult"`
@@ -53,6 +54,7 @@ type diskJob struct {
 	op, name string
 	config   *storageConfig
 	at       int64
+	cutoff   int64
 }
 
 // Only the disk worker accesses Store and its mount identities. No disk I/O
@@ -72,6 +74,9 @@ type diskWorker struct {
 	lastCompact int64
 	guards      map[string]*Store
 	rebase      atomic.Bool
+	interrupted *int64
+	stopping    bool
+	planned     *storageConfig
 }
 
 func validMount(dir, mount string) bool {
@@ -180,11 +185,18 @@ func (d *diskWorker) write(ctx context.Context, r *Runtime, op string, raw json.
 func (d *diskWorker) queue(op, name string, now int64) bool {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if d.status.Busy {
+	if d.status.Busy || d.stopping || len(d.jobs) != 0 {
 		return false
 	}
+	job := diskJob{op: op, name: name, config: d.options.Load(), at: now}
+	if op == "restore" {
+		d.server.Lock()
+		job.cutoff = d.server.h.last()
+		d.server.h.restoreBoundary = job.cutoff
+		d.server.Unlock()
+	}
 	select {
-	case d.jobs <- diskJob{op, name, d.options.Load(), now}:
+	case d.jobs <- job:
 		d.status.Busy = true
 		d.status.LastOp, d.status.LastAt, d.status.LastResult = op, now, "running"
 		return true
@@ -335,33 +347,66 @@ func (s *Server) freeze() *History {
 // Swap a validated disk snapshot in one short transaction. Never attribute a
 // frame twice when sampling continued during a restore or delayed mount.
 func (s *Server) install(h *History, cutoff, now int64) {
+	s.installWithPolicy(h, cutoff, now, nil)
+}
+
+func (s *Server) installWithPolicy(h *History, cutoff, now int64, d *diskWorker) {
 	s.Lock()
 	defer s.Unlock()
 	old := s.h
 	lo := max(cutoff, h.last())
+	if d != nil {
+		s.h = h
+		s.applyBudget(d.sys.options.Load().Profile, d.options.Load().Days)
+	}
 	old.visit(lo, now+1, func(f Frame) {
 		if f.Start < lo || f.End > now || f.Start < h.last() {
 			return
 		}
-		var missing bool
+		missing := map[string]bool{}
 		for _, v := range f.Values {
 			if v.Key == "wan" {
 				continue
 			}
 			if _, ok := h.entities[v.Key]; !ok && len(h.entities) >= maxEntities {
-				missing = true
-				break
+				missing[v.Key] = true
+				if strings.HasPrefix(v.Key, "d:") || v.Key == "ipv4" || v.Key == "ipv6" {
+					f.Clients = false
+				}
+				continue
 			}
 			if e, ok := old.entities[v.Key]; ok {
 				h.entities[v.Key] = e
 			}
 		}
-		if missing {
+		p := old.peaks[f.Start]
+		if len(missing) > 0 {
 			h.limited = true
-			return
+			retained := make([]Value, 0, len(f.Values))
+			peaks := make([]peakRate, 0, len(p))
+			for i, v := range f.Values {
+				if missing[v.Key] || !f.Clients && (strings.HasPrefix(v.Key, "d:") || v.Key == "ipv4" || v.Key == "ipv6") {
+					continue
+				}
+				retained = append(retained, v)
+				if len(p) > 0 {
+					peaks = append(peaks, p[i])
+				}
+			}
+			if len(p) > 0 {
+				total := peakRate{}
+				if f.Clients {
+					total = p[len(f.Values)]
+				}
+				p = append(peaks, total)
+			}
+			f.Values = retained
 		}
-		h.insert(len(h.tiers)-1, f, old.peaks[f.Start])
+		h.insert(len(h.tiers)-1, f, p)
 		h.age(f.End)
+		if f.End == old.latestTiming.end {
+			h.latestTiming = old.latestTiming
+		}
 	})
 	s.h = h
 	s.cached = nil
@@ -372,10 +417,23 @@ func (d *diskWorker) load(c *storageConfig, now int64) error {
 	h := newHistory(c.Days)
 	budget := profiles[d.sys.options.Load().Profile]
 	h.setBudget(budget.Readings, budget.Frames)
+	if d.interrupted == nil {
+		if _, err := os.Lstat(filepath.Join(d.store.dir, journal)); err == nil {
+			d.server.RLock()
+			end := d.server.h.last()
+			d.server.RUnlock()
+			d.interrupted = &end
+		}
+	}
 	if err := d.store.load(h, now); err != nil {
 		return err
 	}
-	d.server.install(h, 0, d.r.now().Unix())
+	cutoff := int64(0)
+	if d.interrupted != nil {
+		cutoff = *d.interrupted
+	}
+	d.server.installWithPolicy(h, cutoff, d.r.now().Unix(), d)
+	d.interrupted = nil
 	d.loaded = true
 	return nil
 }
@@ -410,7 +468,8 @@ func (d *diskWorker) refresh(c *storageConfig, now int64) {
 		st.Problem = "backup_unavailable"
 	}
 	st.Backups = files
-	if c.BackupHours > 0 && c == d.options.Load() {
+	if c.BackupHours > 0 && c == d.options.Load() && d.planned != c {
+		d.planned = c
 		for _, item := range files {
 			if item.Kind == "scheduled" && item.At <= now {
 				st.NextBackup = item.At + int64(c.BackupHours)*hour
@@ -427,7 +486,7 @@ func (d *diskWorker) execute(j diskJob) error {
 	}
 	d.store.backupMountPoint = d.backupMount(c)
 	if d.rebase.Swap(false) || !d.loaded {
-		if err := d.load(c, now); err != nil {
+		if err := d.load(d.options.Load(), now); err != nil {
 			d.loaded = false
 			d.synchronize(err)
 			return err
@@ -440,10 +499,7 @@ func (d *diskWorker) execute(j diskJob) error {
 	if j.op == "delete" {
 		return d.remove(c, j.name)
 	}
-	cutoff, err := d.save(c, now, j.op == "maintain" || d.lastCompact != now/day)
-	if err == nil && j.op == "save" && d.state != nil {
-		err = d.state.save(d.r, "")
-	}
+	_, err := d.save(d.options.Load(), now, j.op == "maintain" || d.lastCompact != now/day)
 	d.synchronize(err)
 	if err != nil {
 		return err
@@ -471,24 +527,51 @@ func (d *diskWorker) execute(j diskJob) error {
 		next, e := d.store.restore(filepath.Join(dir, base), now)
 		if e != nil {
 			if _, pending := os.Lstat(filepath.Join(d.store.dir, journal)); pending == nil {
+				d.interrupted = &j.cutoff
 				d.loaded = false
 				d.synchronize(e)
 			}
 			return e
 		}
-		d.server.install(next, cutoff, d.r.now().Unix())
+		d.server.installWithPolicy(next, j.cutoff, d.r.now().Unix(), d)
 		d.synchronize(nil)
 	}
 	return nil
 }
 
 func (d *diskWorker) perform(j diskJob) {
+	d.mu.Lock()
+	d.status.LastOp = j.op
+	d.status.Busy = true
+	d.status.LastResult = "running"
+	d.mu.Unlock()
+	var stateErr error
+	if j.op == "save" && d.state != nil {
+		stateErr = d.state.save(d.r, "")
+		failed := 0.0
+		if stateErr != nil {
+			failed = 1
+		}
+		d.r.SetSignals("state", map[string]float64{"failed": failed})
+	}
 	err := d.execute(j)
+	if j.op == "restore" && d.interrupted == nil {
+		d.server.Lock()
+		d.server.h.restoreBoundary = 0
+		d.server.Unlock()
+	}
 	now := d.r.now().Unix()
 	if d.loaded {
 		d.refresh(d.options.Load(), now)
 	}
 	d.mu.Lock()
+	if j.op == "save" {
+		d.status.StateProblem = ""
+		if stateErr != nil {
+			d.status.StateProblem = "write"
+			err = stateErr
+		}
+	}
 	prior := d.status.Problem
 	d.status.Busy = false
 	d.status.LastAt = now
@@ -523,14 +606,15 @@ func (d *diskWorker) run(ctx context.Context, done chan<- struct{}) {
 	for {
 		select {
 		case <-ctx.Done():
+			d.mu.Lock()
+			d.stopping = true
+			d.mu.Unlock()
 			select {
 			case j := <-d.jobs:
 				d.perform(j)
 			default:
 			}
-			if d.sys.clock.Load() {
-				d.perform(diskJob{op: "save", config: d.options.Load(), at: d.r.now().Unix()})
-			}
+			d.perform(diskJob{op: "save", config: d.options.Load(), at: d.r.now().Unix()})
 			return
 		case job := <-d.jobs:
 			d.perform(job)
@@ -538,15 +622,14 @@ func (d *diskWorker) run(ctx context.Context, done chan<- struct{}) {
 				last = time.Now()
 			}
 		case <-tick.C:
-			if !d.sys.clock.Load() {
-				continue
-			}
 			st := d.info()
 			now := d.r.now().Unix()
-			if d.rebase.Load() || !d.loaded && now-st.LastAt >= 60 {
-				d.queue("reload", "", now)
-			} else if time.Since(last) >= time.Duration(d.sys.options.Load().SaveMinutes)*time.Minute {
+			if time.Since(last) >= time.Duration(d.sys.options.Load().SaveMinutes)*time.Minute {
 				d.queue("save", "", now)
+			} else if !d.sys.clock.Load() {
+				continue
+			} else if d.rebase.Load() || !d.loaded && now-st.LastAt >= 60 {
+				d.queue("reload", "", now)
 			} else if st.NextBackup > 0 && st.NextBackup <= now {
 				d.queue("scheduled", "", now)
 			}
