@@ -25,7 +25,7 @@ GUEST_FILES = (
 def build(tmp):
     # Freeze local build inputs together, including in source-only distributions.
     src = tmp / 'src'
-    inputs = [Path('go.mod'), Path('tests/router-quality.go'),
+    inputs = [Path('go.mod'), Path('package/VERSION'), Path('tests/router-quality.go'),
               Path('tests/router-quality.py'), Path('tests/router-lifecycle.py')]
     inputs.extend(sorted(p.relative_to(ROOT) for p in (ROOT / 'daemon').glob('*.go')))
     inputs.extend(Path('package/root') / name for name in GUEST_FILES)
