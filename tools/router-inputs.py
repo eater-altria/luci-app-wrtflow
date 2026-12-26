@@ -3,6 +3,7 @@ import argparse
 import hashlib
 from pathlib import Path
 import runpy
+import zlib
 
 ROOT = Path(__file__).resolve().parents[1]
 RELEASE = {
@@ -11,10 +12,53 @@ RELEASE = {
 }
 
 
-def digest(path):
+def read_input(path):
     if not path.is_file() or path.is_symlink() or not 0 < path.stat().st_size <= 32 << 20:
         raise SystemExit(f'Missing or invalid test input: {path}')
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+    return path.read_bytes()
+
+
+def digest(path):
+    return hashlib.sha256(read_input(path)).hexdigest()
+
+
+def package_identity(data, arch, version):
+    # Only our ADBd packages: raw deflate, a small first ADB block, and
+    # short package-info strings. Guest apk still validates the full archive.
+    if not data.startswith(b'ADBd'):
+        return False
+    try:
+        prefix = zlib.decompressobj(-15).decompress(memoryview(data)[4:], 64 << 10)
+    except zlib.error:
+        return False
+    if not prefix.startswith(b'ADB.pckg'):
+        return False
+    size = int.from_bytes(prefix[8:12], 'little')
+    if not 12 <= size <= len(prefix) - 8:
+        return False
+    adb = prefix[12:8 + size]
+
+    def word(pos):
+        return int.from_bytes(adb[pos:pos + 4], 'little')
+
+    def object_at(pos, last):
+        ref = word(pos)
+        offset = ref & 0x0fffffff
+        if ref >> 28 != 0xe or offset < 8 or offset % 4 or offset + 4 > len(adb):
+            return None
+        count = word(offset)
+        return offset if count > last and offset + 4 * count <= len(adb) else None
+
+    root = object_at(4, 1)
+    info = object_at(root + 4, 5) if root else None
+    if not info:
+        return False
+    for field, expected in [(1, b'luci-app-wrtflow'), (2, version.encode()), (5, arch.encode())]:
+        ref = word(info + 4 * field)
+        offset = ref & 0x0fffffff
+        if ref >> 28 != 8 or adb[offset:offset + 1 + len(expected)] != bytes([len(expected)]) + expected:
+            return False
+    return True
 
 
 def check(previous):
@@ -26,12 +70,18 @@ def check(previous):
     if actual != manifest.read_text().splitlines():
         raise SystemExit('Current APKs or ARM64 daemon differ from the verified package build')
     for arch, known in RELEASE.items():
+        current = ROOT / f'dist/luci-app-wrtflow-2.0.0-r1.{arch}.apk'
+        if not package_identity(read_input(current), arch, '2.0.0-r1'):
+            raise SystemExit(f'Expected ADBd luci-app-wrtflow 2.0.0-r1 for {arch}: {current}')
         path = previous / f'luci-app-wrtflow-1.1.0-r3.{arch}.apk'
         built = path.with_suffix('.apk.sha256')
-        result = digest(path)
+        data = read_input(path)
+        result = hashlib.sha256(data).hexdigest()
         if result != known and not (built.is_file() and built.read_text().splitlines() ==
                                     [f'{result}  {path.name}']):
             raise SystemExit(f'Unexpected old package for {arch}, run sh tools/verify.sh legacy')
+        if not package_identity(data, arch, '1.1.0-r3'):
+            raise SystemExit(f'Expected ADBd luci-app-wrtflow 1.1.0-r3 for {arch}: {path}')
     print('Both legacy and current APK pairs and ARM64 daemon verified')
 
 

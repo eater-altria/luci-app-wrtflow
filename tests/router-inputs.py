@@ -1,0 +1,65 @@
+"""Offline legacy APK preflight regressions. Requires verify.sh package and legacy caches."""
+import hashlib
+import os
+from pathlib import Path
+import runpy
+import tempfile
+import unittest
+import zlib
+
+ROOT = Path(__file__).resolve().parents[1]
+inputs = runpy.run_path(str(ROOT / 'tools/router-inputs.py'))
+LEGACY = Path(os.environ.get('PREVIOUS_DIR') or ROOT / '.work/legacy')
+
+
+def old(arch):
+    return f'luci-app-wrtflow-1.1.0-r3.{arch}.apk'
+
+
+def stage(previous, target, data):
+    path = previous / old(target)
+    path.write_bytes(data)
+    path.with_suffix('.apk.sha256').write_text(
+        f'{hashlib.sha256(data).hexdigest()}  {path.name}\n')
+
+
+def repack(raw):
+    compressor = zlib.compressobj(wbits=-15)
+    return b'ADBd' + compressor.compress(raw) + compressor.flush()
+
+
+class RouterInputs(unittest.TestCase):
+    def test_paired_digests(self):
+        inputs['check'](LEGACY)
+        with tempfile.TemporaryDirectory() as directory:
+            previous = Path(directory)
+            for arch, other in [('aarch64_generic', 'x86_64'), ('x86_64', 'aarch64_generic')]:
+                opposite = (LEGACY / old(other)).read_bytes()
+                stage(previous, other, opposite)
+                current = (ROOT / f'dist/luci-app-wrtflow-2.0.0-r1.{arch}.apk').read_bytes()
+                valid = (LEGACY / old(arch)).read_bytes()
+                self.assertTrue(inputs['package_identity'](current, arch, '2.0.0-r1'))
+                self.assertFalse(inputs['package_identity'](current, other, '2.0.0-r1'))
+                self.assertFalse(inputs['package_identity'](valid, arch, '2.0.0-r1'))
+                raw = zlib.decompressobj(-15).decompress(valid[4:], 64 << 10)
+                # Keep all identity strings intact but break the root reference.
+                bad_root = raw[:16] + b'\xff' * 4 + raw[20:]
+                for case, data in [
+                    ('wrong architecture', opposite),
+                    ('wrong version', current),
+                    ('wrong name', repack(raw.replace(b'luci-app-wrtflow', b'luci-app-unknown', 1))),
+                    ('wrong revision', repack(raw.replace(b'1.1.0-r3', b'1.1.0-r2', 1))),
+                    ('invalid root', repack(bad_root)),
+                    ('oversize block', repack(raw[:8] + (65536).to_bytes(4, 'little') + raw[12:])),
+                    ('invalid format', b'junk' + valid[4:]),
+                    ('broken deflate', b'ADBd\xff'),
+                    ('truncated header', valid[:12]),
+                ]:
+                    with self.subTest(arch=arch, case=case):
+                        stage(previous, arch, data)
+                        with self.assertRaisesRegex(SystemExit, f'Expected ADBd .* for {arch}'):
+                            inputs['check'](previous)
+
+
+if __name__ == '__main__':
+    unittest.main()
