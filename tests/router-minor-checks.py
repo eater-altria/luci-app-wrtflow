@@ -17,10 +17,12 @@ CURRENT = (Path(__file__).resolve().parents[1] / 'package/VERSION').read_text().
 PREVIOUS = [v for v in ('2.0.0-r1', '2.0.0-r2') if v != CURRENT]
 
 
-def snapshots(fault):
+def snapshots(fault, since=22):
     key = 'd:' + minor['MAC']
     addr = dict(key=key, ip=minor['IP'], at=42)
-    entry = dict(i=2, s=22)
+    entry = dict(i=2, s=since)
+    if since < 22:
+        entry['p'] = [22]
     if fault == 'disk owner':
         addr['key'] = 'd:02:34:00:00:00:02'
     if fault == 'disk time':
@@ -98,6 +100,21 @@ class Minor(unittest.TestCase):
             with self.subTest(fault=fault), self.assertRaisesRegex(AssertionError, message):
                 self.online_chain('2.0.0-r2', fault)
 
+    def test_existing_r2_since(self):
+        if '2.0.0-r2' not in PREVIOUS:
+            return
+        for since in (20, 21):
+            with self.subTest(since=since), patch('time.sleep'):
+                self.online_chain('2.0.0-r2', initial_since=since)
+        for since in (19, 22, 23, True, 20.0):
+            with self.subTest(invalid=since), patch('time.sleep'), self.assertRaisesRegex(AssertionError, 'initial since'):
+                self.online_chain('2.0.0-r2', initial_since=since)
+        for fault, message in [('lost on upgrade', 'since'), ('reset on repeat', 'continuous'),
+                               ('reset on disk', 'snapshot'), ('reset on restart', 'since'),
+                               ('reset on rollback', 'since')]:
+            with self.subTest(fault=fault), patch('time.sleep'), self.assertRaisesRegex(AssertionError, message):
+                self.online_chain('2.0.0-r2', fault, initial_since=20)
+
     def test_rollback_controls(self):
         for fault, message in [('no repeat', 'continuous'), ('stale', 'continuous'),
                                ('no save', 'snapshot'), ('stale extra', 'snapshot'), ('damaged', 'damaged'),
@@ -117,7 +134,7 @@ class Minor(unittest.TestCase):
                 with self.subTest(fault=fault, previous=previous), patch('time.sleep'), self.assertRaisesRegex(AssertionError, message):
                     self.online_chain(previous, fault)
 
-    def online_chain(self, previous, fault=None):
+    def online_chain(self, previous, fault=None, initial_since=None):
         g = Mock()
         g.install.return_value = 10
         g.json.return_value = dict(first=10, last=20, covered=10, total={'down': 1, 'up': 0})
@@ -127,7 +144,9 @@ class Minor(unittest.TestCase):
         restarted = False
         windows = []
         lease = False
-        base, extra = snapshots(fault)
+        first = 22 if initial_since is None else 20
+        repeated_since = 22 if initial_since is None or fault == 'reset on repeat' else initial_since
+        base, extra = snapshots(fault, 22 if fault == 'reset on disk' else repeated_since)
 
         def query(start, end):
             if end == (30, 40, 53, None)[len(windows)]:
@@ -143,24 +162,29 @@ class Minor(unittest.TestCase):
                 if fault == 'missing profile' and len(windows) == 3:
                     return {'devices': []}
                 addr = dict(key='d:'+minor['MAC'], ip='192.0.2.34', at=22)
+                if initial_since is not None and not restoring and len(windows) <= 2:
+                    if len(windows) < 2 or fault != 'lost on upgrade':
+                        addr['since'] = initial_since
                 if len(windows) == 2 and lease and fault != 'no repeat':
-                    addr.update(since=22, at=28 if fault == 'stale' else 42)
+                    addr.update(since=repeated_since, at=28 if fault == 'stale' else 42)
                 if restoring:
                     if fault == 'restart profile':
                         return {'devices': []}
                     addr['at'] = 41 if fault == 'restart at' else 42
                     if fault != 'missing since':
-                        addr['since'] = 23 if fault == 'changed since' else 22
+                        addr['since'] = 23 if fault == 'changed since' else repeated_since
+                    if fault == 'reset on restart':
+                        addr['since'] = 22
                 if len(windows) == 3 and fault != 'old address':
                     addr['at'] = 42
                     if previous == '2.0.0-r2' and fault != 'rollback since':
-                        addr['since'] = 22
+                        addr['since'] = 22 if fault == 'reset on rollback' else repeated_since
                     if fault == 'owner':
                         addr['key'] = 'd:02:34:00:00:00:02'
                 if fault == 'future' and (len(windows) == 3 or len(windows) == 2 and lease):
                     addr['at'] = 500
                 return {'devices': [{'key': 'd:'+minor['MAC'], 'profile': minor['PROFILE'],
-                                    'first': 22, 'addresses': [addr]}]}
+                                    'first': first, 'addresses': [addr]}]}
             if method == 'events.list':
                 events = [dict(kind='system.storage', level='info', key='save')]
                 if (fault == 'warning' and len(windows) == 3) or (restoring and fault == 'restart warning'):

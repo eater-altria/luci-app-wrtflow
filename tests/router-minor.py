@@ -220,7 +220,7 @@ def read_snapshot(g, name, digest):
     return json.loads(payload), hashlib.sha256(payload).hexdigest()
 
 
-def verify_snapshot(g, digests, previous, at):
+def verify_snapshot(g, digests, since, at):
     try:
         base, digest = read_snapshot(g, 'devices', digests[0])
         extra, _ = read_snapshot(g, 'devices-extra', digests[1])
@@ -237,10 +237,10 @@ def verify_snapshot(g, digests, previous, at):
             last = i
             row = rows[i-1]
             if row.get('ip') == IP and row.get('key') == key and row.get('at') == at:
-                assert type(row['at']) is int and type(entry['s']) is int and entry['s'] == previous
+                assert type(row['at']) is int and type(entry['s']) is int and entry['s'] == since
                 samples = entry.get('p', [])
                 assert isinstance(samples, list) and len(samples) <= 4
-                prior = previous
+                prior = since
                 for stamp in samples:
                     assert type(stamp) is int and prior < stamp < at
                     prior = stamp
@@ -251,7 +251,7 @@ def verify_snapshot(g, digests, previous, at):
         raise AssertionError('invalid current device snapshot') from None
 
 
-def save_evidence(g, previous):
+def save_evidence(g, observed, since):
     # The passive lease must be observed twice. It proves address continuity,
     # not reachability. Remove it before downgrade so the previous daemon cannot rediscover it.
     before = snapshot_digests(g)
@@ -264,7 +264,7 @@ def save_evidence(g, previous):
             row = address(g, device)
             at = row.get('at')
             if (type(at) is int and type(row.get('since')) is int and
-                    row['since'] == previous < at and at >= start):
+                    row['since'] == since and at > observed and at >= start):
                 break
             time.sleep(1)
         else:
@@ -275,7 +275,7 @@ def save_evidence(g, previous):
     g.api('devices.update', {'keys': [device['key']], 'profile': PROFILE.copy()}, True)
     after = snapshot_digests(g)
     assert all(len(new) == 64 and new != old for old, new in zip(before, after)), 'unchanged current private snapshot'
-    verify_snapshot(g, after, previous, at)
+    verify_snapshot(g, after, since, at)
     print('PASS current continuous address checkpoint', flush=True)
     return at
 
@@ -360,8 +360,15 @@ def exercise(g, previous):
         assert device and PROFILE.items() <= device['profile'].items(), 'profile lost'
         if index == 0:
             first = device['first']
-            observed = address(g, device).get('at')
+            row = address(g, device)
+            observed = row['at']
             assert type(first) is int and type(observed) is int and 0 < first <= observed, 'initial address missing'
+            # A repeated address retains its original start. Only a first
+            # observation becomes the start when the next sample arrives.
+            initial_since = row.get('since', 0)
+            assert (type(initial_since) is int and
+                    (initial_since == 0 or first <= initial_since < observed)), 'invalid initial since'
+            since = initial_since or observed
         else:
             assert device['first'] == first, 'device discovery time changed'
             row = address(g, device)
@@ -369,8 +376,9 @@ def exercise(g, previous):
             if index == 2 and previous == R2:
                 assert type(row.get('since')) is int and row['since'] == since, 'rollback since lost'
             if version == CURRENT:
-                since = observed
-                observed = save_evidence(g, since)
+                restored = row.get('since', 0)
+                assert type(restored) is int and restored == initial_since, 'upgrade since changed'
+                observed = save_evidence(g, observed, since)
                 check_private_state(g)
         verify_retained(g, pid, uci, original, windows)
         windows.append(fresh)
