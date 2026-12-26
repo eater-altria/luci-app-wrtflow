@@ -30,7 +30,9 @@ export function featureHost(container, connect, report, beginDeviceWrite) {
         preempt &&
         page.reader &&
         page.callbacks.size &&
-        (page.ctx.from !== context.from || page.ctx.to !== context.to)
+        (page.ctx.from !== context.from ||
+          page.ctx.to !== context.to ||
+          page.ctx.historyRevision !== context.historyRevision)
       if (interrupt) {
         page.reader.abort()
         page.reader = new AbortController()

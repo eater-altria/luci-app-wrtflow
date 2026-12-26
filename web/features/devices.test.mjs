@@ -540,7 +540,8 @@ test('devices shell integration', async (t) => {
         await page.addScriptTag({ content: host })
         await page.addScriptTag({
           content: `(()=>{
-          const s={page:1,view:'devices',target:'devices'}, currentTime=()=>100,datesFor=()=>[1,100],zone='UTC',data={}
+          const s={page:{},view:'devices',target:'devices'}, currentTime=()=>100,datesFor=()=>[1,100],zone='UTC',data={}
+          const revision=7, historyCurrent=(v)=>v===revision
           function render(){window.synced={names:[...s.names],visible:s.visible&&[...s.visible],pinned:[...s.pinned.keys()]}}
           ${context}
           window.shellContext=ctx
@@ -555,7 +556,10 @@ test('devices shell integration', async (t) => {
               throw err
             }
           )
-          await host.update(ui.mount, shellContext())
+          const context = shellContext()
+          if (context.historyRevision !== 7 || !context.historyCurrent(7) || context.historyCurrent(6))
+            throw Error('stale history revision')
+          await host.update(ui.mount, context)
           await host.update(ui.mount, shellContext())
         })
         await page.fill('[name=query]', 'phone')

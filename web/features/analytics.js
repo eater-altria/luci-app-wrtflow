@@ -644,10 +644,13 @@ export function mount(root, ctx) {
       return switchHeat(span, explicit)
   }
   const exportButtons = root.querySelectorAll('[data-export]')
+  let reportRevision
+  const currentHistory = () => ctx.historyCurrent?.(reportRevision) ?? true
+  const unwatch = ctx.watchHistory?.(() => enableExport(false))
   function enableExport(enabled) {
     for (const button of exportButtons) {
       button.hidden = !!ctx.privacy
-      button.disabled = !!ctx.privacy || !enabled
+      button.disabled = !!ctx.privacy || !enabled || !currentHistory()
     }
   }
   function redrawIdentities() {
@@ -679,6 +682,7 @@ export function mount(root, ctx) {
   }
   async function readReport(explicit) {
     const id = ++serial
+    const revision = ctx.historyRevision
     const { from, to } = viewRange()
     const paused = !!ctx.paused
     if (!paused || (from === ctx.from && to === ctx.to)) frozen = null
@@ -689,7 +693,7 @@ export function mount(root, ctx) {
       clearIdentities()
       el('.an-results').hidden = true
     }
-    pending = { from, to }
+    pending = { from, to, revision }
     enableExport(false)
     status.textContent = '正在读取流量…'
     try {
@@ -708,6 +712,7 @@ export function mount(root, ctx) {
       if (!validReport(data) || data.current.from !== from || data.current.to !== to)
         throw new Error('invalid_report')
       report = data
+      reportRevision = revision
       let removed = 0
       for (const key of chosen) {
         if (!report.lines.some((line) => line.key === key)) {
@@ -769,6 +774,7 @@ export function mount(root, ctx) {
       report.current.from === viewRange().from &&
       report.current.to === viewRange().to &&
       !ctx.privacy &&
+      currentHistory() &&
       ['csv', 'json'].includes(d.export)
     )
       download(d.export, report)
@@ -792,6 +798,10 @@ export function mount(root, ctx) {
         ctx.from !== report.current.from &&
         ctx.to - ctx.from !== report.current.to - report.current.from
       )
+    if (ctx.historyRevision !== (pending ? pending.revision : reportRevision)) {
+      frozen = null
+      return load(true)
+    }
     if (explicit) frozen = null
     if (!explicit && pending && pending.from === ctx.from && pending.to === ctx.to) return inFlight
     return load(explicit)
@@ -799,6 +809,7 @@ export function mount(root, ctx) {
   readForm()
   return () => {
     disposed = true
+    unwatch?.()
     stopLayout?.()
     cleanup?.()
   }

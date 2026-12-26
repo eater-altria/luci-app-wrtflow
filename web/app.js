@@ -112,69 +112,195 @@ function featureError(err) {
 }
 const host = featureHost($('feature'), connect, featureError)
 const extension = featureHost($('device-extension'), connect, featureError, beginDeviceWrite)
-let deviceWrites = 0
-let unverifiedWrite = false
-const writeWarning = '设备写入结果未确认，导出已暂停。请核对档案后重新加载页面。'
-
-function reconcileHistory() {
+// One opaque marker per mutation avoids clobbering simultaneous writers.
+// The completion token also invalidates tabs that missed both storage events.
+const historyKey = 'wrtflow.history.v1'
+const prefix = historyKey + '.'
+// Beyond the management timeout plus all three bounded verification attempts.
+// A stale marker can only be retired on a fresh page, never by a paused tab.
+const markerLifetime = 60000
+const pendingWrites = new Map()
+const writeWarning = '设备写入结果未确认，导出已暂停。请一分钟后核对档案并重新加载页面。'
+const pendingWarning = '正在核对设备修改，当前排行可能已过期，导出已暂停。'
+const warning = document.createElement('div')
+warning.className = 'notice'
+warning.setAttribute('role', 'status')
+warning.hidden = true
+$('notice').after(warning)
+let unverifiedWrite = false,
+  revision = 0,
+  expiry,
+  bus
+try {
+  bus = new BroadcastChannel(historyKey)
+} catch {}
+function snapshot(initial = false) {
+  const markers = new Map(pendingWrites)
+  let token = ''
+  try {
+    token = localStorage.getItem(historyKey) || ''
+    for (const key of Object.keys(localStorage)) {
+      if (!key.startsWith(prefix)) continue
+      const value = Number(localStorage.getItem(key))
+      if (!value) continue
+      if (initial && Math.abs(value) < Date.now()) {
+        localStorage.removeItem(key)
+        continue
+      }
+      markers.set(key, value)
+    }
+  } catch {}
+  return { token, markers }
+}
+let shared = snapshot(true)
+function blocked() {
+  return unverifiedWrite || shared.markers.size > 0
+}
+function historyCurrent(version) {
+  if (version !== revision || blocked()) return false
+  // A click can precede delivery of the storage event.
+  const current = snapshot()
+  return !current.markers.size && current.token === shared.token
+}
+function monitorWrites() {
+  clearTimeout(expiry)
+  if (!shared.markers.size) return
+  let remaining = markerLifetime
+  for (const deadline of shared.markers.values()) remaining = Math.min(remaining, deadline - Date.now())
+  if (remaining <= 0) unverifiedWrite = true
+  else expiry = setTimeout(() => syncWrites(), remaining + 1)
+}
+function syncWrites(skipRead = false, force = false) {
+  const before = shared
+  shared = snapshot()
+  const wasUnknown = unverifiedWrite
+  monitorWrites()
+  if (failure === 'session') return
+  if (
+    !force &&
+    before.token === shared.token &&
+    wasUnknown === unverifiedWrite &&
+    before.markers.size === shared.markers.size &&
+    [...shared.markers].every(([id, value]) => before.markers.get(id) === value)
+  )
+    return
   invalidateExport()
   s.historyDirty = true
-  if (!s.external) void load()
+  if (!shared.markers.size || unverifiedWrite) revision++
+  s.page?.historyChanged?.()
+  syncState()
+  if (!skipRead && (!shared.markers.size || unverifiedWrite) && (!s.external || s.view === 'analytics')) {
+    s.page.report = s.page.replay = null
+    void load(true, false, true)
+  }
+}
+monitorWrites()
+window.addEventListener('storage', (e) => {
+  if (!e.key || e.key === historyKey || e.key.startsWith(prefix)) syncWrites()
+})
+window.addEventListener('pageshow', () => syncWrites())
+if (bus)
+  bus.onmessage = ({ data }) => {
+    if (typeof data?.id !== 'string' || !data.id.startsWith(prefix) || !Number.isSafeInteger(data.value))
+      return
+    if (data.value) pendingWrites.set(data.id, data.value)
+    else pendingWrites.delete(data.id)
+    syncWrites(false, true)
+  }
+const fallbackWrites = new Set()
+function publish(id, value, skipRead = false) {
+  if (value) pendingWrites.set(id, value)
+  else pendingWrites.delete(id)
+  try {
+    if (value) localStorage.setItem(id, String(value))
+    else {
+      localStorage.setItem(historyKey, id)
+      localStorage.removeItem(id)
+    }
+  } catch {
+    fallbackWrites.add(id)
+  }
+  if (fallbackWrites.has(id)) {
+    bus?.postMessage({ id, value })
+    if (value <= 0) fallbackWrites.delete(id)
+  }
+  syncWrites(skipRead, true)
 }
 
-// A dropped reply does not establish whether the operation ran. Once a
-// revision changes the old optimistic write cannot commit again (device lock).
-async function verifyDeviceWrite(key, expected) {
-  if (key && expected) {
+// A changed target revision makes the original optimistic batch impossible
+// to apply again. Read a consistent bounded catalog, never replay the write.
+async function changed(expected, signal) {
+  if (expected.size === 1) {
+    const [key, revision] = expected.entries().next().value
+    const to = currentTime()
+    const { device } = await readAPI('devices.detail', { key, from: to - 60, to, zone }, signal)
+    return typeof device?.revision === 'string' && device.revision && device.revision !== revision
+  }
+  const limit = 128,
+    seen = new Set()
+  let total,
+    catalog,
+    different = false
+  for (let offset = 0; offset < 512; offset += limit) {
+    const page = await readAPI('devices.list', { limit, offset }, signal)
+    if (!offset) {
+      total = page.total
+      catalog = page.catalog
+      if (!Number.isInteger(total) || total < 1 || total > 512 || typeof catalog !== 'string' || !catalog)
+        return false
+    }
+    if (
+      page.total !== total ||
+      page.catalog !== catalog ||
+      page.devices.length !== Math.min(limit, total - offset)
+    )
+      return false
+    for (const { key, revision } of page.devices) {
+      if (seen.has(key) || typeof revision !== 'string' || !revision) return false
+      seen.add(key)
+      if (expected.has(key) && expected.get(key) !== revision) different = true
+    }
+    if (seen.size === total) return different
+  }
+  return false
+}
+async function verifyDeviceWrite(id, expected) {
+  if (expected.size) {
     for (const delay of [400, 1200, 3000]) {
       await new Promise((resolve) => setTimeout(resolve, delay))
-      if (failure === 'session') return
-      const to = currentTime()
+      if (failure === 'session') break
       const check = new AbortController()
       const timeout = setTimeout(() => check.abort(), 2500)
       try {
-        const { device } = await readAPI('devices.detail', { key, from: to - 60, to, zone }, check.signal)
-        if (failure === 'session') return
-        if (typeof device?.revision === 'string' && device.revision && device.revision !== expected) {
-          deviceWrites--
-          reconcileHistory()
-          return
-        }
+        if (await changed(expected, check.signal)) return publish(id, 0)
       } catch (err) {
-        if (err?.message === 'session') return expireSession()
+        if (err?.message === 'session') expireSession()
       } finally {
         clearTimeout(timeout)
       }
     }
   }
-  if (failure === 'session') return
-  deviceWrites--
-  unverifiedWrite = true
-  reconcileHistory()
-  toast(writeWarning)
+  publish(id, -(Date.now() + markerLifetime))
 }
-
 function beginDeviceWrite(args) {
-  const key = args?.keys?.[0]
-  const expected = args?.expected?.[key]
-  deviceWrites++
-  invalidateExport()
-  syncState()
+  const keys = args?.keys || []
+  const expected = new Map()
+  if (keys.every((key) => typeof args.expected?.[key] === 'string' && args.expected[key]))
+    for (const key of keys) expected.set(key, args.expected[key])
+  const id = prefix + Array.from(crypto.getRandomValues(new Uint32Array(4))).join('-')
+  publish(id, Date.now() + markerLifetime)
   return (detached, error) => {
-    if (failure === 'session') return
     if (
       error &&
       !['state_not_saved', 'invalid_arguments', 'device_changed', 'forbidden', 'busy'].includes(
         error.message
       )
     ) {
-      void verifyDeviceWrite(key, expected)
+      void verifyDeviceWrite(id, expected)
       return
     }
-    deviceWrites--
-    // Attached editors invalidate history after success (including a failed
-    // persistence step). Detached editors can no longer notify this page.
-    if (detached || (error && error.message !== 'state_not_saved')) reconcileHistory()
+    // A still-mounted editor issues its own invalidateHistory on success.
+    publish(id, 0, !detached && (!error || error.message === 'state_not_saved'))
   }
 }
 
@@ -226,6 +352,16 @@ function ctx() {
     privacy: s.privacy,
     paused: s.paused,
     explicitRange: false,
+    historyRevision: revision,
+    // Capture historyRevision before reading. Check it at publication and
+    // download time. The watcher also revokes controls while a read is pending.
+    historyCurrent: (version) => page === s.page && historyCurrent(version),
+    watchHistory(fn) {
+      page.historyChanged = fn
+      return () => {
+        if (page.historyChanged === fn) delete page.historyChanged
+      }
+    },
     bits: s.bits,
     data,
     go: (...args) => {
@@ -258,7 +394,10 @@ function syncState() {
   btn.setAttribute('aria-label', btn.title)
   const status = $('sync')
   status.classList.toggle('paused', paused)
-  status.classList.toggle('warn', !!failure || unverifiedWrite)
+  status.classList.toggle('warn', !!failure || blocked())
+  warning.hidden = failure === 'session' || !blocked() || (s.external && s.view !== 'analytics')
+  const message = unverifiedWrite ? writeWarning : pendingWarning
+  if (warning.textContent !== message) warning.textContent = message
   const statusLabel = failure
     ? '更新失败'
     : paused
@@ -269,7 +408,7 @@ function syncState() {
           ? '历史记录'
           : '更新于 ' + stamp(s.external ? currentTime() : data.last || data.now, 'hms')
   $('last-update').textContent = statusLabel
-  status.title = unverifiedWrite ? writeWarning : statusLabel
+  status.title = blocked() ? message : statusLabel
   btn.hidden = s.range === 'custom'
   btn.disabled = !s.external && container.hidden && !paused
   for (const b of $('presets').querySelectorAll('[data-range]'))
@@ -555,8 +694,7 @@ function canExport() {
     !container.hidden &&
     !failure &&
     !s.historyDirty &&
-    !deviceWrites &&
-    !unverifiedWrite &&
+    historyCurrent(revision) &&
     confirmedVersion === historyVersion &&
     s.route === location.hash &&
     data?.target === s.target
