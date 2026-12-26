@@ -378,10 +378,10 @@ export function mount(root, ctx) {
     pending = null
   const rate = (n) => (Number.isFinite(n) ? format(n, true, ctx.bits) : '—')
   const bytes = (n) => (Number.isFinite(n) ? format(n) : '—')
-  const aliases = new Map()
+  const aliases = new Map([['wan', 'WAN']])
   const counts = { 设备: 0, 分组: 0, 接口: 0 }
   function label(r) {
-    if (!ctx.privacy || r.key === 'wan') return r.name
+    if (!ctx.privacy) return r.name
     if (!aliases.has(r.key)) {
       const kind = r.key.startsWith('d:') ? '设备' : r.key.startsWith('g:') ? '分组' : '接口'
       aliases.set(r.key, kind + ' ' + ++counts[kind])
@@ -548,6 +548,7 @@ export function mount(root, ctx) {
       lines,
       events: ctx.privacy ? [] : report.events.map(overviewEvent),
       inspector: { slider, point, range },
+      privateLabels: aliases,
       privacy: ctx.privacy,
       canExport: () => !pending && !disposed && !ctx.signal.aborted && !ctx.privacy && currentHistory(),
       bits: ctx.bits,

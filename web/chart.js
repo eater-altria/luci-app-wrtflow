@@ -567,7 +567,17 @@ function gaps(values, x, from, to, top, base, tone = 'var(--muted)') {
 const chartState = new WeakMap()
 export function multiChart(
   root,
-  { lines, events = [], bits = false, metric = 'speed', onSelect, privacy = false, canExport, inspector }
+  {
+    lines,
+    events = [],
+    bits = false,
+    metric = 'speed',
+    onSelect,
+    privacy = false,
+    canExport,
+    inspector,
+    privateLabels
+  }
 ) {
   const rate = metric === 'speed'
   const title = '双向合计' + (rate ? '速率' : '流量') + '趋势'
@@ -583,7 +593,9 @@ export function multiChart(
       const ok = n > 0 && Number.isFinite(d) && Number.isFinite(u)
       return { a, z, n: ok ? n : 0, value: ok ? (d + u) / (rate ? n : 1) : null }
     })
-    return { key, name: privacy ? '对象 ' + (i + 1) : name, tone, values, i, visible: true }
+    // Only use explicit anonymous labels in privacy mode, never the supplied series name.
+    if (privacy) name = privateLabels?.get(key) ?? '对象 ' + (i + 1)
+    return { key, name, tone, values, i, visible: true }
   })
   const timeline = []
   for (const [a, z] of [...pointsByStart].sort(([a], [b]) => a - b)) {
@@ -715,6 +727,9 @@ export function multiChart(
     }
     guide.setAttribute('d', 'M' + x + ' 28V190')
   }
+  function inspectedIndex() {
+    return bins.findIndex((b) => b.a <= inspectedAt && inspectedAt < b.z)
+  }
   function draw() {
     width = area.clientWidth
     if (!width) return
@@ -777,7 +792,7 @@ export function multiChart(
     if (pinnedAt != null) current = bins.findIndex((b) => b.a <= pinnedAt && b.z > pinnedAt)
     if (inspector) {
       inspector.slider.max = String(bins.length - 1)
-      const i = bins.findIndex((b) => b.a <= inspectedAt && inspectedAt < b.z)
+      const i = inspectedIndex()
       if (current >= 0) current = Math.max(0, i)
       else inspect(Math.max(0, i))
     }
@@ -795,7 +810,9 @@ export function multiChart(
   function zoom(factor) {
     if (!bins.length) return
     const count = Math.max(2, Math.ceil(bins.length * factor))
-    const center = timeline.indexOf(bins[current < 0 ? Math.floor(bins.length / 2) : current])
+    // Moving to a toolbar button dismisses the guide but keeps the inspected time.
+    const index = inspector ? inspectedIndex() : current
+    const center = timeline.indexOf(bins[index < 0 ? Math.floor(bins.length / 2) : index])
     const first = Math.max(0, Math.min(timeline.length - count, center - Math.floor(count / 2)))
     setRange(count >= timeline.length ? null : [timeline[first].a, timeline[first + count - 1].z])
   }
