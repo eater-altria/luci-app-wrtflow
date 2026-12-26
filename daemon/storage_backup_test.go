@@ -120,3 +120,32 @@ func TestStorageExternalBackup(t *testing.T) {
 		t.Fatal("wrote through linked directory")
 	}
 }
+
+func TestAbandonedBackup(t *testing.T) {
+	s := tmpStore(t)
+	for _, name := range []string{"wrtflow-123-456.pending", "wrtflow-123-private.pending", "wrtflow-123-456.wfb"} {
+		if err := os.WriteFile(filepath.Join(s.dir, name), nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	checkedF01(t, s.load(newHistory(90), t0))
+	entries, err := os.ReadDir(s.dir)
+	checkedF01(t, err)
+	if len(entries) != 2 || entries[0].Name() != "wrtflow-123-456.wfb" {
+		t.Fatal(entries)
+	}
+}
+
+func TestMountReplacement(t *testing.T) {
+	parent := "1 0 1:2 / /mnt/data rw - ext4 /dev/a rw\n"
+	child := "2 1 1:2 / /mnt/data/unraid\\040disk rw - ext4 /dev/b rw\n"
+	s := Store{dir: "/mnt/data/unraid disk/wrtflow"}
+	checkedF01(t, s.checkMount(parent+child))
+	if s.checkMount(parent) == nil || s.checkMount(parent+"3"+child) == nil {
+		t.Fatal("nested mount replacement allowed")
+	}
+	checkedF01(t, s.checkMount(child+parent))
+	if s.checkMount("") == nil {
+		t.Fatal("unmounted path accepted")
+	}
+}
