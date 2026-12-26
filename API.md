@@ -179,11 +179,13 @@ function configConflict(error) {
 
 | 方法 | 参数 | 返回 |
 | --- | --- | --- |
-| `system.status` | `{}` | `version,started,now,clockStable,last,status,profile,budgets,issues,signals,modules`。status 含下文历史状态字段，budgets 按档位给出 `heapMiB,readings,frames,readers` |
+| `system.status` | `{}` | `version,started,now,clockStable,last,status,profile,budgets,historyUsage,interval,saveMinutes,issues,signals,modules`。status 含下文历史状态字段，budgets 按档位给出 `heapMiB,readings,frames,readers` |
 | `system.summary` | `{zone?}`，默认 UTC，最长 80 字节 | `today,month,online,downMbps,upMbps,signals,events,issues,activeAlerts`。两个 WAN 周期为 `{down,up,covered}` 或 null。online 不含归档设备，online 与 activeAlerts 可为 null。事件最多最近 32 条 |
 | `events.list` | `{after?,wait?}`，默认均为 0。after 为无符号序号，wait 为 0–3 整秒 | `{events,last,reset}`。游标等于当前序号时才等待，全局同时最多一个等待者 |
 
 [系统配置](contracts/system.md) 的 `profile` 取 lite、standard（默认）、advanced。`interval` 为 1–15 秒，默认 5。`saveMinutes` 为 1–1440 分钟，默认 15。`downMbps/upMbps` 各为 0–1000000，0 表示未设置。`issues` 中系统诊断项含 `level,code,message,advice`。
+
+`historyUsage` 返回当前内存中保留的读数和常规帧数 `readings,frames`、生效上限 `readingLimit,frameLimit` 以及尚未持久化的保护帧数 `reservedFrames`。后者按已提交的存储进度计算，已保存但仍驻留内存的保护帧不计入。采样间隔 `interval` 使用秒，归档间隔 `saveMinutes` 使用分钟。
 
 事件序号不保证相邻，不能用时间戳推算。`system.status.last` 是最新采样结束秒，只有 `events.list.last` 用作事件游标。事件为 `{id,at,kind,key,message,level}`，级别为 info、warning、critical。事件窗口最多 256 条，按序号递增。首次读取用 `after=0`，以后传上次的 `last`。游标超前、非零游标不晚于本次启动基线，或游标后已有事件被淘汰时，`reset=true` 并返回当前可用窗口。清除旧游标和去重缓存，重新读取领域状态，再采用新窗口的 last，不能只取旧值和新值的最大值。
 

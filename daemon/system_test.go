@@ -128,3 +128,33 @@ func TestSystemHistoryUsage(t *testing.T) {
 		t.Fatal(usage, item["interval"], item["saveMinutes"])
 	}
 }
+
+func TestProtectedFrameNoLongerPendingAfterSave(t *testing.T) {
+	a, _ := isolatedService(t)
+	h := sampleHistory()
+	h.setBudget(2, 1)
+	a.server.h = h
+	a.server.cached = nil
+	for i, n := range []uint64{940, 60} {
+		start := t0 + hour - 5 + int64(i)*5
+		if !h.add(Frame{start, start + 5, true, []Value{{hostA, Bytes{n, 5}}, {"wan", Bytes{n, 5}}}}) {
+			t.Fatal("sample rejected")
+		}
+	}
+	check := func(want int) {
+		t.Helper()
+		v, e := a.sys.read(context.Background(), a.r, "status", []byte("{}"))
+		if e != nil {
+			t.Fatal(e)
+		}
+		usage := v.(map[string]any)["historyUsage"].(map[string]int)
+		if got := usage["reservedFrames"]; got != want {
+			t.Fatalf("frames awaiting save = %d, want %d, durable %d", got, want, h.durable.Load())
+		}
+	}
+	check(1)
+	if _, e := a.disk.save(a.disk.options.Load(), h.last(), false); e != nil {
+		t.Fatal(e)
+	}
+	check(0)
+}

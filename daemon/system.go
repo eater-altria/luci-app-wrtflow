@@ -202,10 +202,18 @@ func (sys *systemService) read(ctx context.Context, r *Runtime, op string, raw j
 		for _, tier := range h.tiers {
 			frames += len(tier)
 		}
+		// A successful asynchronous checkpoint advances the shared watermark
+		// before the next sample prunes the in-memory reserve.
+		waiting, saved := 0, h.durable.Load()
+		for _, f := range h.reserve {
+			if f.End > saved {
+				waiting++
+			}
+		}
 		return map[string]any{
 			"version": 1, "started": sys.started, "now": now.Unix(), "clockStable": sys.clock.Load(),
 			"status": st, "last": r.Latest().End, "profile": c.Profile, "budgets": profiles,
-			"historyUsage": map[string]int{"readings": h.readings, "frames": frames, "reservedFrames": len(h.reserve), "readingLimit": h.readingLimit, "frameLimit": h.frameLimit},
+			"historyUsage": map[string]int{"readings": h.readings, "frames": frames, "reservedFrames": waiting, "readingLimit": h.readingLimit, "frameLimit": h.frameLimit},
 			"interval":     c.Interval, "saveMinutes": c.SaveMinutes,
 			"issues": sys.health(r, st), "signals": r.Signals(), "modules": slices.Clone(r.order),
 		}, nil
