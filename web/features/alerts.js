@@ -379,7 +379,7 @@ export async function mount(root, ctx) {
  ${extensions()
    .map(
      (ch) =>
-       `<div class="al-extension al-grid"><strong>${esc(ch.kind)} · ${ch.enabled ? '已启用' : '关闭'}</strong>${toggle(ch.enabled)}</div>`
+       `<div class="al-extension al-grid" data-extension="${esc(ch.kind)}" data-enabled="${!!ch.enabled}"><strong>${esc(ch.kind)} · ${ch.enabled ? '已启用' : '关闭'}</strong>${toggle(ch.enabled)}</div>`
    )
    .join('')}
  ${order
@@ -497,12 +497,13 @@ export async function mount(root, ctx) {
     }
   }
   page.onchange = (e) => {
-    const ch = e.target.closest('.al-channel')
+    const ch = e.target.closest('.al-channel, .al-extension')
     if (ch && e.target.name === 'enabled') {
       const enabled = e.target.value === 'true'
       const draft = e.target.value !== ch.dataset.enabled
       const label = draft ? (enabled ? '启用' : '关闭') + '（待保存）' : enabled ? '已启用' : '关闭'
-      ch.querySelector('summary').textContent = channels[ch.dataset.id] + ' · ' + label
+      const name = ch.dataset.extension ?? channels[ch.dataset.id]
+      ch.querySelector('summary, strong').textContent = name + ' · ' + label
       if (ch.dataset.id === 'telegram') {
         for (const input of all(ch, 'input')) input.required = enabled
       }
