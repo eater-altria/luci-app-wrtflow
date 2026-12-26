@@ -60,6 +60,7 @@ ${[
 <button>保存档案</button></form></details>`
 }
 function curve(series, bits) {
+  if (!series.some(Number.isFinite)) return '<p>所选时段无合并速率数据</p>'
   const max = Math.max(1, ...series.filter(Number.isFinite))
   return `<figure><figcaption>合并速率 · 左侧为区间起点</figcaption><div class="dv-bars">${series.map((n) => (Number.isFinite(n) && n >= 0 ? `<i title="${format(n, true, bits)}" style="height:${Math.max(1, (n / max) * 100)}%"></i>` : '<span></span>')).join('')}</div></figure>`
 }
@@ -87,29 +88,33 @@ function stats({ device: d, periods: p, series, connections }, ctx) {
     )
     .join('')
   return `<h3>${glyph(d)} ${esc(ctx.privacy ? '设备详情' : d.name)} · ${states[d.state]}</h3>
-${ctx.privacy ? '' : line('设备地址', d.members.map((k) => k.slice(2)).join(' / ')) + line('类型 · 厂商', (kinds[type(d)] || '其他') + ' · ' + (d.vendor || '未识别')) + line('分组 · 标签', [d.group, ...(d.profile.tags || [])].filter(Boolean).join(' · ') || '—') + line('备注', d.profile.note || '—')}
-${line('首次发现', when(d.first)) + line('最后发现', when(d.last)) + line('连续在线', duration(d.continuous)) + line('累计在线', duration(d.online)) + line('已判定时段在线率', d.known ? pct((100 * d.online) / d.known) : '—')}
 <h3>${d.members.length > 1 ? '合并流量' : '流量'} · 下载 / 上传</h3>
-${Object.entries({
-  current: '当前',
-  selected: '所选时段',
-  today: '今天',
-  week: '本周',
-  month: '本月',
-  history: '保留期'
-})
-  .map(([k, n]) => {
-    const v = p[k]
-    return line(
-      n,
-      v?.seconds > 0
-        ? [v.down, v.up].map((x) => (k === 'current' ? rate(x / v.seconds) : format(x))).join(' / ')
-        : '—'
-    )
+<div class="dv-kpis">${Object.entries({
+    current: '当前',
+    selected: '所选时段',
+    today: '今天',
+    week: '本周',
+    month: '本月',
+    history: '保留期'
   })
-  .join('')}
-${peaks + line('双向最高帧均速', s.seconds ? rate(s.peak || 0) : '—') + line('对应帧起点', when(s.peakAt)) + line('终端占比 · 排名', pct(s.sharePct) + ' · ' + (s.rank || '—'))}
+    .map(([k, n]) => {
+      const v = p[k]
+      return line(
+        n,
+        v?.seconds > 0 &&
+          [v.down, v.up].every((x) => Number.isFinite(x) && x >= 0) &&
+          (k !== 'current' || (Number.isFinite(v.rateSeconds) && v.rateSeconds > 0))
+          ? [v.down, v.up].map((x) => (k === 'current' ? rate(x / v.rateSeconds) : format(x))).join(' / ')
+          : '—'
+      )
+    })
+    .join('')}
+</div>
 ${d.members.length > 1 ? curve(series, ctx.bits) : ''}
+<div class="dv-kpis dv-wide">${peaks + line('双向最高帧均速', s.seconds ? rate(s.peak || 0) : '—') + line('对应帧起点', when(s.peakAt)) + line('终端占比 · 排名', pct(s.sharePct) + ' · ' + (s.rank || '—'))}</div>
+<h3>在线概况</h3>
+<div class="dv-kpis">${line('首次发现', when(d.first)) + line('最后发现', when(d.last)) + line('连续在线', duration(d.continuous)) + line('累计在线', duration(d.online)) + line('已判定时段在线率', d.known ? pct((100 * d.online) / d.known) : '—')}</div>
+${ctx.privacy ? '' : section('档案资料', line('设备地址', d.members.map((k) => k.slice(2)).join(' / ')) + line('类型 · 厂商', (kinds[type(d)] || '其他') + ' · ' + (d.vendor || '未识别')) + line('分组 · 标签', [d.group, ...(d.profile.tags || [])].filter(Boolean).join(' · ') || '—') + line('备注', d.profile.note || '—'))}
 ${section(
   '在线时间线',
   [...(d.timeline || [])]
@@ -219,6 +224,9 @@ export function mount(root, ctx) {
     closed = false,
     busy = false,
     primary
+  const pageSize = 6
+  let expanded = false,
+    page = 0
   const baseline = new Map()
   function syncEditor(d) {
     if (primary !== d.key) {
@@ -274,7 +282,21 @@ export function mount(root, ctx) {
         Number(!!b.profile.pinned) - Number(!!a.profile.pinned) ||
         (sort === 'name' ? a.name.localeCompare(b.name) : b[sort] - a[sort])
     )
-    openKeys = shown.map((d) => d.key)
+    const focus = content.contains(document.activeElement) ? document.activeElement.dataset : null
+    const focusedKey = openKeys[focus?.open]
+    const pages = Math.max(1, Math.ceil(shown.length / pageSize))
+    page = Math.min(page, pages - 1)
+    const start = page * pageSize
+    const entries = expanded ? shown.slice(start, start + pageSize) : []
+    openKeys = entries.map((d) => d.key)
+    const toggle = find('[data-manage]')
+    toggle.textContent = (expanded ? '收起档案' : '设备档案') + ' · ' + shown.length
+    toggle.setAttribute('aria-expanded', String(expanded))
+    find('.dv-management').hidden = !expanded
+    find('.dv-pages').hidden = pages === 1
+    find('[data-page]').textContent = page + 1 + ' / ' + pages
+    find('[data-prev]').disabled = page === 0
+    find('[data-next]').disabled = page === pages - 1
     const names = {},
       pinned = [],
       visible = []
@@ -289,19 +311,22 @@ export function mount(root, ctx) {
       pinned,
       visible: filter === 'all' && !q && !rows.some((d) => d.archived) ? null : visible
     })
-    const focus = content.contains(document.activeElement) ? document.activeElement.dataset.key : null
     content.innerHTML =
-      shown
+      entries
         .map(
           (d, i) => `<div class="dv-row">
  ${writable ? `<input type="checkbox" data-key="${d.key}" aria-label="选择 ${esc(d.name)}" ${selected.has(d.key) ? 'checked' : ''}>` : ''}
- <button data-open="${i}">${glyph(d)}<span>${esc(ctx.privacy ? '设备 ' + (i + 1) : d.name)}${d.profile.pinned ? ' ★' : ''}${d.fresh ? ' · 新' : ''}<small>${esc(ctx.privacy ? '' : [d.group, ...(d.profile.tags || []), d.vendor, d.members.length > 1 ? d.members.length + ' 个地址' : d.key.slice(2)].filter(Boolean).join(' · '))}</small></span><small>${states[d.state]}</small></button></div>`
+ <button data-open="${i}">${glyph(d)}<span>${esc(ctx.privacy ? '设备 ' + (start + i + 1) : d.name)}${d.profile.pinned ? ' ★' : ''}${d.fresh ? ' · 新' : ''}<small>${esc(ctx.privacy ? '' : [d.group, ...(d.profile.tags || []), d.vendor, d.members.length > 1 ? d.members.length + ' 个地址' : d.key.slice(2)].filter(Boolean).join(' · '))}</small></span><small>${states[d.state]}</small></button></div>`
         )
-        .join('') || `<p>${rows.length ? '没有匹配的设备' : '尚未发现设备，等待下一次采样。'}</p>`
-    if (focus && keyOK(focus)) find(`[data-key="${focus}"]`)?.focus({ preventScroll: true })
+        .join('') ||
+      (shown.length ? '' : `<p>${rows.length ? '没有匹配的设备' : '尚未发现设备，等待下一次采样。'}</p>`)
+    if (keyOK(focus?.key)) find(`[data-key="${focus.key}"]`)?.focus({ preventScroll: true })
+    if (focusedKey) find(`[data-open="${openKeys.indexOf(focusedKey)}"]`)?.focus({ preventScroll: true })
     if (writable) find('output').textContent = '已选 ' + selected.size
   }
   function resetAccess() {
+    expanded = false
+    page = 0
     privacy = !!ctx.privacy
     writable = canWrite()
     rows = []
@@ -314,9 +339,10 @@ export function mount(root, ctx) {
     content.replaceChildren()
     if (detail) return
     if (privacy) ctx.updateDevices?.({ names: {}, pinned: [], visible: null })
-    tools.innerHTML = `<h3>设备档案</h3><div class="dv-controls"><input type="search" name="query" placeholder="搜索名称、地址或标签" aria-label="搜索设备" ${ctx.privacy ? 'hidden' : ''}><select name="filter" aria-label="筛选">${opts({ all: '未归档', ...states, fresh: '新设备', pinned: '已收藏', archived: '已归档' })}</select><select name="sort" aria-label="排序">${opts({ last: '最近发现', first: '最新加入', online: '累计在线', name: '名称' })}</select></div>
- ${writable ? `<details><summary>批量管理 · <output>已选 0</output></summary><div class="dv-controls"><select name="action" aria-label="操作">${opts({ pinned: '收藏置顶', unpin: '取消置顶', archived: '归档', restore: '恢复', group: '移入分组', tags: '替换标签', merge: '合并到首选设备', split: '拆分所有成员' })}</select><input hidden name="value" aria-label="分组或标签" placeholder="分组或逗号分隔标签"><button data-apply>执行</button><button data-clear>清空选择</button></div></details>` : ''}`
-    tools.oninput = () => {
+    tools.innerHTML = `<div class="dv-controls dv-toolbar"><button data-manage aria-expanded="false">设备档案</button><input type="search" name="query" placeholder="搜索名称、地址或标签" aria-label="搜索设备" ${ctx.privacy ? 'hidden' : ''}><select name="filter" aria-label="筛选">${opts({ all: '未归档', ...states, fresh: '新设备', pinned: '已收藏', archived: '已归档' })}</select></div><div hidden class="dv-management"><div class="dv-controls"><select name="sort" aria-label="排序">${opts({ last: '最近发现', first: '最新加入', online: '累计在线', name: '名称' })}</select><div class="dv-pages" hidden><button data-prev>上页</button><span data-page aria-live="polite"></span><button data-next>下页</button></div></div>
+ ${writable ? `<details><summary>批量管理 · <output>已选 0</output></summary><div class="dv-controls"><select name="action" aria-label="操作">${opts({ pinned: '收藏置顶', unpin: '取消置顶', archived: '归档', restore: '恢复', group: '移入分组', tags: '替换标签', merge: '合并到首选设备', split: '拆分所有成员' })}</select><input hidden name="value" aria-label="分组或标签" placeholder="分组或逗号分隔标签"><button data-apply>执行</button><button data-clear>清空选择</button></div></details>` : ''}</div>`
+    tools.oninput = (e) => {
+      if (['query', 'filter', 'sort'].includes(e.target.name)) page = 0
       if (writable) find('[name=value]').hidden = !['group', 'tags'].includes(find('[name=action]').value)
       draw()
     }
@@ -333,7 +359,13 @@ export function mount(root, ctx) {
     if (privacy !== !!ctx.privacy || writable !== canWrite()) resetAccess()
     const stale = () => dead() || seq !== generation || privacy !== !!ctx.privacy || writable !== canWrite()
     try {
-      const { from, to, zone } = ctx
+      const { zone } = ctx
+      const { from, to } =
+        Number.isSafeInteger(ctx.data?.from) &&
+        Number.isSafeInteger(ctx.data.to) &&
+        ctx.data.from < ctx.data.to
+          ? ctx.data
+          : ctx
       if (!detail) {
         const data = await ctx.read('devices.list', {})
         if (stale()) return
@@ -384,6 +416,11 @@ export function mount(root, ctx) {
     busy = true
     try {
       await ctx.write('devices.' + op, profile ? { keys, profile } : { keys })
+      try {
+        ctx.invalidateHistory?.()
+      } catch {
+        if (canWrite()) ctx.toast('档案已保存，请刷新流量排行。')
+      }
       if (!canWrite()) return
       if (submitted && keys[0] === primary) {
         for (const [k, value] of submitted) baseline.set(k, value)
@@ -422,6 +459,13 @@ export function mount(root, ctx) {
   const click = (e) => {
     const btn = e.target.closest('button')
     if (!btn) return
+    if (btn.matches('[data-manage],[data-prev],[data-next]')) {
+      if (btn.hasAttribute('data-manage')) expanded = !expanded
+      else page = Math.max(0, page + (btn.hasAttribute('data-next') ? 1 : -1))
+      draw()
+      if (btn.disabled) find('[data-open]')?.focus()
+      return
+    }
     if (btn.hasAttribute('data-retry')) return refresh()
     if (btn.hasAttribute('data-open') && keyOK(openKeys[btn.dataset.open]))
       return ctx.go('devices', openKeys[btn.dataset.open])

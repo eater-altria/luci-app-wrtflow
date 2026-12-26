@@ -227,6 +227,174 @@ test('devices shell integration', async (t) => {
       })
       assert.deepEqual(result, { sensitive: false, readOnly: true })
     })
+    await t.test('paused custom range invalidates exactly once per successful write', async () => {
+      const calls = await page.evaluate(async () => {
+        window.confirm = () => true
+        const keys = device.members
+        const devices = keys.map((key) => ({ ...device, key, members: [key] }))
+        const calls = []
+        Object.assign(ctx, {
+          target: 'devices',
+          writable: true,
+          privacy: false,
+          paused: true,
+          from: 100,
+          to: 105,
+          read: async () => ({ devices }),
+          write: async (m) => calls.push(m),
+          invalidateHistory: () => calls.push([ctx.from, ctx.to, ctx.paused])
+        })
+        await mount()
+        document.querySelector('[data-manage]')?.click()
+        for (const action of ['merge', 'split', 'pinned', 'restore']) {
+          if (action === 'restore')
+            ctx.write = async () => {
+              throw Error()
+            }
+          document.querySelector('[name=action]').value = action
+          document.querySelectorAll('[data-key]').forEach((x) => x.click())
+          document.querySelector('[data-apply]').click()
+          await new Promise((resolve) => setTimeout(resolve, 0))
+        }
+        delete ctx.invalidateHistory
+        return calls
+      })
+      assert.deepEqual(calls, [
+        'devices.merge',
+        [100, 105, true],
+        'devices.split',
+        [100, 105, true],
+        'devices.update',
+        [100, 105, true]
+      ])
+    })
+    await t.test('trusted current duration and missing telemetry', async () => {
+      await page.evaluate(async () => {
+        window.current = { down: 390, up: 0, seconds: 5, rateSeconds: 4.875 }
+        ctx.target = device.key
+        ctx.read = async () => ({ device, series: [null, 1], periods: { selected: {}, current } })
+        await mount()
+      })
+      const speed = () => page.locator('.dv-line').filter({ hasText: '当前' }).first().innerText()
+      assert.match(await speed(), /80 B\/s/)
+      await page.evaluate(async () => {
+        delete current.rateSeconds
+        await refresh()
+      })
+      assert.match(await speed(), /—/)
+    })
+    await t.test('compact list and paging preserve full filter and row identity', async () => {
+      await page.evaluate(async () => {
+        const devices = Array.from({ length: 50 }, (_, i) => {
+          const key = 'd:02:00:00:00:00:' + i.toString(16).padStart(2, '0')
+          return { ...device, key, members: [key], name: 'phone' + i }
+        })
+        ctx.target = 'devices'
+        ctx.read = async () => ({ devices })
+        ctx.go = (_, k) => (window.opened = k)
+        await mount()
+      })
+      assert.equal(await page.locator('.dv-row:visible').count(), 0)
+      await page.fill('[name=query]', 'phone')
+      assert.equal(await page.evaluate(() => mapping.visible.length), 50)
+      await page.click('[data-manage]')
+      const count = await page.locator('.dv-row:visible').count()
+      assert.ok(count > 0 && count <= 8)
+      await page.locator('[data-key]').first().check()
+      await page.click('[data-next]')
+      await page.evaluate(() => refresh())
+      await page.locator('[data-open]').first().click()
+      assert.equal(
+        await page.evaluate(() => opened),
+        'd:02:00:00:00:00:' + count.toString(16).padStart(2, '0')
+      )
+      await page.click('[data-prev]')
+      assert.ok(await page.locator('[data-key]').first().isChecked())
+    })
+    await t.test('editor refreshes history and service queries use dashboard bounds', async () => {
+      const result = await page.evaluate(async () => {
+        const calls = []
+        Object.assign(ctx, {
+          target: device.key,
+          from: 103,
+          to: 108,
+          data: { from: 100, to: 105 },
+          write: async (m) => calls.push(m),
+          invalidateHistory: () => calls.push('invalidate'),
+          read: async (m, a) => {
+            if (m === 'devices.detail' || m === 'traffic.services') calls.push([m, a.from, a.to])
+            return { device, series: [], periods: { selected: {} } }
+          }
+        })
+        await mount()
+        const f = document.querySelector('.dv-edit form')
+        f.elements.note.value = 'note'
+        f.requestSubmit()
+        await new Promise((resolve) => setTimeout(resolve, 0))
+        delete ctx.invalidateHistory
+        delete ctx.data
+        return calls
+      })
+      assert.deepEqual(
+        result.filter((x) => typeof x === 'string'),
+        ['devices.update', 'invalidate']
+      )
+      for (const method of ['devices.detail', 'traffic.services']) {
+        const reads = result.filter((x) => x[0] === method)
+        assert.ok(reads.length >= 2)
+        for (const read of reads) assert.deepEqual(read, [method, 100, 105])
+      }
+    })
+    await t.test('compact list and detail fit both themes with accessible controls', async () => {
+      await page.addStyleTag({ path: 'web/style.css' })
+      await page.evaluate(() => document.querySelector('main').classList.add('container'))
+      await page.addScriptTag({ path: require.resolve('axe-core/axe.min.js') })
+      for (const colorScheme of ['light', 'dark']) {
+        await page.emulateMedia({ colorScheme })
+        for (const width of [320, 1024]) {
+          await page.setViewportSize({ width, height: 780 })
+          for (const detail of [false, true]) {
+            await page.evaluate(async (detail) => {
+              const d = { ...device, profile: { ...device.profile, note: '长'.repeat(160) } }
+              const v = { seconds: 5, down: 123456789, up: 100, rateSeconds: 4.875 }
+              const periods = Object.fromEntries(
+                ['current', 'today', 'week', 'month', 'history', 'selected'].map((k) => [k, v])
+              )
+              ctx.target = detail ? d.key : 'devices'
+              ctx.read = async () => ({ devices: [d], device: d, periods, series: [1, null, 3] })
+              await mount()
+            }, detail)
+            if (!detail) {
+              assert.ok((await page.locator('.dv-panel').boundingBox()).height <= 150)
+              await page.click('[data-manage]')
+            } else {
+              assert.ok((await page.locator('.dv-bars').boundingBox()).y < 550)
+            }
+            await page.evaluate(() => document.querySelectorAll('details').forEach((x) => (x.open = true)))
+            const checks = await page.evaluate(async () => {
+              const root = document.querySelector('.dv-panel')
+              const small = [...root.querySelectorAll('input,button,summary,select')]
+                .filter((x) => x.getClientRects().length && (x.offsetWidth < 44 || x.offsetHeight < 44))
+                .map((x) => x.outerHTML.slice(0, 90))
+              const audit = await axe.run(root, {
+                runOnly: { type: 'tag', values: ['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa'] }
+              })
+              return {
+                small,
+                overflow:
+                  root.scrollWidth > root.clientWidth || root.getBoundingClientRect().right > innerWidth,
+                violations: audit.violations.map((v) => [
+                  v.id,
+                  v.nodes[0].target,
+                  v.nodes[0].failureSummary
+                ])
+              }
+            })
+            assert.deepEqual(checks, { small: [], overflow: false, violations: [] })
+          }
+        }
+      }
+    })
     const shell = process.env.WRTFLOW_WEB || 'web'
     if (existsSync(shell + '/host.js')) {
       await t.test('host lifecycle and application device mapping', async () => {

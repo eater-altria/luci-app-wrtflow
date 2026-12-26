@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"math"
 	"slices"
 	"strings"
 	"time"
@@ -33,11 +34,12 @@ type devicePeriod struct {
 	MeasuredDown *devicePeak `json:"measuredDown,omitempty"`
 	MeasuredUp   *devicePeak `json:"measuredUp,omitempty"`
 	Bytes
-	Seconds int64    `json:"seconds"`
-	Peak    float64  `json:"peak,omitempty"`
-	PeakAt  int64    `json:"peakAt,omitempty"`
-	Share   *float64 `json:"sharePct,omitempty"`
-	Rank    int      `json:"rank,omitempty"`
+	Seconds     int64    `json:"seconds"`
+	RateSeconds float64  `json:"rateSeconds,omitempty"`
+	Peak        float64  `json:"peak,omitempty"`
+	PeakAt      int64    `json:"peakAt,omitempty"`
+	Share       *float64 `json:"sharePct,omitempty"`
+	Rank        int      `json:"rank,omitempty"`
 }
 
 func (b *deviceBook) read(ctx context.Context, r *Runtime, op string, raw json.RawMessage) (any, error) {
@@ -110,6 +112,7 @@ func (b *deviceBook) read(ctx context.Context, r *Runtime, op string, raw json.R
 		}
 	}
 	evidence := map[string]int64{}
+	latest := r.Latest()
 	h := r.History()
 	periods := map[string]*devicePeriod{"current": {}, "selected": {}}
 	for k := range starts {
@@ -148,6 +151,7 @@ func (b *deviceBook) read(ctx context.Context, r *Runtime, op string, raw json.R
 		lo, hi := max(a.From, f.Start), min(a.To, f.End)
 		n := f.End - f.Start
 		var sum, part Bytes
+		present := false
 		for _, val := range f.Values {
 			if !strings.HasPrefix(val.Key, "d:") {
 				continue
@@ -157,6 +161,7 @@ func (b *deviceBook) read(ctx context.Context, r *Runtime, op string, raw json.R
 				key = val.Key
 			}
 			if key == v.Key {
+				present = true
 				sum.add(val.Bytes)
 			}
 			if hi > lo {
@@ -173,11 +178,23 @@ func (b *deviceBook) read(ctx context.Context, r *Runtime, op string, raw json.R
 				}
 			}
 		}
-		if f.End == h.last() && now >= f.End && now-f.End <= 15 && n <= 15 {
-			periods["current"] = &devicePeriod{Bytes: sum, Seconds: n}
+		// A member counter is direct evidence, even in the frame ending
+		// at discovery. Only infer idle time during the known lifetime.
+		coveredStart := f.Start
+		if !present {
+			coveredStart = max(coveredStart, v.First)
+			if coveredStart >= f.End {
+				return
+			}
+			lo = max(lo, coveredStart)
+		}
+		if f.End == h.last() && now >= f.End && now-f.End <= 15 && n <= 15 &&
+			latest.Valid && latest.Clients && latest.Start == f.Start && latest.End == f.End &&
+			latest.Seconds > 0 && !math.IsInf(latest.Seconds, 0) {
+			periods["current"] = &devicePeriod{Bytes: sum, Seconds: f.End - coveredStart, RateSeconds: latest.Seconds}
 		}
 		for k, start := range starts {
-			x, z := max(f.Start, start), min(now, f.End)
+			x, z := max(coveredStart, start), min(now, f.End)
 			if x < z {
 				periods[k].Seconds += z - x
 				if x == f.Start && z == f.End {
@@ -227,7 +244,7 @@ func (b *deviceBook) read(ctx context.Context, r *Runtime, op string, raw json.R
 	var total float64
 	for _, n := range totals {
 		total += n
-		if n > totals[v.Key] {
+		if sel.Seconds > 0 && n > totals[v.Key] {
 			sel.Rank++
 		}
 	}

@@ -7,6 +7,7 @@
   overflow-wrap: anywhere;
   min-width: 0;
   max-width: 100%;
+  box-shadow: var(--cell-shadow);
   box-sizing: border-box;
 }
 .dv-panel h3 {
@@ -72,13 +73,58 @@
 .dv-panel label :is(input:not([type="checkbox"]), select) {
   flex: 1 1 140px;
 }
-.dv-panel .dv-content {
-  max-height: min(65vh, 600px);
-  overflow: auto;
+.dv-panel .dv-toolbar > * {
+  flex-basis: 108px;
 }
-.dv-panel .dv-content:has(h3) {
-  max-height: none;
-  overflow: visible;
+.dv-panel .dv-toolbar button {
+  font-weight: 600;
+  flex-basis: 148px;
+}
+.dv-panel [data-manage]::before {
+  content: "▸ ";
+}
+.dv-panel [data-manage][aria-expanded="true"]::before {
+  content: "▾ ";
+}
+.dv-panel .dv-management {
+  margin-top: var(--space-2);
+}
+.dv-panel .dv-pages:not([hidden]) {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex: 0 1 180px;
+  gap: 4px;
+  font-variant-numeric: tabular-nums;
+}
+.dv-panel button:disabled {
+  color: var(--label-2);
+  cursor: default;
+}
+.dv-panel .dv-kpis {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(45%, 145px), 1fr));
+  gap: var(--space-2, 8px);
+  margin-bottom: var(--space-3, 12px);
+}
+.dv-panel .dv-wide {
+  grid-template-columns: repeat(auto-fit, minmax(min(45%, 210px), 1fr));
+}
+.dv-panel .dv-kpis .dv-line {
+  display: grid;
+  gap: 3px;
+  border: 0;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--fill-2);
+  align-content: start;
+  font-variant-numeric: tabular-nums;
+}
+.dv-panel .dv-kpis .dv-line span {
+  color: var(--label);
+}
+.dv-panel .dv-kpis strong {
+  font-weight: 600;
 }
 .dv-panel :is(.dv-row, .dv-line, details) {
   border-top: 1px solid var(--fill);
