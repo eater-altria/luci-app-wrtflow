@@ -259,22 +259,60 @@ func (d *diskWorker) prepare() error {
 // Inspect all readable rows before deciding whether the directory can
 // be used in place. Corrupt rollback files travel in the sealed copy too.
 // They may only be isolated after publication and private proof commit.
-func inspectMigration(files []segment) (legacy, damaged bool, err error) {
-	err = validateInventory(files, func(f segment) (storedArchive, error) {
-		a, bad, e := inspectArchive(f)
-		legacy = legacy || a.Version == 1
-		if bad != nil {
-			damaged = true
-			return storedArchive{}, nil
+func (s *Store) inspectMigration(files []segment) (legacy, damaged bool, err error) {
+	for len(files) > 0 {
+		group := dayGroup(files)
+		files = files[len(group):]
+
+		err = validateInventory(group, func(f segment) (storedArchive, error) {
+			a, st, e := inspectArchive(f)
+			legacy = legacy || a.Version == 1
+			if st != nil {
+				damaged = true
+				return storedArchive{}, errQuarantined
+			}
+			return a, e
+		})
+		if errors.Is(err, errDailyConflict) && group[0].width == day {
+			// Read every file, including inputs following the first mismatch.
+			// Migration only copies this set. Active isolation happens later.
+			var bad, good []segment
+			for _, f := range group {
+				a, st, e := inspectArchive(f)
+				legacy = legacy || a.Version == 1
+				if st != nil {
+					bad = append(bad, f)
+				} else if e != nil {
+					return legacy, damaged, e
+				} else {
+					good = append(good, f)
+				}
+			}
+			if len(bad) == 0 && !legacy {
+				if _, e := s.findDamaged(group); e == nil {
+					damaged = true
+					err = nil
+				}
+			}
+			if len(bad) == 1 && damagedOverlap(good, bad[0]) == nil {
+				damaged = true
+				err = nil
+			}
 		}
-		return a, e
-	})
+		if err != nil {
+			return
+		}
+	}
 	return
 }
 
 // Reconcile the surviving sources, including expired days. A conflict,
 // unsupported format, or device error still blocks startup.
 func (s *Store) validateActive(files []segment) error {
+	files, err := s.liveOverlaps(files)
+	if err != nil {
+		return err
+	}
 	if err := validateInventory(files, s.readLive); err != nil {
 		return err
 	}
@@ -328,7 +366,24 @@ func (d *diskWorker) prepareMigration() error {
 		// A restore supersedes all old segments. Otherwise classify the entire
 		// directory before allowing in-place compaction or quota eviction.
 		if pending == "" {
-			legacy, damaged, e := inspectMigration(files)
+			if _, e := os.Lstat(filepath.Join(s.dir, conflictIntent)); e == nil {
+				// An in-place transaction must never move a legacy source
+				// out of the rollback directory, even on a forged journal.
+				for _, f := range files {
+					a, _, e := inspectArchive(f)
+					if e != nil || a.Version != 2 {
+						return errMigrationReceipt
+					}
+				}
+			}
+			if err = s.resumeConflict(); err != nil {
+				return err
+			}
+			files, err = s.files()
+			if err != nil {
+				return err
+			}
+			legacy, damaged, e := s.inspectMigration(files)
 			if e != nil {
 				return fmt.Errorf("migration_archive: %w", e)
 			}
@@ -387,7 +442,7 @@ func (d *diskWorker) prepareMigration() error {
 		if e != nil || actual != origin.Seed {
 			return errMigrationReceipt
 		}
-		_, damaged, e := inspectMigration(current)
+		_, damaged, e := next.inspectMigration(current)
 		if e != nil {
 			return e
 		}
@@ -403,16 +458,14 @@ func (d *diskWorker) prepareMigration() error {
 		validate = damaged
 	}
 	next.migration = &migrationState{proofPath, proof}
-	if proof.Isolation != "" {
-		if err = next.resumeIsolation(); err != nil {
-			return err
-		}
-		current, err = next.files()
-		if err != nil {
-			return err
-		}
-		proof = next.migration.proof
+	if err = next.resumeConflict(); err != nil {
+		return err
 	}
+	current, err = next.files()
+	if err != nil {
+		return err
+	}
+	proof = next.migration.proof
 	// Revoke any previous empty permission before validation can isolate files.
 	if len(current) > 0 {
 		if err = next.setMigrationEmpty(false); err != nil {
@@ -578,7 +631,7 @@ func (s *Store) seedUpgrade(root, proofPath string, files []segment, pending str
 	if pending != "" {
 		err = validateSources(copied, nil)
 	} else {
-		_, _, err = inspectMigration(copied)
+		_, _, err = seed.inspectMigration(copied)
 	}
 	if err != nil {
 		return p, err

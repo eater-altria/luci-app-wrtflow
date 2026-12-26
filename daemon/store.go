@@ -29,6 +29,7 @@ type firstObservation struct {
 }
 
 type Store struct {
+	conflict                     string
 	retirePending                bool
 	firstRow                     firstObservation
 	rebuild                      *segment
@@ -89,6 +90,11 @@ func (s *Store) files() ([]segment, error) {
 	budget := maxStorageEntries
 	err := scanStorage(s.dir, &budget, func(e os.DirEntry) error {
 		name := e.Name()
+		if s.conflict == "" && e.IsDir() && isolationName.MatchString(name) {
+			if info, err := os.Lstat(filepath.Join(s.dir, name, conflictRecord)); err == nil && info.Mode().IsRegular() {
+				s.noteConflict(name)
+			}
+		}
 		if !segmentName.MatchString(name) {
 			return nil
 		}
@@ -253,7 +259,7 @@ func (s *Store) load(h *History, now int64) error {
 	if err := s.check(); err != nil {
 		return err
 	}
-	if err := s.resumeIsolation(); err != nil {
+	if err := s.resumeConflict(); err != nil {
 		return err
 	}
 	if err := s.cleanPending(false); err != nil {
@@ -263,6 +269,10 @@ func (s *Store) load(h *History, now int64) error {
 		return err
 	}
 	entries, err := s.files()
+	if err != nil {
+		return err
+	}
+	entries, err = s.liveOverlaps(entries)
 	if err != nil {
 		return err
 	}
@@ -836,7 +846,7 @@ func (s *Store) save(h *History, now int64, compact bool) error {
 	if _, err := os.Lstat(filepath.Join(s.dir, journal)); !os.IsNotExist(err) {
 		return errors.New("restore pending")
 	}
-	if err := s.resumeIsolation(); err != nil {
+	if err := s.resumeConflict(); err != nil {
 		return err
 	}
 	if err := s.confirmRename(h); err != nil {
@@ -950,7 +960,7 @@ func (s *Store) status(st *Status, err error) {
 	switch {
 	case err != nil:
 		st.StoreError = "write"
-	case s.damaged:
+	case s.damaged || s.conflict != "":
 		st.StoreError = "damaged"
 	case s.pruned:
 		st.StoreError = "pruned"

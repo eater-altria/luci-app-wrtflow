@@ -138,6 +138,13 @@ var errKeepSources = errors.New("independent daily and hourly history")
 // that an hourly source may be discarded. Never infer equality by prorating
 // a partial overlap of an aggregate.
 func walkDay(files []segment, read func(segment) (storedArchive, error), emit rowVisitor) (daily, keep bool, err error) {
+	return reconcileDay(files, read, emit, nil)
+}
+
+// Only the offline quarantine audit supplies gaps. It never emits a row
+// into a history, authorizes a merge, or removes a source.
+func reconcileDay(files []segment, read func(segment) (storedArchive, error), emit rowVisitor, gaps *sourceGaps) (daily, keep bool, err error) {
+	partial := false
 	var base storedArchive
 	if len(files) > 0 && files[0].width == day {
 		base, err = read(files[0])
@@ -155,10 +162,15 @@ func walkDay(files []segment, read func(segment) (storedArchive, error), emit ro
 	var origin rowSources
 	peaks := map[int64][]peakRate{}
 	take := func() error {
-		if len(parts) > 0 {
-			return errDailyConflict
-		}
 		r := base.Frames[0]
+		if len(parts) > 0 {
+			if !gaps.covers(parts[0].End, r.End) || !partialFits(parts[0], r) {
+				return errDailyConflict
+			}
+			delete(peaks, r.Start)
+			parts = nil
+		}
+		partial = false
 		base.Frames = base.Frames[1:]
 		return emit(base, r, rowSources{})
 	}
@@ -188,7 +200,16 @@ func walkDay(files []segment, read func(segment) (storedArchive, error), emit ro
 			} else {
 				origin = src
 			}
-			if at != next || !sameCoverage(target, r) {
+			if at != next {
+				if !gaps.covers(next, at) {
+					return errDailyConflict
+				}
+				partial = true
+				if len(parts) > 0 {
+					parts[0].End = at
+				}
+			}
+			if !sameCoverage(target, r) {
 				return errDailyConflict
 			}
 			part := clip(r, at, min(r.End, target.End))
@@ -198,6 +219,17 @@ func walkDay(files []segment, read func(segment) (storedArchive, error), emit ro
 			}
 			at = part.End
 			if at == target.End {
+				if partial {
+					if !partialFits(parts[0], target) {
+						return errDailyConflict
+					}
+					parts = nil
+					delete(peaks, target.Start)
+					if e := take(); e != nil {
+						return e
+					}
+					continue
+				}
 				if !slices.Equal(parts[0].Values, target.Values) {
 					return errDailyConflict
 				}

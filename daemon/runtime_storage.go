@@ -82,6 +82,7 @@ type diskJob struct {
 // Only the disk worker accesses Store and its mount identities. No disk I/O
 // occurs in sampling, public reads or while holding the history lock.
 type diskWorker struct {
+	reportedConflict                               string
 	server                                         *Server
 	r                                              *Runtime
 	sys                                            *systemService
@@ -761,6 +762,16 @@ func (d *diskWorker) execute(j diskJob) error {
 			return e
 		}
 		d.server.installWithPolicy(next, j.cutoff, d.r.now().Unix(), d)
+		// Samples acquired after submission survive the swap. Checkpoint
+		// this tail before acknowledging the restore to the caller.
+		d.server.RLock()
+		saveTail := d.store.conflict != "" && next.last() > d.store.saved
+		d.server.RUnlock()
+		if saveTail {
+			_, err = d.save(d.options.Load(), d.r.now().Unix(), false)
+			d.synchronize(err)
+			return err
+		}
 		d.synchronize(nil)
 	}
 	return nil
@@ -783,6 +794,10 @@ func (d *diskWorker) perform(j diskJob) {
 		d.r.SetSignals("state", map[string]float64{"failed": failed})
 	}
 	err := d.execute(j)
+	if name := d.store.conflict; name != "" && d.reportedConflict != name {
+		d.reportedConflict = name
+		d.r.Emit("system.storage", "archive_conflict", "日档与残余来源无法核对，已整日隔离，请离线检查 "+name+"/"+conflictRecord, "warning")
+	}
 	if j.op == "restore" && d.interrupted == nil {
 		d.server.Lock()
 		d.server.h.restoreBoundary = 0

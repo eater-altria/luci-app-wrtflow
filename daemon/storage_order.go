@@ -111,7 +111,7 @@ func validateInventory(files []segment, read func(segment) (storedArchive, error
 // Single-file days and disjoint hours cannot have cross-file conflicts.
 // Only open overlapping ranges before maintenance or final installation.
 func validateOverlaps(files []segment) error {
-	return checkOverlaps(files, readArchive)
+	return checkOverlapGroups(files, func(group []segment) error { return validateInventory(group, readArchive) })
 }
 
 // Live preflight may quarantine repeatably damaged files. Re-plan from
@@ -119,12 +119,19 @@ func validateOverlaps(files []segment) error {
 // Restore staging and backup verification always use the strict reader.
 func (s *Store) liveOverlaps(files []segment) ([]segment, error) {
 	moved := false
-	err := checkOverlaps(files, func(f segment) (storedArchive, error) {
-		a, e := s.readLive(f)
-		if errors.Is(e, errQuarantined) {
+	err := checkOverlapGroups(files, func(group []segment) error {
+		err := validateInventory(group, func(f segment) (storedArchive, error) {
+			a, e := s.readLive(f)
+			if errors.Is(e, errQuarantined) {
+				moved = true
+			}
+			return a, e
+		})
+		if errors.Is(err, errDailyConflict) && group[0].width == day {
 			moved = true
+			return s.isolateConflict(group[0].start)
 		}
-		return a, e
+		return err
 	})
 	if err != nil || !moved {
 		return files, err
@@ -136,14 +143,14 @@ func (s *Store) liveOverlaps(files []segment) ([]segment, error) {
 	return files, validateOverlaps(files)
 }
 
-func checkOverlaps(files []segment, read func(segment) (storedArchive, error)) error {
+func checkOverlapGroups(files []segment, check func([]segment) error) error {
 	for len(files) > 0 {
 		group := dayGroup(files)
 		files = files[len(group):]
 		for i := 1; i < len(group); i++ {
 			prev := group[i-1]
 			if group[i].start < prev.start+prev.width {
-				if err := validateInventory(group, read); err != nil {
+				if err := check(group); err != nil {
 					return err
 				}
 				break
