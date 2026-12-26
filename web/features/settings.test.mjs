@@ -105,6 +105,10 @@ test('settings in an offline browser', async (t) => {
       save: async (key, data) => {
         saves.push([key, data])
         if (window.failSave) throw Error('private')
+        if (window.syncFault) {
+          cfg[key] = data
+          throw Error('config_sync_uncertain')
+        }
         return (cfg[key] = data)
       },
       write: async (op, args) => {
@@ -269,6 +273,28 @@ test('settings in an offline browser', async (t) => {
     await save()
     assert.equal(await page.evaluate(() => saves.at(-1)[1].backupMount), '')
   })
+  await t.test('a failed directory sync refreshes applied settings without retry', async () => {
+    await page.evaluate(() => (window.syncFault = true))
+    for (const [key, name, value] of [
+      ['system', 'interval', '13'],
+      ['storage', 'limitMiB', '130']
+    ]) {
+      const count = await page.evaluate(() => saves.length)
+      const form = '[data-config=' + key + ']'
+      await page.fill(form + ' [name=' + name + ']', value)
+      await click(form + ' button')
+      assert.match(await page.innerText(form + ' [role=status]'), /已生效.*重启/)
+      await update()
+      assert.equal(await page.inputValue(form + ' [name=' + name + ']'), value)
+      assert.ok(
+        await loc(form + ' button')
+          .first()
+          .isDisabled()
+      )
+      assert.equal(await page.evaluate(() => saves.length), count + 1)
+    }
+    await page.evaluate(() => (window.syncFault = false))
+  })
   await t.test('accepted jobs require a new result and block duplicate writes', async () => {
     await click('[data-op=backup]')
     assert.deepEqual(await page.evaluate(() => writes[0]), ['storage.backup', {}])
@@ -374,10 +400,12 @@ test('settings in an offline browser', async (t) => {
     await page.evaluate(() => {
       window.failRead = false
       ctx.privacy = true
+      ctx.writable = false
       disk.backups = [{ name: 'private.wfb', kind: 'local' }]
     })
     await update()
     assert.doesNotMatch(await page.innerHTML('#feature'), /private|usr\/lib\/disk/)
+    assert.match(await page.innerText('[data-access]'), /隐私模式/)
     assert.equal(await page.inputValue('[name=backupDir]'), '')
     assert.equal(await page.inputValue('[name=backupMount]'), '')
     assert.ok(await loc('[data-op=restore]').isDisabled())
@@ -387,6 +415,7 @@ test('settings in an offline browser', async (t) => {
     })
     await update()
     assert.ok(await loc('[name=days]').isDisabled())
+    assert.match(await page.innerText('[data-access]'), /只读/)
     assert.ok(await loc('[name=profile]').isDisabled())
     assert.ok(await loc('[data-op=backup]').isDisabled())
     assert.equal(await count(), 4)

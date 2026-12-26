@@ -197,7 +197,9 @@ export function mount(root, ctx) {
     feedback = $('[data-feedback]')
   const loaded = new Set(),
     revisions = new Map(),
+    uncertain = new Set(),
     dirty = new Set()
+  const syncWarning = '设置已生效，持久化未确认。请在重启后核对设置。'
   let system,
     storage,
     policy,
@@ -232,10 +234,10 @@ export function mount(root, ctx) {
     !busy() &&
     (!['restore', 'delete'].includes(op) || (!ctx.privacy && validId(selected?.ref)))
   function controls() {
-    $('[data-access]').textContent = !ctx.writable
-      ? '当前会话只读。请使用具有管理权限的账户修改设置。'
-      : ctx.privacy
-        ? '隐私模式已隐藏路径与备份名称，存储策略和备份选择已锁定。'
+    $('[data-access]').textContent = ctx.privacy
+      ? '隐私模式已隐藏路径与备份名称并锁定修改。关闭隐私模式后按账户权限操作。'
+      : !ctx.writable
+        ? '当前会话只读。请使用具有管理权限的账户修改设置。'
         : '以下设置作用于整台路由器，与图表时段无关。'
     for (const form of forms) {
       const key = form.dataset.config
@@ -403,11 +405,12 @@ export function mount(root, ctx) {
         const state = form.querySelector('[role=status]')
         if (config) {
           populate(form, config)
-          state.textContent = ''
+          state.textContent = uncertain.has(form.dataset.config) ? syncWarning : ''
         } else {
           if (form.dataset.config === 'storage') policy = undefined
           loaded.delete(form.dataset.config)
-          state.textContent = '配置读取失败，请刷新重试。'
+          state.textContent =
+            (uncertain.has(form.dataset.config) ? syncWarning : '') + '配置读取失败，请刷新重试。'
         }
       })
     }
@@ -481,8 +484,19 @@ export function mount(root, ctx) {
         if (!alive()) return
         if (key === 'storage') draftPaths = undefined
         populate(form, saved)
+        uncertain.delete(key)
         state.textContent = '已保存'
       } catch (err) {
+        if (alive() && err?.message === 'config_sync_uncertain') {
+          // The server has already applied this revision. Discard the old
+          // edit token, re-read once through refresh(), and never retry a write.
+          uncertain.add(key)
+          loaded.delete(key)
+          dirty.delete(key)
+          if (key === 'storage') draftPaths = undefined
+          state.textContent = syncWarning
+          return
+        }
         if (alive())
           state.textContent =
             err?.message === 'forbidden'
