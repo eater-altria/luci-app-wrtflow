@@ -105,7 +105,8 @@ printf '%s\n' '{"version":1,"method":"quality.summary","args":{}}' | /usr/sbin/w
 
 ## 时间、单位与身份
 
-- 时间戳为 Unix 秒，范围 `[from,to)`。日历计算使用 IANA 时区，例如 `Asia/Shanghai`。一般查询用正整数绝对时间，负起点和结束值 0 的特殊含义只适用于历史 Query。夏令时切换日可能不足或超过 24 小时。
+- 时间戳为 Unix 秒，查询范围 `[from,to)`。日历计算使用 IANA 时区，例如 `Asia/Shanghai`。一般查询用正整数绝对时间，负起点和结束值 0 的特殊含义适用于 `history.query`、`history.dashboard` 及其对应的 /data 入口。夏令时切换日可能不足或超过 24 小时。
+- 看板的本周、本月从浏览器当地周一或每月 1 日零点算到当前时刻。滚动 7 天、30 天分别倒推 604800、2592000 秒。自定区间精确到秒，跳时中不存在的当地时间不可提交。编辑回拨时段时，若新时刻仍可使用原端点的时区偏移，保留该偏移。日期顺序、12/24 小时制和十进制或二进制字节单位只影响显示。比特速率始终用十进制，输入及导出时间格式不随偏好改变。
 - `down/up` 是下行和上行。流量以 B 计，速率以 B/s 计，测速吞吐和配置带宽用 Mbps，延迟用 ms，`Pct` 是百分数。`covered`、`seconds` 等覆盖时长以秒计。保留 64 位整数精度时需使用支持大整数的 JSON 解析器。
 - 未知值可能为 null、字段缺失、空状态或零覆盖。覆盖为 0 时忽略相应计数。终端采集完整时，已知设备的稀疏缺项可表示空闲。采集失败、时钟跳变、无有效基线和归档缺口均不可补零。区间裁剪按整数前缀差分摊，均速按实际覆盖时间计算。
 - `wan` 是去重后的出口总量，`i:<ifname>` 是接口，`devices` 为终端合计，`d:aa:bb:cc:dd:ee:ff` 为小写 MAC 键，`g:<组名>` 用于分组。`router`、`ipv4`、`ipv6`、`lan`、`s:<id>`、`hairpin:<id>` 分别是本机、终端分族、可选内网、服务与回流视角。`unattributed` 仅用于独立测量。各视角及代理统计不得与 WAN 重复相加。
@@ -175,17 +176,19 @@ function configConflict(error) {
 
 #### 凭据保留
 
-[配置处理](daemon/runtime_config.go) 将非空 `url`、`token`、`secret`、`password`、`apiKey` 等私密字段替换为字符串 `********`。原样回传表示保留，空字符串表示清除，启用状态下仍须满足必填项。字段名使用规范大小写。数组按 `id` 与 `kind` 的组合匹配旧项。更换地址不能沿用旧接收端的令牌或密码，缺少可保留值返回 `missing_secret`。不要把掩码作为新凭据提交。
+[配置处理](daemon/runtime_config.go) 将非空 `url`、`token`、`secret`、`username`、`password`、`apiKey` 等私密字段替换为字符串 `********`。原样回传表示保留，空字符串表示清除，启用状态下仍须满足必填项。字段名使用规范大小写。数组按 `id` 与 `kind` 的组合匹配旧项。更换地址不能沿用旧接收端的用户名、令牌或密码，缺少可保留值返回 `missing_secret`。不要把掩码作为新凭据提交。
 
 ### 系统与事件
 
 | 方法 | 参数 | 返回 |
 | --- | --- | --- |
-| `system.status` | `{}` | `version,started,now,clockStable,last,status,profile,budgets,historyUsage,interval,saveMinutes,issues,signals,modules`。status 含下文历史状态字段，budgets 按档位给出 `heapMiB,readings,frames,readers` |
-| `system.summary` | `{zone?}`，默认 UTC，最长 80 字节 | `today,month,online,downMbps,upMbps,signals,events,issues,activeAlerts`。两个 WAN 周期为 `{down,up,covered}` 或 null。online 不含归档设备，online 与 activeAlerts 可为 null。事件最多最近 32 条 |
+| `system.status` | `{}` | `version,started,now,timeSync,clockStable,last,status,profile,budgets,historyUsage,interval,saveMinutes,issues,signals,modules`。status 含下文历史状态字段，budgets 按档位给出 `heapMiB,readings,frames,readers` |
+| `system.summary` | `{zone?}`，默认 UTC，最长 80 字节 | `today,month,online,downMbps,upMbps,interval,saveMinutes,signals,events,issues,activeAlerts`。两个 WAN 周期为 `{down,up,covered}` 或 null。online 不含归档设备，online 与 activeAlerts 可为 null。事件最多最近 32 条 |
 | `events.list` | `{after?,wait?}`，默认均为 0。after 为无符号序号，wait 为 0–3 整秒 | `{events,last,reset}`。游标等于当前序号时才等待，全局同时最多一个等待者 |
 
 [系统配置](contracts/system.md) 的 `profile` 取 lite、standard（默认）、advanced。`interval` 为 1–15 秒，默认 5。`saveMinutes` 为 1–1440 分钟，默认 15。`downMbps/upMbps` 各为 0–1000000，0 表示未设置。`issues` 中系统诊断项含 `level,code,message,advice`。
+
+`system.status` 顶层的 `timeSync` 只报告内核校时状态，取 `synchronized`、`unsynchronized` 或 `unknown`。判断相邻样本能否安全计算增量仍看 `clockStable`。服务启动产生 `system.start`，只有确认系统启动身份变化才记录 `system.reboot`，不能按服务启动次数统计路由器重启。两个系统方法都返回实际生效的采样和归档间隔。
 
 `historyUsage` 返回当前内存中保留的读数和常规帧数 `readings,frames`、生效上限 `readingLimit,frameLimit` 以及尚未持久化的保护帧数 `reservedFrames`。后者按已提交的存储进度计算，已保存但仍驻留内存的保护帧不计入。采样间隔 `interval` 使用秒，归档间隔 `saveMinutes` 使用分钟。
 
@@ -210,12 +213,12 @@ stream.addEventListener('reset', async () => {
 
 | 来源 | 事件 kind | signals 键 |
 | --- | --- | --- |
-| 系统与计量 | `system.start`、`system.gap`、`system.storage`、`system.migration`、`system.config` | `system.storagePct`、`system.storeFailed`、`system.collectorFailed`、`traffic.failed`、`traffic.partial`、`state.failed`、`backup.failed`、`runtime.eventDrops` |
+| 系统与计量 | `system.start`、`system.reboot`、`system.gap`、`system.storage`、`system.migration`、`system.config` | `system.storagePct`、`system.storeFailed`、`system.collectorFailed`、`traffic.failed`、`traffic.partial`、`state.failed`、`backup.failed`、`runtime.eventDrops` |
 | 设备 | `device.new`、`device.online`、`device.offline` | 在线数见 system.summary |
-| 质量 | `wan.down`、`wan.up`、`wan.redial`、`wan.ip`、`quality.change`、`speed.complete` | `quality.wanDown`、`quality.redials`、`quality.ipv6Down`、`quality.dnsDown`、`quality.rtt`、`quality.jitter`、`quality.lossPct` |
+| 质量 | `wan.down`、`wan.up`、`wan.redial`、`wan.ip`、`quality.publicIPChanged`、`quality.change`、`speed.complete` | `quality.wanDown`、`quality.redials`、`quality.pppoeRedials`、`quality.ipv6Down`、`quality.dnsDown`、`quality.rtt`、`quality.jitter`、`quality.lossPct` |
 | 告警与控制器 | `alert.open`、`alert.recover`、`nikki.down`、`nikki.up` | `alerts.active`、`alerts.failed`、`alerts.dropped`、`nikki.down`、`nikki.active` |
 
-信号是实时数值，布尔量用 0/1，缺键表示未知。redials 为近一小时次数。事件通知异步分派，缓冲 128 项，突发额外容纳 2048 项。eventDrops 反映分派丢弃，独立于告警或集成的投递计数。
+信号是实时数值，布尔量用 0/1，缺键表示未知。重连和重拨次数的口径见[网络质量和测速](#网络质量和测速)。事件通知异步分派，缓冲 128 项，突发额外容纳 2048 项。eventDrops 反映分派丢弃，独立于告警或集成的投递计数。
 
 ### 历史和计量
 
@@ -229,15 +232,44 @@ stream.addEventListener('reset', async () => {
 | --- | --- |
 | `from,to,target,now,first,last,step,resolution` | 已解析查询、当前时间、历史边界、图表步长及源帧分辨率 |
 | `covered,clientSeconds,currentSeconds,total,recent` | 目标覆盖、终端覆盖、当前速率分母、区间字节与最近帧字节。total 和 recent 含 down、up。仅在 currentSeconds 为正且对应计量有效时计算 recent / currentSeconds |
-| `series,rows` | 曲线点为 `[起点,终点,下行字节,上行字节,覆盖秒]`。行含 `key,name,role,down,up,recent,currentSeconds`，速率用本行的 currentSeconds 作分母，零表示未知，可含 `ip,ipv6,mac,seen,present` |
+| `series,rows` | 曲线点为 `[起点,终点,下行字节,上行字节,覆盖秒]`。行含 `key,name,role,down,up,recent,currentSeconds`，速率用本行的 currentSeconds 作分母，零表示未知，可含 `ip,ipv6,mac,seen,present`。设备行的可选 `icon` 取当前主档案的本地图标名 |
+| `events` | 仅 history.dashboard 和 /data 可返回。取最近 256 条事件中落在已解析区间且不晚于当前时间的记录，格式同 events.list |
 | `router,wan,lan,saved,diskBytes,diskLimit,days` | 运行与存储状态，另可含 `deviceError,storeError,relays,ignoredRelays,hardwareOffload,limited` |
+
+主图在总览、设备和接口页共用同一时段的事件。空数组表示窗口内无匹配事件，只有旧响应缺少该字段时才可回退到已有的总览最近事件。不要把事件窗口当作完整历史。隐私模式隐藏标记，流量 JSON 和 SVG 导出不附带事件详情。
 
 [流量计量](contracts/traffic.md) 的两种读取都要求绝对时间 `{from,to}`，起点正，最多 93 天，结束不晚于当前时间加一天。
 
 - `traffic.services` 返回 `{services}`。每项含 `key,name,ip,proto,port,external,down,up,seconds,hairpinDown,hairpinUp,hairpinSeconds`。分别依据 seconds 和 hairpinSeconds 判断 WAN 入站与 LAN 回流覆盖。
-- `traffic.diagnostics` 返回 `defaultLAN,telemetry,hardwareOffload,meters,history,difference,issues`。telemetry 含 `wans,lans,softwareOffload,ipv6,rules,partial` 和可选 issues。meters 按计量键给出 `{down,up,seconds}`。difference 和最多 96 桶 history 仅在共同覆盖期计算 WAN 减终端减本机的有符号差值，不能据此断定流量归属。difference 与 history 元素均为 `{from,to,seconds,down,up}`。issues 为诊断项数组，局部异常不代表所有计量均缺测。
+- `traffic.diagnostics` 返回 `defaultLAN,telemetry,hardwareOffload,meters,history,difference,commonWAN,issues`。telemetry 含 `wans,lans,softwareOffload,ipv6,rules,partial` 和可选 issues。meters 按计量键给出 `{down,up,seconds}`。difference 和最多 96 桶 history 仅在共同覆盖期计算 WAN 减终端减本机的有符号差值，不能据此断定流量归属。difference 与 history 元素均为 `{from,to,seconds,down,up}`。issues 为诊断项数组，局部异常不代表所有计量均缺测。
 
-`traffic` 配置的 `revision` 缺省为 0。编辑时提交当前值加 1，冲突收到 `config_conflict` 后重新读取。`wans,lans` 各最多 8 个逻辑网络名，空配置继承启动参数和旧 relay。`excludeInterfaces` 最多 16 个实际接口，`excludeCIDRs` 最多 32 个网段，`localCIDRs` 按 LAN 名映射附加网段，合计最多 32 个。`counterLimits` 按实际接口配置 `{bits,maxMbps}`，最多 32 项，位宽 32/64，单方向上限 1–1000000 整数 Mbps。`lanTotal,autoServices` 默认关闭。`services` 最多 32 项 `{name,ip,proto,port,external}`，proto 为 tcp/udp，后端和外部端口均为 1–65535。
+`commonWAN` 为 `{down,up,seconds}`，只累计 WAN、终端和本机同时有读数的区间。方向差异率为该方向的有符号差额除以同方向的 commonWAN 字节数，再乘 100。合计用两个方向的差额之和除以对应字节之和。字段缺失、共同覆盖为零、秒数与 difference 不符或分母为零时显示未知。没有独立未归属计数时，不能用差额填充。当前 WAN IPv6 地址、所选时段终端 IPv6 计量和主动连通性各自独立。
+
+#### PPPoE 双层对照与计量选择
+
+r3 的 `telemetry.wans[]` 中，`name` 是逻辑网络名，`device` 仍是三层接口。仅当协议为 pppoe 且 netifd 的 device 和 l3_device 均合法并且不同，才用 `carrier` 标出承载接口。可选 `counterDevice` 是通过检查的实际计量接口，缺失时不能据此断定选择了哪一层。
+
+`traffic.diagnostics.pppoe` 是可选数组。旧响应缺少它时不做双层对照。每项对应当前选中的逻辑外网。
+
+| 字段 | 含义 |
+| --- | --- |
+| `name,logical,carrier` | 逻辑网络名、PPP 三层接口名、承载接口名 |
+| `source` | `logical`、`carrier` 或 `unavailable`，表示当前 WAN 计量来源 |
+| `session,underlay` | 分别为两层的 `{down,up,seconds}`。仅取查询范围内两个原始接口列都有读数的相同区间，按相同边界裁剪，秒数相等。零秒表示未知 |
+
+对照按当前映射查历史，不能证明整个时段的拓扑或会话未变。任一方向的两层字节绝对差同时达到 128 KiB 和该方向较大读数的 15% 时，返回一条 `pppoe_gap` 提示。封装、共享承载和流量卸载均可能造成差异，不能据此确定原因或归因到代理。双层对照不改变原有 difference 的计算。
+
+查询时若某层的历史实体角色为 LAN，接口列的上下行方向已经转换，返回 `pppoe_direction`。受影响的对照行两侧覆盖都为 0，表示无法比较。其他线路独立判断。接口重建当轮可能仍有 `carrier` 映射，`counterDevice` 暂时缺省，`source` 为 `unavailable`。明确的下层索引失配时，直到恢复一致才允许建立新的计量基线。
+
+#### 计量配置
+
+`traffic` 配置的 `revision` 缺省为 0。编辑时提交当前值加 1，冲突收到 `config_conflict` 后重新读取。`wans,lans` 各最多 8 个逻辑网络名，名称为 1–32 位英文字母、数字或下划线，两组内及组间均不得重复。空配置继承启动参数和旧 relay。`excludeInterfaces` 最多 16 个实际接口，`excludeCIDRs` 最多 32 个网段，`localCIDRs` 按 LAN 名映射附加网段，合计最多 32 个。`counterLimits` 按实际接口配置 `{bits,maxMbps}`，最多 32 项，位宽 32/64，单方向上限 1–1000000 整数 Mbps。`lanTotal,autoServices` 默认关闭。`services` 最多 32 项 `{name,ip,proto,port,external}`，proto 为 tcp/udp，后端和外部端口均为 1–65535。
+
+`pppoeCarriers` 是可选映射，默认为空，保存后空映射省略。键必须是 `wans` 中显式选择的逻辑网络名，值是该网络独占的承载接口名。最多 8 项，承载接口名须匹配 `^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,14}$`，不能用 lo 或重复选择同一承载。仅在确认独占关系后提交映射。例如，若已选择逻辑网络 `dsl`，且确认其独占承载为 `eth2.30`，可在完整配置中设置 `"pppoeCarriers":{"dsl":"eth2.30"}`。恢复默认时仅将 `pppoeCarriers` 设为 `{}`，保留其余计量配置并递增配置版本。
+
+默认按逻辑接口计量。显式改选承载后重新建立基线，只影响后续 WAN 汇总，不回算旧历史。每条路径只选一层，接口列在 WAN 汇总中最多计一次。网络变化、接口重建、绑定不符、非 PPPoE、共用承载或上下层重叠导致选择失效时，受影响的在线 WAN 汇总留空并提示 `pppoe_conflict`，不会自动换层。已确认离线的线路仍按原多 WAN 规则处理。
+
+选择计量层不改变质量探测、服务、本机收发和终端过滤的三层边界。旧中继规则只匹配解析出的 LAN 接口，配置规则本身不能证明有流量。透明代理、路由器反代和中继可能观测到同一业务的不同连接，不能把终端和本机相加作为 WAN 总量。
 
 ```js
 async function saveMetering(originalTraffic, editedConfig) {
@@ -255,13 +287,17 @@ async function saveMetering(originalTraffic, editedConfig) {
 
 | 方法 | 参数 | 结果或行为 |
 | --- | --- | --- |
-| `devices.list` | `{limit?,offset?}` | `{devices,full}`，分页时另含 `total,catalog`。设备含 `key,revision,name,group,state,members,first,last,archived,profile,vendor,fresh,online,continuous,known,addresses`。state 为 online、offline、unknown，online、continuous、known 为秒数 |
+| `devices.list` | `{limit?,offset?}` | `{devices,full}`，分页时另含 `total,catalog`。设备含 `key,revision,name,group,state,members,first,last,lastOnline?,archived,profile,vendor,fresh,online,continuous,known,addresses`。state 为 online、offline、unknown，online、continuous、known 为秒数 |
 | `devices.detail` | `{key,from,to,zone}`。允许成员键，起点正，最多 93 天，to ≤ 253402300799，zone 必填且最多 64 字节 | `device,connections,periods,series,serviceEvidence`。device 可含 timeline（`{at,state}` 数组）。connections 是摘要字符串数组，来源不可用时为 null。series 为最多 96 个双向合计平均 B/s 或 null。serviceEvidence 按服务键给出地址与服务帧相交的最新观测秒，仅作候选依据 |
 | `devices.update`（写） | `{keys,profile,expected?}` | 仅修改提供的非空字段集合，字段值不能为 null |
 | `devices.merge`（写） | `{keys,expected?}` | 至少两项，第一项为主档案，合并后最多 8 个原始成员 |
 | `devices.split`（写） | `{keys,expected?}` | 解散所选逻辑组，恢复原档案 |
 
-`full` 表示原始档案达到 512 份。归档和合并不释放原始名额。`addresses` 项为 `{key,ip,at}`，详情比列表保留更多历史。`fresh` 指首次发现后一天内。仅在 known 大于零时以 online / known 计算在线率。unknown 不计为空闲或离线。
+`full` 表示原始档案达到 512 份。归档和合并不释放原始名额。`lastOnline` 是列表和详情中最后一次确认在线的 Unix 秒，零或省略表示未知。`last` 仅代表最后发现，不能代替在线证据。`fresh` 指首次发现后一天内。仅在 known 大于零时以 online / known 计算在线率。unknown 不计为空闲或离线。
+
+`addresses` 按物理成员和地址族记录。列表每个成员分别取最近的 IPv4、IPv6，详情每成员最多保留 8 条。每项含 `key,ip,at`，at 为最近观测秒，可含起始观测 `since`、中间观测秒数组 `samples` 和共存标记 `shared`。同一地址离开后再次出现可有多条记录，不能按 IP 去重，也不能用起止时间推断期间一直在线。
+
+详情中的 `connections` 最多展示 12 条。仅当连接跟踪数据不超过 45 秒且能关联至少一个成员时，才返回观测总数 `connectionCount`、明细是否截断 `connectionsTruncated` 和采集或成员关联是否不完整 `connectionsIncomplete`。不完整时总数仅代表已观测部分。数组为 null 或总数缺失时不能按零连接处理。
 
 传 limit 或 offset 任一项即分页，按逻辑主键升序排列。limit 为 1–128，默认 128，offset 为 0–512，默认 0。total 是逻辑档案数。catalog 用于检查跨页的档案及成员关系是否一致，普通采样不会锁定各页的实时状态。省略两项读取全表，极端长文本可能触发 `response_limit`。
 
@@ -301,8 +337,10 @@ async function saveNote(device, note) {
 返回 `now,zone,current,previous?,step,lines,events,calendar,heat,billing,devices,groups,interfaces,fallback`。
 
 - current 和 previous 为 WAN 摘要，含 `from,to,covered,resolution,bytes,average,peak,measured,p95,windows,utilPct`。字节与速率分别按 down、up、total 统计。p95 至少需要 20 个完整、Unix 对齐的 900 秒窗口。measured 无索引时为 null。
-- lines 每条含 `key,name,points,peak,measured,merged?`，点格式同历史 series，最多 240 点。无记录或已并入主设备的选择可能被省略。calendar 按当地日期，heat 从周一零点起共 168 格，每格含 down、up、covered。
+- lines 每条含 `key,name,points,peak,measured,merged?`，点格式同历史 series，最多 240 点。无记录或已并入主设备的选择可能被省略。events 仅取事件窗口中落在本期的记录。
+- calendar 以所选时区的 `YYYY-MM-DD` 为键，heat 从周一零点起共 168 格，按星期与小时累计。两者每格均含 down、up、covered。日期缺失或覆盖为零表示未知，不能补成零流量。
 - billing 给出当前账期 `from,to,covered,bytes,estimate`，至少覆盖一天且覆盖率达到 80% 才估算。排行项含 `key,name,bytes,covered,live,sharePct`。fallback 指示目录回退。超限或缺少历史服务可返回 `analytics_limit`、`analytics_unavailable`。
+- `groups[].deviceIndexes` 是同一响应的 devices 数组下标，从 0 开始。展开后按设备键进入详情，不把组名写进 URL。目录未知、下标重复或越界时不要拼接其他请求的设备。旧响应缺少下标时仍可展示分组排行，成员明细不可用。
 - 实测峰值 measured 按方向返回 `down,downAt,up,upAt`，缺失方向省略。多 MAC 仅返回同帧聚合峰值。p95 剔除源帧超过 900 秒或覆盖不完整的窗口。live 仅在最近 30 秒内的有效样本完整落入本期时可用。重复小时合并，跳过的小时无覆盖。
 
 ```js
@@ -314,19 +352,32 @@ const analysis = await read('analytics.report', {
 const services = await read('traffic.services', { from, to })
 ```
 
-示例沿用已解析的历史区间，固定平移 24 小时。按当地自然日比较时，分别计算当地日期边界，避免在夏令时切换日固定减去 86400 秒。
+示例沿用已解析的历史区间，固定平移 24 小时。看板的前一天、前一周和前一月同期按当地日历移动端点，再提交明确的 compare 区间。短月取月末，整日区间的排他终点取下一日边界。夏令时切换时两期秒数可以不同。日历平移无法得到有效区间时，看板会提示改用与本期等长的区间。此提示与响应中的目录回退字段 `fallback` 无关。热力图可单独调用同一方法，传 `keys: []` 并省略 compare，以该次响应的 current 确认显示范围。
 
 ### 网络质量和测速
 
 [质量契约](contracts/quality.md) 区分被动 WAN 状态、主动探测和独立授权的测速。
 
-- `quality.summary` 读取 `{from?,to?,zone?}`，省略 to 取当前时间，省略 from 或传 0 取 to 前 24 小时，默认 UTC。起点正，最多 93 天，to ≤ 253402300799，zone 最长 80 字节。返回 `revision,days,changes,speeds,running,lastSpeed,wan,probes,issues,probeHistory,probeEvents,probeOldest`。wan 为 up、down 或空串。days 项为 `date,covered,offline,longest,count,onlinePct`，间隙超过 300 秒不连续计时。changes 含 `at,name,kind,address`，为接口观测，不能据此推断 NAT 外地址。
-- probes 为实时结果，含 `id,kind,path,state,ipv6,at,samples,rtt,jitter,lossPct,dns,connect,response`。每目标最近 20 次，未达到判定次数时 state 为空。issues 是诊断字符串数组。变化最多保留 512 次，测速最多 64 次。speeds 项含 `at,ok,down,up,idle,loaded,downBytes,upBytes`，速率用 Mbps，后两项为 HTTP 载荷字节。
-- `probeOldest` 是最早保留的探测秒，无记录时为 0。最多保留最近 2048 次单目标观测。`probeHistory` 在所选区间划分最多 96 个时段，再按目标、协议和路径分组，每项含 `from,to,id,kind,path,samples,rtt,jitter,lossPct`。无观测的时段省略。rtt 取成功观测均值，jitter 取同桶连续成功观测的 RTT 绝对差均值，缺测为 null。
+- `quality.summary` 读取 `{from?,to?,zone?}`，省略 to 取当前时间，省略 from 或传 0 取 to 前 24 小时，默认 UTC。起点正，最多 93 天，to ≤ 253402300799，zone 最长 80 字节。返回 `revision,days,changes,publicChanges,speeds,running,lastSpeed,wan,probes,issues,probeHistory,probeEvents,probeOldest`。wan 为 up、down 或空串。days 项为 `date,covered,offline,longest,count,onlinePct`，间隙超过 300 秒不连续计时。changes 含 `at,name,kind,address`，可含 `redialType`。其中 `wan.ip` 仅表示接口地址变化，不能据此推断 NAT 外地址。
+- `wan.redial` 记录接口重连。`redialType` 为 `pppoe` 表示已确认 PPPoE 重拨，`other` 表示普通重连，省略时分类未知。承载恢复可能先记录普通重连，再按新的会话运行时长更新分类。不要把同一条记录重复计数。
+- `quality.redials` 统计最近一小时 `(now−3600,now]` 的接口重连，`quality.pppoeRedials` 只统计其中已确认的 PPPoE 重拨。多出口同秒分别计数。两个数值来自系统接口的 `signals`，独立于查询区间及 changes 的留存上限。缺键表示未知，零只表示窗口内没有相应记录，不能证明缺测时段没有重拨。
+- probes 为实时结果，含 `id,kind,path,state,family,ipv6,at,samples,rtt,jitter,lossPct,dns,connect,response`，可含 `series,publicFamily`。`family` 取 `ipv4`、`ipv6` 或 `unknown`，只认目标中显式指定的地址族。域名不能按 ipv6 为 false 推断成 IPv4。每目标最近 20 次，未达到判定次数时 state 为空。issues 是诊断字符串数组。变化最多保留 512 次，测速最多 64 次。speeds 项含 `at,ok,down,up,idle,loaded,downBytes,upBytes`，速率用 Mbps，后两项为 HTTP 载荷字节。
+- `probeOldest` 是最早保留的探测秒，无记录时为 0。最多保留最近 2048 次单目标观测。`probeHistory` 在所选区间划分最多 96 个时段，再按目标、协议、路径和序列分组，每项含 `from,to,id,kind,path,samples,rtt,jitter,lossPct`。无观测的时段省略。rtt 取成功观测均值，jitter 取同桶连续成功观测的 RTT 绝对差均值，缺测为 null。
 - `probeEvents` 项含 `at,id,kind,path,state,event,issues`。event 为 down、recovered 或 observed，后者表示区间起点已有异常或诊断证据变化。issues 只提供诊断线索。实时探测超过两个探测间隔会失效，direct 仅表示没有显式配置代理。显式 IPv6 目标才提供 IPv6 证据。
+- probes、probeHistory 和 probeEvents 按 `id,kind,path,series` 区分。series 是保留历史内的序列号，端点或代理变化可使其改变。旧记录省略时不要与新序列合并，也不要只按显示 ID 合并。
 - `quality.speed`（写）接收 `{revision}`，返回 `{running:true}` 表示启动。至少间隔 300 秒，禁用或忙时返回 `speed_disabled` 或 `speed_busy`。查看后续 summary 和 `speed.complete`。每方向最多 4 MiB，整次最多 30 秒，产生的流量计入 WAN。`lastSpeed` 为最近启动秒，0 表示无记录。不能用 running 为 false 单独判定成功。下载不足 64 KiB 或上传未完整发送 4 MiB 时对应速率为空。idle 和 loaded 为 HEAD 估计的空载与传输期间响应时间，缺测为 null。上传载荷计数不能证明对端收到全部内容。
 
-`quality` 配置默认关闭主动操作。`enabled` 开启后需要 1–8 个 `targets`。`interval` 为 10–3600 秒（默认 60），`timeout` 为 1–8 秒（默认 4），`fail,recover` 各 1–10 次（默认 3、2）。目标含唯一 `id`（1–24 位字母数字、短横线或下划线）、`kind,url`。icmp 填 IP，tcp 和 dns 填 IP 与端口，dns 另填 `domain`，http 填 HTTP(S) 地址，可设 `proxy.url` 指定 HTTP 正向代理，代理地址不能带路径或查询串。禁止在地址中嵌入用户名、密码或片段。HTTP 探测不跟随重定向，GET 要求 2xx 且响应体最多 64 KiB。DNS 探测查询 A 记录。同一 HTTP 目标更换代理且保留 URL 时须重填 URL，并在目标 `secret` 中传入相同明文 URL 作一次性确认，校验后移除。
+`quality` 配置默认关闭主动操作。`enabled` 开启后需要 1–8 个 `targets`。`interval` 为 10–3600 秒（默认 60），`timeout` 为 1–8 秒（默认 4），`fail,recover` 各 1–10 次（默认 3、2）。目标含唯一 `id`（1–24 位字母数字、短横线或下划线）、`kind,url`。icmp 填 IP，tcp 和 dns 填 IP 与端口，dns 另填 `domain`，http 填 HTTP(S) 地址，可设 `proxy.url` 指定 HTTP 正向代理，代理地址不能带路径或查询串。禁止在地址中嵌入用户名、密码或片段。kind 为 http 的探测不跟随重定向，GET 要求 2xx 且响应体最多 64 KiB。DNS 探测查询 A 记录。同一 HTTP 目标更换代理且保留 URL 时须重填 URL，并在目标 `secret` 中传入相同明文 URL 作一次性确认，校验后移除。
+
+#### 公网地址观测
+
+`kind="publicip"` 是可选的主动探测。管理员须自行指定 `url`，使用小写 `https://` 开头的 HTTPS 地址，最多 1024 字节，不填 domain、proxy.url 或 secret。启用后目标服务可看到请求来源。客户端发送 GET，声明接受 text/plain，不跟随重定向。只接受 HTTP 200、媒体类型为 text/plain、无 Content-Encoding、正文最多 64 字节的响应。去掉首尾空白后必须是单个有效公网 IP，私网、保留地址、JSON 或无法解析的响应均不能确认公网地址。
+
+实时 `publicFamily` 表示响应中的地址族，取 ipv4、ipv6 或 unknown，与请求目标的 family 分开。每个目标序列分别为两个地址族建立基线。首次成功、双栈间切换或失败本身不触发变化事件。只有同族有效地址与上次不同才产生 `quality.publicIPChanged`，事件 key 为目标 ID。重启后重新建立基线。
+
+`publicChanges` 返回查询区间内最多最近 128 个标记，格式为 `{at,id,series,kind}`。kind 为 `baseline4`、`baseline6`、`changed4` 或 `changed6`。标记和变化事件不包含实测公网地址。旧响应缺失该字段时不能从 wan.ip 补推。
+
+#### 测速配置
 
 `speed.enabled` 独立控制测速。启用时需同时配置 `speed.download.url` 和 `speed.upload.url`，分别支持 GET/HEAD 和 POST。`speed.minutes` 为 0 时仅手动，60–10080 时定时运行。
 
@@ -346,7 +397,7 @@ async function startSpeed(checked) {
 
 | 方法 | 参数 | 返回 |
 | --- | --- | --- |
-| `alerts.status` | `{}` | `revision,active,states,failed,dropped,sent,channels?`。states 按规则 ID 索引，含 `active,ack,mute,since,hits,last,seen`，可含 `sampleEnd,opened` |
+| `alerts.status` | `{}` | `revision,active,states,failed,dropped,sent,channels?`。states 按规则 ID 索引，含 `active,ack,mute,since,hits,last,seen`，可含 `sampleEnd,opened,incidentRef,baselines` |
 | `alerts.history` | `{key?}`，按原目标键精确过滤 | `{alerts,revision}`，最新在前，最多 256 条。每项含 `at,id,key,level,kind,message,suppressed`，可含 `dropped,eventId` |
 | `alerts.ack`（写） | `{id,revision,incidentRef}`，只确认本次活动告警 | `{ok:true}` |
 | `alerts.mute`（写） | `{id,seconds,revision}`，seconds 必填，0–604800，0 解除 | `{ok:true}` |
@@ -373,8 +424,10 @@ async function muteRule(id, seconds) {
 `alerts` 配置含 `maskDevices`（默认 false）、`zone`（默认 Local）、`quiet`、`rules` 和 `channels`。默认无规则和通知。免打扰时段 `quiet` 使用 `HH:MM-HH:MM`，起止不能相同，可跨午夜，例如 `22:00-06:00`。空字符串关闭免打扰。单条规则只有启用后才能静默，尚未触发也可静默。开启 maskDevices 后通知与 `alert.open`、`alert.recover` 事件隐藏设备 MAC，本地历史、原始发现事件、规则名和组名仍可能包含身份信息。
 
 - 最多 32 条规则，每项 `id,name,enabled,level,target,any,count,duration,cooldown,conditions`。name 非空且最多 96 字节。id 唯一，1–32 位字母数字、短横线或下划线。level 同事件级别。target 取 wan、设备键或组键。any 默认为 false。连续次数 1–720，持续 0–86400 秒，冷却 0–604800 秒。
-- 每条 1–6 个 `{metric,threshold,direction?,window?}`，按大于等于正阈值匹配，阈值最多 10¹⁸，百分比信号最多 100。支持 `quality.wanDown`、`quality.ipv6Down`、`quality.dnsDown`、`quality.lossPct`、`quality.redials`、`quality.rtt`、`quality.jitter`、`system.storeFailed`、`system.collectorFailed`、`system.storagePct`、offline、device.new、wan.ip、rate、bytes、deviation。布尔与事件阈值为 1。纯全局条件用 wan，offline 指定设备，事件单独成规则并使用 wan、count 1、duration 0。
-- 后三个流量指标要求 direction 取 down、up 或 total，分别以 B/s、B、百分比设阈值。bytes 另选 day、week、month、24h 或 30d。deviation 比较连续两小时均速，要求各覆盖至少 90% 且基线为正。含历史条件的规则每分钟评估，其余按样本或事件评估。未知中断连续命中，保留活动告警。
+- 每条 1–6 个 `{metric,threshold,direction?,window?}`，按大于等于正阈值匹配，阈值最多 10¹⁸，百分比信号最多 100。支持 `quality.wanDown`、`quality.ipv6Down`、`quality.dnsDown`、`quality.lossPct`、`quality.redials`、`quality.pppoeRedials`、`quality.rtt`、`quality.jitter`、`system.storeFailed`、`system.collectorFailed`、`system.storagePct`、offline、device.new、wan.ip、`quality.publicIPChanged`、rate、bytes、deviation。布尔与事件阈值为 1。纯全局条件用 wan，offline 指定设备，事件单独成规则并使用 wan、count 1、duration 0。
+- 公网地址变化使用 `quality.publicIPChanged` 单事件规则，接口地址变化仍选 `wan.ip`。只监测 PPPoE 重拨选 `quality.pppoeRedials`，阈值为最近一小时次数，无需传 direction 或 window。
+- rate、bytes、deviation 要求 direction 取 down、up 或 total，分别以 B/s、B、百分比设阈值。bytes 另选 day、week、month、24h 或 30d。deviation 比较连续两小时均速，要求各覆盖至少 90% 且基线为正。含历史条件的规则每分钟评估，其余按样本或事件评估。未知中断连续命中，保留活动告警。
+- `alerts.status.states[id].baselines` 按 deviation 条件顺序给出最近评估，含 `direction,currentSeconds,previousSeconds`，可含 `currentRate,previousRate,changePct,reason`。两段分别为评估时刻之前的最近一小时和再前一小时。按各自覆盖秒数计算 B/s，增幅为两段均速之差除以前一段均速再乘 100。任一段不足 3240 秒、前一段均速为零或目标不可用时，reason 分别为 `coverage`、`zero_base`、`target`。缺 changePct 时不显示零增幅。该数组不随告警历史持久化。
 - 最多 6 个渠道，`kind` 唯一，`enabled` 默认关闭。webhook 填完整 HTTPS `url`，bark、gotify 填 HTTPS 根 `url` 和 `token`，ha 填完整 HTTPS 服务 `url` 和 `token`，telegram 填 `token,chat`，smtp 填 `smtps://主机:端口` 形式的 `url` 及 `from,to,password`。仅成功入队的触发通知启动冷却。入口和各渠道分别最多排队 64 项。只有成功发出触发通知的渠道才发送对应恢复通知。更换启用渠道、凭据、地址或脱敏策略可能取消待发消息。静默与冷却不补发，历史可能仍有记录。
 
 以下是可放进 rules 数组的单条规则。默认关闭。启用后连续三个有效样本的 WAN 下载速率达到 1 MiB/s 即满足触发条件。保存时保留其余规则和渠道。
@@ -432,11 +485,15 @@ async function checkJob(jobId) {
 | --- | --- |
 | `prometheus,entities,metrics` | prometheus 为布尔开关。entities 为 1–32 个不重复的 wan、接口或终端键，默认仅 wan。metrics 非空且不重复，可选 traffic、quality、devices、alerts、system、nikki，默认全选。选择同样作用于 MQTT 和 InfluxDB 指标 |
 | `nikki,influx,webhook` | 各含 `enabled,url,token`。分别使用控制器根地址、含 org 与 bucket 的 InfluxDB v2 写入地址、Webhook 完整 POST 地址。分别使用 Bearer、Token、Bearer 认证。优先使用 HTTPS |
-| `mqtt` | `enabled,url,username,password,id,discovery,cleanup`。mqtt 或 mqtts 地址须含端口。id 默认 wrtflow，1–32 位字母数字、短横线或下划线，同一代理上应唯一 |
+| `mqtt` | `enabled,url,username,password,id,discovery,cleanup`。mqtt 或 mqtts 地址最多 2048 字节，须含端口，不带登录信息、查询串或非根路径。id 默认 wrtflow，1–32 位字母数字、短横线或下划线，同一代理上应唯一 |
+
+`mqtt.username` 与 url、password 一样，非空时在 config.get 和 config.set 的返回中均为 `********`。用户名最多 128 字节，密码最多 512 字节，均不得包含 NUL、回车或换行。有密码时必须有用户名。保留原代理时按原样回传掩码和模块版本。更换代理时重新填写用户名和密码，无需认证则同时清空。不要从响应掩码推断两个代理使用相同账号。
 
 事件输出独立于指标选择，仅含 `id,at,kind,level`。每个目的端独立排队 32 项，尽力投递，不重放。关闭 discovery 仍会发送普通指标。
 
 #### MQTT 清理与核查
+
+看板每次保存清理配置前都要求重新确认删除该独占设备 ID 的保留数据，修改表单后须再次勾选。此勾选不写入配置，也不替代后续的人工核查接口。
 
 1. 先读取 `config.get` 的 integrations 配置和 `integrations.summary`，核对版本、代理及设备 ID。保持原地址、ID、用户名和密码，保留启用状态，单独设置 `mqtt.cleanup=true` 并用原版本保存。cleanup 要求 MQTT 启用。更改目标或认证信息必须先单独保存并重新核对，不能同时开始清理。
 2. 用保存后的版本核对 summary。`pending` 只计发现主题，不能用它判断是否清理完毕。`scopeKnown` 表示清单匹配当前范围，`scopeTopics` 是已记录的主题数。等待 `cleaned=true` 表示已完成已知范围清理。直接禁用不会连接旧代理执行清理。
@@ -487,5 +544,7 @@ for (const [method, args, expected] of [
 在隔离测试数据上，用两个会话读取同一份设备档案。先用第一份版本保存新备注，再用第二份旧版本提交不同备注，应收到 `device_changed`。重读详情确认只保留第一次修改。若第二次保存前只有普通采样，档案版本应保持不变。配置测试可在两个会话打开 system 配置，先修改采样周期，再以旧版本保存，预期 `config_changed`。测试结束后使用最新版本恢复原配置。
 
 ## 客户端兼容建议
+
+降级前先制作完整私有备份。回退到不支持 `pppoeCarriers` 的版本前，清空该映射并保存。回退到 r1 前还要移除旧版无法识别的探测类型和告警规则，或恢复与原包配套的配置。设备和质量的扩展证据与各自主档绑定，扩展缺失、损坏或主档变更后不匹配时，以可读主档为准。缺失的最后在线时间、公网观测或重拨分类按未知处理。详见[回退指南](MIGRATION.md)。
 
 固定发送协议版本 1，遇到 `unsupported_version` 时停止写入。保留旧客户端对裸 Result 的解析，新调用优先使用版本化方法。返回对象允许增加字段，按实际覆盖和功能可用性处理缺省值。安装和依赖见[离线制包契约](contracts/package.md)，前端挂载与刷新见[外壳契约](contracts/shell.md)。
