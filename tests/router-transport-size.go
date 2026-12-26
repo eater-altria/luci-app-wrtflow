@@ -6,6 +6,7 @@ package main
 import (
 	"bufio"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net"
 	"os"
@@ -37,7 +38,10 @@ func reply(c net.Conn) {
 	c.SetDeadline(time.Now().Add(5 * time.Second))
 	var q struct {
 		Method string
-		Args   struct{ Size int }
+		Args   struct {
+			Size    int
+			Unicode bool
+		}
 	}
 	line, err := bufio.NewReader(io.LimitReader(c, 1024)).ReadBytes('\n')
 	if err != nil || json.Unmarshal(line, &q) != nil || q.Method != "fixture.size" {
@@ -49,5 +53,11 @@ func reply(c net.Conn) {
 	if n < 64 || n > 2<<20 {
 		return
 	}
-	io.WriteString(c, prefix+strings.Repeat("x", n-len(prefix)-len(suffix))+suffix+"\n")
+	fmt.Println(n)
+	unit := "x"
+	if q.Args.Unicode {
+		unit = "流量🌐"
+	}
+	width := n - len(prefix) - len(suffix)
+	io.WriteString(c, prefix+strings.Repeat(unit, width/len(unit))+strings.Repeat("x", width%len(unit))+suffix+"\n")
 }

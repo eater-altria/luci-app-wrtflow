@@ -25,10 +25,13 @@ def compact(obj):
     return json.dumps(obj, separators=(',', ':'))
 
 
-def build():
+def build(inject):
     binary = CACHE / 'preview'
     env = dict(os.environ, GOOS='linux', GOARCH='arm64', CGO_ENABLED='0',
                GOPROXY='off', GOTOOLCHAIN='local')
+    if inject:
+        subprocess.run(['go', 'build', '-ldflags=-s -w', '-o', str(CACHE / 'wrtflow'),
+                        './daemon'], cwd=ROOT, check=True, env=env)
     subprocess.run(['go', 'build', '-ldflags=-s -w', '-o', str(CACHE / 'sizer'),
                     'tests/router-transport-size.go'], cwd=ROOT, check=True, env=env)
     subprocess.run(['go', 'test', '-c', '-tags', 'wrtflow_preview', '-ldflags=-s -w',
@@ -37,14 +40,24 @@ def build():
     return binary
 
 
-def prepare(g, binary):
+def prepare(g, binary, inject):
+    controller = 'usr/share/ucode/luci/controller/admin/wrtflow.uc'
     with tarfile.open(g.tmp / 'inputs.tar', 'a') as tar:
+        if inject:
+            tar.add(CACHE / 'wrtflow', arcname='wrtflow.test')
+            tar.add(ROOT / 'package/root' / controller, arcname='wrtflow.uc')
         tar.add(binary, arcname='preview')
         tar.add(CACHE / 'sizer', arcname='sizer')
     g.boot()
     g.install()
     g.shell('/etc/init.d/wrtflow stop && rm /tmp/new.apk')
     g.stopped()
+    if inject:
+        g.shell('mv /tmp/wrtflow.test /usr/sbin/wrtflow && chmod 755 /usr/sbin/wrtflow && '
+                f'mv /tmp/wrtflow.uc /{controller} && /etc/init.d/rpcd restart && /etc/init.d/uhttpd restart')
+        time.sleep(2)
+        g.shell('ubus -v list wrtflow | grep cursor')
+        emit(injected=True)
     g.shell('mv /tmp/preview /tmp/sizer /root/ && chmod 700 /root/preview /root/sizer && mkdir -p /var/run/wrtflow')
     g.shell('ubus -v list wrtflow | grep read && ! apk info -e ucode-mod-socket')
     g.authorize()
@@ -90,11 +103,21 @@ def validate(data, method, count):
 
 def receive(g, path, fields, row):
     if path == '/ubus/':
-        result = g.rpc('wrtflow', 'read', fields)
-        row['ubus'] = result[0]
-        if result[0] or len(result) < 2:
-            raise ValueError('ubus read failed')
-        body = result[1]['response'].encode()
+        parts = []
+        while True:
+            result = g.rpc('wrtflow', 'read', fields)
+            row['ubus'] = result[0]
+            if result[0] or len(result) < 2:
+                raise ValueError('ubus read failed')
+            part = result[1]
+            assert len(parts) < 7 and 0 < len(part['response'].encode()) < 800*1024
+            parts.append(part['response'].encode())
+            if not part.get('next'):
+                break
+            assert len(parts) < 7 and len(part['next']) == 48
+            fields = {'cursor': part['next']}
+        row['parts'] = len(parts)
+        body = b''.join(parts)
     else:
         code, _, body = (g.request('/api', fields) if path == '/api'
                          else g.request('/data?from=-3600&to=0&target=wan'))
@@ -140,14 +163,19 @@ def control(g, ram):
             '/root/sizer </dev/null >output 2>&1 & echo $! >pid; '
             'sleep 1; test -S size.sock && ln -s "$PWD/size.sock" /var/run/wrtflow/data.sock')
 
-    def probe(path, size):
-        req = compact(dict(version=1, method='fixture.size', args={'size': size}))
+    def probe(path, size, unicode=False):
+        req = compact(dict(version=1, method='fixture.size', args={'size': size, 'unicode': unicode}))
         fields = {'request': req}
-        row = dict(ram=ram, control=size, path=path)
+        row = dict(ram=ram, control=size, path=path, unicode=unicode)
         try:
             body = receive(g, path, fields, row)
             blank = compact(dict(version=1, data=''))
-            assert body == compact(dict(version=1, data='x' * (size-len(blank)))).encode()
+            if unicode:
+                unit = '流量🌐'.encode()
+                copies, extra = divmod(size-len(blank), len(unit))
+                assert body == blank[:-2].encode() + unit * copies + b'x' * extra + b'"}'
+            else:
+                assert body == compact(dict(version=1, data='x' * (size-len(blank)))).encode()
             assert row.get('http', 200) == 200 and row.get('ubus', 0) == 0
             row['exact'] = True
         except (OSError, http.client.HTTPException, AssertionError, ValueError, TypeError,
@@ -156,7 +184,8 @@ def control(g, ram):
         emit(**row)
         return row.get('exact', False)
 
-    for kib in (16, 256, 512, 768, 1000, 1023, 1024):
+    sizes = (16, 256, 512, 768, 1000, 1023, 1024, 1536, 2048, 16)
+    for kib in sizes:
         size = kib*1024
         req = compact(dict(version=1, method='fixture.size', args={'size': size}))
         direct = g.shell('echo ' + shlex.quote(req) + ' | wrtflow api | wc -c')
@@ -166,12 +195,27 @@ def control(g, ram):
                 emit(ram=ram, stoppedKiB=kib, directBytes=int(direct)-1,
                      services=g.shell('pidof rpcd; ubus -t 2 list wrtflow; free', check=False))
                 return False
+    for path in ('/api', '/ubus/'):
+        assert probe(path, 1024*1024, unicode=True)
+    # Native replies have no continuation contract. A large write is never retried.
+    native = g.rpc('wrtflow', 'read', {'method': 'fixture.size', 'args': {'size': 1048576}})
+    assert native == [0, {'version': 1, 'error': 'response_limit'}], native[0]
+    g.shell('ln -s /tmp/wf-transport/size.sock /var/run/wrtflow/manage.sock')
+    request = compact(dict(version=1, method='fixture.size', args={'size': 1048576}))
+    code, _, body = g.request('/manage', {'request': request, 'token': g.token})
+    assert code == 200 and json.loads(body) == {'version': 1, 'error': 'response_limit'}
+    for path in ('/api', '/ubus/'):
+        assert probe(path, 16*1024)
+    calls = int(g.shell('wc -l </tmp/wf-transport/output'))
+    assert calls == 3 * len(sizes) + 6, calls
+    g.shell('test -z "$(find /var/run/wrtflow -name \'.rpc-*\')"')
+    emit(ram=ram, fixtureCalls=calls, nativeLimit=True, manageLimit=True)
     g.shell('kill $(cat /tmp/wf-transport/pid)')
     return True
 
 
-def exercise(g, ram, binary, budget, counts, workload_only):
-    prepare(g, binary)
+def exercise(g, ram, binary, budget, counts, workload_only, inject):
+    prepare(g, binary, inject)
     ok = True
     for n in counts:
         emit(ram=ram, count=n, budgetMiB=budget)
@@ -202,9 +246,11 @@ def main():
     parser.add_argument('--count', type=int, choices=(10, 80, 200, 500))
     parser.add_argument('--workload-only', action='store_true',
                         help='Run the business requests without the independent size control')
+    parser.add_argument('--inject', action='store_true',
+                        help='Replace only the guest CLI/plugin and controller from this checkout')
     args = parser.parse_args()
     life['firmware'](False)
-    binary = build()
+    binary = build(args.inject)
     emit(apk=hashlib.sha256(args.current.read_bytes()).hexdigest(),
          preview=hashlib.sha256(binary.read_bytes()).hexdigest())
     ok = True
@@ -214,7 +260,7 @@ def main():
             try:
                 budget = args.budget or (24 if ram == 128 else 52)
                 counts = [args.count] if args.count else [10, 80, 200, 500]
-                ok &= exercise(g, ram, binary, budget, counts, args.workload_only)
+                ok &= exercise(g, ram, binary, budget, counts, args.workload_only, args.inject)
             except Exception:
                 if g.qemu and g.qemu.poll() is None:
                     emit(ram=ram, diagnostics=g.shell('dmesg | grep -Ei "oom|killed process" | tail -6; free', check=False))

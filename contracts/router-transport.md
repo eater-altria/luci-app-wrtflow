@@ -2,16 +2,16 @@
 
 ## 复现
 
-在 `4b2e3d0` 的独立归档根目录加入本组脚本。将已校验的 ImmortalWrt 25.12.2 armsr/armv8 generic 内核和 ext4 根镜像压缩包按原名放进本地 `.work/vm/`。脚本复用 `tests/router-lifecycle.py` 的 SHA-256 清单，在启动前重新校验两个文件。测试全程离线，依赖本机 Go、Python 3 和 qemu-system-aarch64。本次使用 Go 1.26.12、Python 3.9.6、QEMU 10.2.2 和 macOS ARM64 HVF。
+在 `93ff894` 的独立归档根目录加入本次改动。将已校验的 ImmortalWrt 25.12.2 armsr/armv8 generic 内核和 ext4 根镜像压缩包按原名放进本地 `.work/vm/`。脚本复用 `tests/router-lifecycle.py` 的 SHA-256 清单，在启动前重新校验两个文件。测试全程离线，依赖本机 Go、Python 3 和 qemu-system-aarch64。本次使用 Go 1.26.12、Python 3.9.6、QEMU 10.2.2 和 macOS ARM64 HVF。
 
 ```sh
 export GOMAXPROCS=2 GOCACHE="$PWD/.work/go-cache"
-python3 tests/router-transport.py --current .work/vm/upgrade4.apk
+python3 tests/router-transport.py --inject --current .work/vm/upgrade4.apk
 ```
 
 可用 `--ram 128` 或 `--ram 256` 单独运行，`--count 500` 只生成一组业务数据。两档按顺序启动，每台客机使用独立临时系统盘，输入盘只读，两个用户态网络均设置 `restrict=on`，仅通过动态分配的宿主回环端口访问客机 HTTP。退出时关闭客机并删除临时盘。未提供远程目标或下载选项。禁止使用 Python 优化模式。
 
-本次安装的中间包为 `luci-app-wrtflow 2.0.0-r1 aarch64_generic`，`upgrade4.apk` 的 SHA-256 为 `35679321f8e7661e001664454bc06ac239393a6a632dc1af4557bd1bf6e6aa55`。LuCI 控制器和 rpcd 插件来自该包。测试先核实 procd 服务运行，再停止服务并检查进程及套接字已清理。每档数据单独运行从归档交叉编译的 `TestBrowserFixture`，仅在客机内将私有读写套接字链接至安装包约定路径。
+本次安装的中间包为 `luci-app-wrtflow 2.0.0-r1 aarch64_generic`，`upgrade4.apk` 的 SHA-256 为 `35679321f8e7661e001664454bc06ac239393a6a632dc1af4557bd1bf6e6aa55`。使用 `--inject` 时，脚本只在临时客机内替换该包的 wrtflow 二进制与 LuCI 控制器，重启客机 rpcd 和 uhttpd 并检查 read 签名。验证集成包时去掉 `--inject`，用 `--current` 指定含分块实现的 APK。测试先核实 procd 服务运行，再停止服务并检查进程及套接字已清理。每档数据单独运行从归档交叉编译的 `TestBrowserFixture`，仅在客机内将私有读写套接字链接至安装包约定路径。
 
 ## 证据口径
 
@@ -21,7 +21,32 @@ python3 tests/router-transport.py --current .work/vm/upgrade4.apk
 - `kib` 中 preview 是本档进程的 VmHWM，rpcd、ubusd、uhttpd 是常驻进程截至取样时的 VmHWM，MemAvailable 是当时的可用内存。各峰值不能相加，未覆盖所有瞬时子进程。128 和 256 MiB 默认分别设置 `GOMEMLIMIT=24MiB` 和 `52MiB`，可用 `--budget 52` 覆盖。夹具仍使用 standard 配置。软预算会影响历史读数上限和报表分辨率，不能视作完整 lite 档，也不能将跨档响应差异直接归因于传输。
 - 最后一档业务退出后，`tests/router-transport-size.go` 在客机私有 Unix socket 上生成已知长度的 ASCII JSON。先核对客机直接读取字节数，再对 LuCI 和认证 ubus 解包结果逐字节比对。首次失败即停止该客机的定长对照并返回非零。该对照仅测传输，不计入业务请求。结构化 JSON 的转义和封装开销不同，不能据此推导任意响应的精确字节上限。
 
-## 实测结果
+## 只读分块协议
+
+`wrtflow.read` 首次提交 `{"request":"…"}`，取回 `response` 字符串。若有非空 `next`，在同一会话继续调用 `wrtflow.read`，只传 `{"cursor":"上一块的 next"}`。直接拼接各块原文，到最后一块后只解析一次 JSON。每次仍须有 read 权限。续读失败应丢弃整次结果。LuCI 缺少 socket 扩展时自动拼接，直连路径不变。
+
+每块最多 320 KiB，切分时退至 UTF-8 边界。插件关闭外层 HTML 转义，合法 JSON 作为 JSON 字符串再次编码时最长约为两倍，加上游标仍小于 800 KiB。最多 7 块，共 2 MiB。原生结构化 ubus 输出还存在逐元素的 blobmsg 开销，因此超过 48 KiB 时返回 `response_limit`，读取较大集合请用 request。管理操作没有续读入口，字符串响应超过单块上限也返回 `response_limit`，不可自动重试，须先核实执行状态。
+
+插件只缓存首次查询尚未发送的原始字节。每个游标包含 128 位独立随机量，文件名由游标和 rpcd 提供的会话标识共同摘要生成。目录锁串行保护配额检查、过期回收和单次消费，成功续读时改名或删除。同一运行目录最多保留 3 个未完成快照，每个文件权限为 0600。令牌自首次写入起 20 秒失效，续读不延长有效期。放弃读取的文件在过期后再次访问或下一次新建快照时清理，空闲时可能留在运行目录中。没有新增监听端口。
+
+## J12 注入实测
+
+两台独立客机串行运行完整命令，正常退出。每档 36 次业务读取通过，500 台设备列表的两条路径均返回 251621 字节。128 与 256 MiB 客机中，四组夹具的最高 VmHWM 分别为 26404 和 47464 KiB。
+
+每档另有 24 次逐字节对照通过。以下为认证 ubus 的分块数，LuCI 返回同样的完整正文。
+
+| 原始正文 | 512 KiB | 768 KiB | 1023 KiB | 1024 KiB | 1536 KiB | 2048 KiB |
+|---|---:|---:|---:|---:|---:|---:|
+| 分块数 | 2 | 3 | 4 | 4 | 5 | 7 |
+
+原始 1024 KiB ASCII 断言保持不变。额外的 1024 KiB 对照包含跨分块边界的中文和四字节字符。原生结构化读取和管理请求各触发一次 `response_limit`，随后两条只读路径继续正确返回 16 KiB。客机内核实无分块文件残留。每台客机定长夹具实际收到 36 个请求，包含 10 组直接读取、LuCI 和 ubus 对照，以及 6 个附加请求。续读没有触发重新查询，管理操作只执行一次。
+
+此轮验证了中间包加注入程序的组合。最终打包产物仍需不带 `--inject` 重跑。
+
+## J11 失败基线
+
+以下保留旧插件实测数据。使用未注入的 `upgrade4.apk` 及 `--ram 256 --count 10` 在本轮归档再次复现 1023 KiB 通过、1024 KiB 超时和 ubus 对象查找失败。
+
 
 两档合计 72 次业务读取全部通过。下表列出本次 LuCI 正文大小，单位为字节。除专列的 `/data` 外均取自 `/api`。最后一列为每次夹具进程的峰值 RSS。
 
@@ -45,8 +70,8 @@ python3 tests/router-transport.py --current .work/vm/upgrade4.apk
 只复验业务或单独比较内存预算可运行以下命令。
 
 ```sh
-python3 tests/router-transport.py --workload-only
-python3 tests/router-transport.py --ram 128 --budget 52 --count 200 --workload-only
+python3 tests/router-transport.py --inject --workload-only
+python3 tests/router-transport.py --inject --ram 128 --budget 52 --count 200 --workload-only
 ```
 
 在 128 MiB 客机单独用 52 MiB 软预算运行 200 台时，直接查询仪表盘得到 52319 字节，随后认证 ubus、LuCI `/api` 和 `/data` 均返回 `unavailable`。后两者 HTTP 状态仍为 200。内核报告 `Killed process 3843 (preview)`，匿名 RSS 为 39424 KiB。早期未设软预算时，200 台夹具在就绪前即被终止，匿名 RSS 为 43008 KiB。两次都属于夹具内存不足，不能用来判定传输上限。合成历史集中构造与生产长期采样的内存曲线不同，建议单独评估小内存设备的缺省档位。
