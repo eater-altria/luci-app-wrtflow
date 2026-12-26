@@ -18,6 +18,8 @@ backend() {
     go run -race tests/router-quality.go --self-test
     python3 tests/router-minor-checks.py
     python3 tests/router-network-checks.py
+    python3 tests/router-pppoe-checks.py
+    sh -n tests/router-pppoe.sh
     python3 tests/router-transport-checks.py
     python3 tests/router-transport-fixed.py
     python3 tests/router-transport-http-checks.py
@@ -61,6 +63,7 @@ routers() {
     python3 tests/router-network.py --images .work/vm --daemon build/wrtflow
     python3 tests/router-network.py --images .work/vm --daemon build/wrtflow --software-offload
     python3 tests/router-network.py --images .work/vm --daemon build/wrtflow --exclude-guest
+    python3 tests/router-pppoe.py --run --images .work/vm --daemon build/wrtflow
     python3 tests/router-quality.py --vm-dir .work/vm
     python3 tests/router-quality.py --vm-dir .work/vm --speed
     python3 tests/router-lifecycle.py --arch x86_64 --ram 256

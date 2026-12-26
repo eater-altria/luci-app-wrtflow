@@ -60,7 +60,8 @@ case "$1" in
    sleep 1
   done
   ip -4 addr show dev pppoe-wan | grep 'inet 192.0.2.1 peer 192.0.2.2'
-  grep -i '0000002e.*02:04:00:00:02:02.*eth1' /proc/net/pppoe
+  # 6.12 prints the network-order session field as a native hex integer (46 on ARM64 LE).
+  grep -i '^00002e00[[:space:]]\+02:04:00:00:02:02[[:space:]]\+eth1$' /proc/net/pppoe || { cat /proc/net/pppoe; exit 1; }
   echo 1 >/proc/sys/net/ipv4/ip_forward
   cat >/etc/config/firewall <<'FW'
 config defaults

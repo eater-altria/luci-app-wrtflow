@@ -201,7 +201,7 @@ def run(work, sockets, kernel, token, guests):
             if guest is router:
                 print(ac.command('tail -25 ac.log'), flush=True)
             raise
-    ac.command("grep 'J46 accepted session 46' ac.log && grep -i '0000002e.*02:04:00:00:02:01.*eth0' /proc/net/pppoe")
+    ac.command(r"grep 'J46 accepted session 46' ac.log && grep -i '^00002e00[[:space:]]\+02:04:00:00:02:01[[:space:]]\+eth0$' /proc/net/pppoe")
     ac.command('ip -4 addr show | grep "inet 192.0.2.2 peer 192.0.2.1"')
     ac.command('./peer serve 192.0.2.2:9000 </dev/null >peer.log 2>&1 & echo $! >peer.pid')
     time.sleep(3)
