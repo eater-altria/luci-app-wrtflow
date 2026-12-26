@@ -13,8 +13,10 @@ import (
 	"net/smtp"
 	"net/url"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -95,27 +97,172 @@ func (c alertChannel) valid() bool {
 	return !c.Enabled || strings.TrimSpace(c.Token) != ""
 }
 
+type alertCounts struct {
+	Sent    uint64 `json:"sent"`
+	Failed  uint64 `json:"failed"`
+	Dropped uint64 `json:"dropped"`
+}
+
+// An open and its recovery share the same receipt even if both arrive
+// before the sender wakes up. Only confirmed destinations survive restart.
+type alertReceipt struct {
+	Delivered []string `json:"delivered"`
+}
+type alertOutcome struct {
+	remaining int
+	delivered bool
+}
 type alertJob struct {
 	gen       uint64
 	kind, msg string
+	recovery  bool
+	receipt   *alertReceipt
+	outcome   *alertOutcome
 }
 
 func (a *alertEngine) enqueue(kind, msg string) bool {
+	return a.offer(alertJob{gen: a.delivery, kind: kind, msg: msg})
+}
+func (a *alertEngine) offer(job alertJob) bool {
 	select {
-	case a.queue <- alertJob{a.delivery, kind, msg}:
+	case a.queue <- job:
 		return true
 	default:
 		a.Dropped++
 		return false
 	}
 }
+func (a *alertEngine) discardLocked(job alertJob) {
+	a.Dropped++
+	a.markLost(job.outcome)
+}
+func (a *alertEngine) markLost(out *alertOutcome) {
+	if out == nil {
+		return
+	}
+	for i := len(a.Alerts) - 1; i >= 0; i-- {
+		if a.Alerts[i].outcome == out {
+			a.Alerts[i].Dropped = true
+			a.Alerts[i].Suppressed = true
+			return
+		}
+	}
+}
+
+// Caller holds the engine lock. Counts use requests for Sent/Failed and
+// individual destination jobs for Dropped.
+func (a *alertEngine) finishLocked(kind string, jobs []alertJob, sent, failed bool) {
+	if a.Channels == nil {
+		a.Channels = map[string]alertCounts{}
+	}
+	stats := a.Channels[kind]
+	if sent {
+		stats.Sent++
+		a.Sent++
+	} else {
+		if failed {
+			stats.Failed++
+			a.Failed++
+		}
+		stats.Dropped += uint64(len(jobs))
+		a.Dropped += uint64(len(jobs))
+	}
+	a.Channels[kind] = stats
+	for _, job := range jobs {
+		if sent && !job.recovery && job.receipt != nil {
+			job.receipt.Delivered = append(job.receipt.Delivered, kind)
+		}
+		if out := job.outcome; out != nil {
+			out.remaining--
+			out.delivered = out.delivered || sent
+			if out.remaining == 0 && !out.delivered {
+				a.markLost(out)
+				if !job.recovery && job.receipt != nil {
+					for id, state := range a.States {
+						if state.Receipt == job.receipt {
+							state.Opened = false
+							state.Receipt = nil
+							a.States[id] = state
+							break
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+// Each enabled destination has one FIFO and one worker. Slow requests
+// cannot consume another destination's queue or reorder its recoveries.
 func (a *alertEngine) deliver(ctx context.Context, r *Runtime, senders map[string]alertSender) {
+	var workers sync.WaitGroup
+	var generation uint64
+	var routes map[string]chan alertJob
+	defer workers.Wait()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case job := <-a.queue:
+			a.Lock()
+			if job.gen != a.delivery || ctx.Err() != nil {
+				a.discardLocked(job)
+				a.Unlock()
+				continue
+			}
+			if routes == nil || generation != job.gen {
+				a.Unlock()
+				workers.Wait()
+				a.Lock()
+				if job.gen != a.delivery || ctx.Err() != nil {
+					a.discardLocked(job)
+					a.Unlock()
+					continue
+				}
+				generation = job.gen
+				routes = map[string]chan alertJob{}
+				lifetime, cancel := context.WithCancel(ctx)
+				a.stopBatch = cancel
+				for _, ch := range a.cfg.Channels {
+					if !ch.Enabled {
+						continue
+					}
+					queue := make(chan alertJob, 64)
+					routes[ch.Kind] = queue
+					workers.Add(1)
+					go func() { defer workers.Done(); a.channelWorker(lifetime, r, senders, ch, queue) }()
+				}
+			}
+			for kind, queue := range routes {
+				if job.kind != "" && job.kind != kind {
+					continue
+				}
+				select {
+				case queue <- job:
+				default:
+					a.finishLocked(kind, []alertJob{job}, false, false)
+					a.publish(r)
+				}
+			}
+			a.Unlock()
+		}
+	}
+}
+func (a *alertEngine) channelWorker(ctx context.Context, r *Runtime, senders map[string]alertSender, ch alertChannel, queue <-chan alertJob) {
+	defer func() {
+		a.Lock()
+		defer a.Unlock()
+		for len(queue) > 0 {
+			a.finishLocked(ch.Kind, []alertJob{<-queue}, false, false)
+		}
+		a.publish(r)
+	}()
 	for {
 		var first alertJob
 		select {
 		case <-ctx.Done():
 			return
-		case first = <-a.queue:
+		case first = <-queue:
 		}
 		batch := []alertJob{first}
 		timer := time.NewTimer(time.Second)
@@ -123,92 +270,97 @@ func (a *alertEngine) deliver(ctx context.Context, r *Runtime, senders map[strin
 		for len(batch) < 64 {
 			select {
 			case <-ctx.Done():
-				timer.Stop()
-				return
+				break collect
 			case <-timer.C:
 				break collect
-			case j := <-a.queue:
+			case j := <-queue:
 				batch = append(batch, j)
 			}
 		}
 		timer.Stop()
-		a.Lock()
-		gen := a.delivery
-		current := batch[:0]
-		for _, job := range batch {
-			if job.gen == gen {
-				current = append(current, job)
-			} else {
-				a.Dropped++
-			}
+		if !a.sendBatch(ctx, r, senders, []alertChannel{ch}, batch) {
+			return
 		}
-		channels := a.cfg.Channels
-		sending, cancel := context.WithCancel(ctx)
-		a.stopBatch = cancel
-		a.Unlock()
-		completed := a.sendBatch(sending, r, senders, channels, current)
-		cancel()
-		a.Lock()
-		if !completed {
-			a.Dropped += uint64(len(current))
-		}
-		a.stopBatch = nil
-		a.Unlock()
 	}
 }
-
-// Apply cancels this context before replacing delivery destinations.
 func (a *alertEngine) sendBatch(ctx context.Context, r *Runtime, senders map[string]alertSender, channels []alertChannel, batch []alertJob) bool {
+	var wg sync.WaitGroup
 	for _, ch := range channels {
 		if !ch.Enabled {
 			continue
 		}
-		var lines []string
-		size := 0
-		for _, j := range batch {
-			if j.kind != "" && j.kind != ch.Kind {
-				continue
-			}
-			if size+len(j.msg) > 3600 {
-				lines = append(lines, "更多告警请查看 WRTFlow")
-				break
-			}
-			lines = append(lines, j.msg)
-			size += len(j.msg) + 1
-		}
-		if len(lines) == 0 {
-			continue
-		}
-		for attempt := 0; attempt < 2; attempt++ {
-			if ctx.Err() != nil {
-				return false
-			}
-			call, cancel := context.WithTimeout(ctx, 8*time.Second)
-			ok, retry := senders[ch.Kind](call, ch, strings.Join(lines, "\n"))
-			cancel()
-			if ctx.Err() != nil {
-				return false
-			}
-			if !ok && retry && attempt == 0 {
-				select {
-				case <-ctx.Done():
-					return false
-				case <-time.After(time.Second):
-				}
-				continue
-			}
-			a.Lock()
-			if ok {
-				a.Sent++
-			} else {
-				a.Failed++
-			}
-			a.publish(r)
-			a.Unlock()
+		run := func() { a.sendParts(ctx, r, senders[ch.Kind], ch, batch) }
+		if len(channels) == 1 {
+			run()
 			break
 		}
+		wg.Add(1)
+		go func() { defer wg.Done(); run() }()
 	}
-	return true
+	wg.Wait()
+	return ctx.Err() == nil
+}
+func (a *alertEngine) sendParts(ctx context.Context, r *Runtime, send alertSender, ch alertChannel, batch []alertJob) {
+	var body strings.Builder
+	var part []alertJob
+	flush := func() {
+		if len(part) == 0 {
+			return
+		}
+		ok := false
+		for attempt := 0; attempt < 2 && ctx.Err() == nil; attempt++ {
+			call, cancel := context.WithTimeout(ctx, 8*time.Second)
+			var retry bool
+			ok, retry = send(call, ch, body.String())
+			cancel()
+			if ok || !retry || attempt > 0 {
+				break
+			}
+			select {
+			case <-ctx.Done():
+			case <-time.After(time.Second):
+			}
+		}
+		a.Lock()
+		a.finishLocked(ch.Kind, part, ok, !ok && ctx.Err() == nil)
+		a.publish(r)
+		a.Unlock()
+		body.Reset()
+		part = part[:0]
+	}
+	for _, j := range batch {
+		if j.kind != "" && j.kind != ch.Kind {
+			continue
+		}
+		if j.recovery {
+			// Flush only when this job depends on an open in the current part.
+			for _, pending := range part {
+				if !pending.recovery && pending.receipt == j.receipt {
+					flush()
+					break
+				}
+			}
+			a.Lock()
+			confirmed := j.receipt != nil && slices.Contains(j.receipt.Delivered, ch.Kind)
+			if !confirmed {
+				a.finishLocked(ch.Kind, []alertJob{j}, false, false)
+				a.publish(r)
+			}
+			a.Unlock()
+			if !confirmed {
+				continue
+			}
+		}
+		if body.Len()+1+len(j.msg) > 3600 {
+			flush()
+		}
+		if body.Len() > 0 {
+			body.WriteByte('\n')
+		}
+		body.WriteString(j.msg)
+		part = append(part, j)
+	}
+	flush()
 }
 
 func alertRequest(ctx context.Context, c alertChannel, msg string) *http.Request {

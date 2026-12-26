@@ -17,11 +17,12 @@ import (
 )
 
 type alertConfig struct {
-	Zone     string         `json:"zone"`
-	Quiet    string         `json:"quiet"`
-	Rules    []alertRule    `json:"rules"`
-	Channels []alertChannel `json:"channels"`
-	loc      *time.Location
+	MaskDevices bool           `json:"maskDevices,omitempty"`
+	Zone        string         `json:"zone"`
+	Quiet       string         `json:"quiet"`
+	Rules       []alertRule    `json:"rules"`
+	Channels    []alertChannel `json:"channels"`
+	loc         *time.Location
 }
 type alertRule struct {
 	ID         string           `json:"id"`
@@ -137,17 +138,19 @@ func (c alertCondition) global() bool {
 func alertLevel(v string) bool { return v == "warning" || v == "info" || v == "critical" }
 
 type alertState struct {
-	Active    bool  `json:"active"`
-	Ack       bool  `json:"ack"`
-	Since     int64 `json:"since"`
-	Hits      int   `json:"hits"`
-	Last      int64 `json:"last"`
-	Mute      int64 `json:"mute"`
-	Seen      int64 `json:"seen"`
-	SampleEnd int64 `json:"sampleEnd,omitempty"`
-	Opened    bool  `json:"opened,omitempty"`
+	Receipt   *alertReceipt `json:"receipt,omitempty"`
+	Active    bool          `json:"active"`
+	Ack       bool          `json:"ack"`
+	Since     int64         `json:"since"`
+	Hits      int           `json:"hits"`
+	Last      int64         `json:"last"`
+	Mute      int64         `json:"mute"`
+	Seen      int64         `json:"seen"`
+	SampleEnd int64         `json:"sampleEnd,omitempty"`
+	Opened    bool          `json:"opened,omitempty"`
 }
 type alertEntry struct {
+	outcome    *alertOutcome
 	At         int64  `json:"at"`
 	ID         string `json:"id"`
 	Key        string `json:"key"`
@@ -159,28 +162,28 @@ type alertEntry struct {
 	EventID    uint64 `json:"eventId,omitempty"`
 }
 type alertSnapshot struct {
-	Rules        map[string]string     `json:"ruleVersions,omitempty"`
-	Destinations string                `json:"deliveryVersion,omitempty"`
-	States       map[string]alertState `json:"states"`
-	Alerts       []alertEntry          `json:"alerts,omitempty"`
-	Active       int                   `json:"active"`
-	Failed       uint64                `json:"failed"`
-	Dropped      uint64                `json:"dropped"`
-	Sent         uint64                `json:"sent"`
+	Channels     map[string]alertCounts `json:"channels,omitempty"`
+	Rules        map[string]string      `json:"ruleVersions,omitempty"`
+	Destinations string                 `json:"deliveryVersion,omitempty"`
+	States       map[string]alertState  `json:"states"`
+	Alerts       []alertEntry           `json:"alerts,omitempty"`
+	Active       int                    `json:"active"`
+	Failed       uint64                 `json:"failed"`
+	Dropped      uint64                 `json:"dropped"`
+	Sent         uint64                 `json:"sent"`
 }
 type alertEngine struct {
 	sync.Mutex
 	alertSnapshot
-	runtime    *Runtime
-	cfg        alertConfig
-	generation uint64
-	delivery   uint64
-	stopBatch  context.CancelFunc
-	next       int64
-	work       chan struct{}
-	queue      chan alertJob
-	recent     [256]uint64
-	cursor     int
+	runtime               *Runtime
+	cfg                   alertConfig
+	generation            uint64
+	delivery              uint64
+	stopBatch             context.CancelFunc
+	next                  int64
+	work                  chan struct{}
+	queue                 chan alertJob
+	eventFloor, lastEvent uint64
 }
 
 func init() {
@@ -222,6 +225,9 @@ func (v *alertSnapshot) bind(c alertConfig) {
 		}
 	}
 	destination := alertVersion(enabled)
+	if c.MaskDevices {
+		destination = alertVersion([]any{enabled, true})
+	}
 	states := map[string]alertState{}
 	rules := map[string]string{}
 	for _, q := range c.Rules {
@@ -236,6 +242,7 @@ func (v *alertSnapshot) bind(c alertConfig) {
 		}
 		if v.Destinations != destination {
 			state.Opened = false
+			state.Receipt = nil
 			state.Last = 0
 		}
 		states[q.ID] = state
@@ -248,31 +255,36 @@ func (a *alertEngine) apply(r *Runtime, v any) {
 	a.Lock()
 	defer a.Unlock()
 	c := v.(alertConfig)
-	sameChannels := sameAlertDestinations(a.cfg.Channels, c.Channels)
+	sameChannels := a.cfg.MaskDevices == c.MaskDevices && sameAlertDestinations(a.cfg.Channels, c.Channels)
 	if a.generation != 0 && sameChannels && a.cfg.Zone == c.Zone && a.cfg.Quiet == c.Quiet && reflect.DeepEqual(a.cfg.Rules, c.Rules) {
 		a.cfg = c
 		return
 	}
 	if !sameChannels {
 		a.delivery++
+		if events := r.Events(); len(events) > 0 {
+			a.eventFloor = events[len(events)-1].ID
+		}
 		if a.stopBatch != nil {
 			a.stopBatch()
 		}
 	drain:
 		for {
 			select {
-			case <-a.queue:
-				a.Dropped++
+			case job := <-a.queue:
+				a.discardLocked(job)
 			default:
 				break drain
 			}
 		}
 	}
+	if a.cfg.Zone != c.Zone || !reflect.DeepEqual(a.cfg.Rules, c.Rules) {
+		a.next = 0
+	}
 	a.bind(c)
 	a.runtime = r
 	a.cfg = c
 	a.generation++
-	a.next = 0
 	a.publish(r)
 }
 func (a *alertEngine) publish(r *Runtime) {
@@ -282,17 +294,28 @@ func (a *alertEngine) publish(r *Runtime) {
 			a.Active++
 		}
 	}
-	r.SetSignals("alerts", map[string]float64{"active": float64(a.Active), "failed": float64(a.Failed)})
+	r.SetSignals("alerts", map[string]float64{"active": float64(a.Active), "failed": float64(a.Failed), "dropped": float64(a.Dropped)})
 }
 func (a *alertEngine) copyState(history bool) alertSnapshot {
 	v := a.alertSnapshot
+	v.Channels = maps.Clone(a.Channels)
 	v.States = map[string]alertState{}
 	for k, s := range a.States {
+		if s.Receipt != nil {
+			if history {
+				s.Receipt = &alertReceipt{Delivered: slices.Clone(s.Receipt.Delivered)}
+			} else {
+				s.Receipt = nil
+			}
+		}
 		v.States[k] = s
 	}
 	v.Alerts = nil
 	if history {
 		v.Alerts = slices.Clone(a.Alerts)
+		for i := range v.Alerts {
+			v.Alerts[i].outcome = nil
+		}
 		v.Rules = maps.Clone(a.Rules)
 	} else {
 		v.Rules = nil
@@ -321,8 +344,26 @@ func (a *alertEngine) restore(raw json.RawMessage) error {
 			return errInvalid
 		}
 	}
+	if len(v.Channels) > 32 {
+		return errInvalid
+	}
+	for k := range v.Channels {
+		if !alertID.MatchString(k) {
+			return errInvalid
+		}
+	}
 	v.Active = 0
 	for id, s := range v.States {
+		if s.Receipt != nil {
+			if !s.Opened || len(s.Receipt.Delivered) > 6 {
+				return errInvalid
+			}
+			for _, k := range s.Receipt.Delivered {
+				if !alertID.MatchString(k) {
+					return errInvalid
+				}
+			}
+		}
 		if !alertID.MatchString(id) || s.Hits < 0 || s.Hits > 720 || s.SampleEnd < 0 || s.Opened && !s.Active || s.Mute < 0 || s.Last < 0 || s.Seen < 0 || s.Since < 0 || s.Ack && !s.Active {
 			return errInvalid
 		}
@@ -346,8 +387,10 @@ func (a *alertEngine) restore(raw json.RawMessage) error {
 	}
 	return nil
 }
-func (a *alertEngine) read(_ context.Context, _ *Runtime, op string, raw json.RawMessage) (any, error) {
-	a.Lock()
+func (a *alertEngine) read(ctx context.Context, _ *Runtime, op string, raw json.RawMessage) (any, error) {
+	if err := queryLock(ctx, a); err != nil {
+		return nil, err
+	}
 	defer a.Unlock()
 	switch op {
 	case "history":
@@ -361,6 +404,7 @@ func (a *alertEngine) read(_ context.Context, _ *Runtime, op string, raw json.Ra
 		for i := len(a.Alerts) - 1; i >= 0; i-- {
 			e := a.Alerts[i]
 			if p.Key == "" || p.Key == e.Key {
+				e.outcome = nil
 				rows = append(rows, e)
 			}
 		}
@@ -436,26 +480,43 @@ func (a *alertEngine) record(r *Runtime, q alertRule, key string, t int64, s *al
 	} else {
 		muted = muted || s.Last > 0 && t >= s.Last && t-s.Last < q.Cooldown
 	}
+	receipt := s.Receipt
+	s.Receipt = nil
 	s.Opened = false
 	msg := fmt.Sprintf("%s · %s", q.Name, label)
 	if q.evidence != "" {
 		msg += " · " + q.evidence
 	}
 	e := alertEntry{EventID: q.eventID, At: t, ID: q.ID, Key: key, Level: q.Level, Kind: kind, Message: msg, Suppressed: muted}
+	target := key
+	if a.cfg.MaskDevices && alertMAC.MatchString(key) {
+		target = "设备已隐藏"
+	}
 	if !muted {
-		if !a.enqueue("", q.Level+" · "+msg+" · "+key) {
+		if !recovery && !q.pulse {
+			receipt = &alertReceipt{}
+		}
+		e.outcome = &alertOutcome{}
+		for _, ch := range a.cfg.Channels {
+			if ch.Enabled {
+				e.outcome.remaining++
+			}
+		}
+		job := alertJob{gen: a.delivery, msg: q.Level + " · " + msg + " · " + target, receipt: receipt, recovery: recovery, outcome: e.outcome}
+		if !a.offer(job) {
 			e.Dropped = true
 			e.Suppressed = true
 		} else if !recovery {
 			s.Last = t
 			s.Opened = !q.pulse
+			s.Receipt = receipt
 		}
 	}
 	if len(a.Alerts) >= 256 {
 		a.Alerts = a.Alerts[1:]
 	}
 	a.Alerts = append(a.Alerts, e)
-	r.Emit("alert."+kind, key, msg, q.Level)
+	r.Emit("alert."+kind, target, msg, q.Level)
 }
 func (a *alertEngine) event(r *Runtime, e Event) {
 	if e.Kind != "device.new" && e.Kind != "wan.ip" {
@@ -470,14 +531,21 @@ func (a *alertEngine) event(r *Runtime, e Event) {
 		}
 		key = e.Key
 	}
-	// IDs are unique only for the current Runtime. Do not deduplicate
-	// against a previous process whose event sequence also started at 1.
+	// Runtime has a single ordered dispatcher, including its overflow FIFO.
 	if e.ID != 0 {
-		if slices.Contains(a.recent[:], e.ID) {
+		if e.ID <= a.lastEvent {
 			return
 		}
-		a.recent[a.cursor] = e.ID
-		a.cursor = (a.cursor + 1) % len(a.recent)
+		a.lastEvent = e.ID
+		if e.ID <= a.eventFloor {
+			for _, q := range a.cfg.Rules {
+				if q.Enabled && q.pulse && q.Conditions[0].Metric == e.Kind {
+					a.Dropped++
+				}
+			}
+			a.publish(r)
+			return
+		}
 	}
 	for _, q := range a.cfg.Rules {
 		if !q.Enabled || !q.pulse || q.Conditions[0].Metric != e.Kind {
@@ -488,7 +556,11 @@ func (a *alertEngine) event(r *Runtime, e Event) {
 		}
 		s := a.States[q.ID]
 		q.eventID = e.ID
+		if e.Kind == "wan.ip" && validNetwork.MatchString(e.Key) {
+			q.evidence = "接口 " + e.Key
+		}
 		a.record(r, q, key, e.At, &s, false)
 		a.States[q.ID] = s
 	}
+	a.publish(r)
 }
