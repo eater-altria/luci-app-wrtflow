@@ -249,3 +249,18 @@
   outline: 2px solid var(--accent-text);
   outline-offset: 2px;
 }
+.wf-diag .wf-diag-diff {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 10rem), 1fr));
+}
+.wf-diag .wf-diag-diff article {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px 12px;
+}
+.wf-diag .wf-diag-diff article > * {
+  margin: 0;
+}
+.wf-diag .wf-diag-diff strong {
+  margin-inline-start: auto;
+}

@@ -190,6 +190,79 @@ test('traffic trend, gaps, paging, services and accessible mobile layout', async
     assert.equal(await page.evaluate(() => savedRevision), 'original')
     assert.equal(await chart.count(), 0)
     assert.match(await page.locator('main').innerText(), /没有共同覆盖/)
+    const live = page.locator('[data-live]')
+    assert.match(await live.innerText(), /所选时段暂无计量数据/)
+    for (const key of ['wan', 'router', 'devices', 'unattributed', 'ipv6'])
+      assert.match(await live.locator('[data-meter="' + key + '"]').innerText(), /未知/)
+    await page.evaluate(async () => {
+      payload.telemetry.wans[0].ipv6 = '2001:db8::1'
+      payload.telemetry.ipv6 = true
+      const m = { seconds: 60, down: 100, up: 300 }
+      payload.meters = {
+        wan: { seconds: 120, down: 2000, up: 3000 },
+        devices: m,
+        router: m,
+        ipv6: m,
+        unattributed: { ...m, down: 0, up: 0 }
+      }
+      payload.difference = { seconds: 60, down: -30, up: 60 }
+      payload.history[0] = { ...payload.history[0], ...payload.difference }
+      payload.commonWAN = m
+      await reloadTraffic()
+    })
+    const rates = live.locator('[data-difference]')
+    assert.deepEqual(await rates.allTextContents().then((rows) => rows.map((s) => s.replace(/\s/g, ''))), [
+      '下载−30B−30.0%',
+      '上传+60B+20.0%',
+      '合计+30B+7.5%'
+    ])
+    assert.match(await live.locator('[data-meter="unattributed"]').innerText(), /0 B/)
+    assert.match(await live.innerText(), /IPv6 地址已观测/)
+    assert.match(await live.locator('[data-meter="ipv6"]').innerText(), /60 秒/)
+    await audit()
+    for (const commonWAN of [
+      undefined,
+      { seconds: 59, down: 100, up: 300 },
+      { seconds: 60, down: 0, up: 0 }
+    ]) {
+      await page.evaluate(async (m) => {
+        payload.commonWAN = m
+        await reloadTraffic()
+      }, commonWAN)
+      assert.equal(await rates.filter({ hasText: '未知' }).count(), 3)
+      assert.match(await rates.first().innerText(), /−30 B/)
+    }
+    await page.evaluate(async () => {
+      payload.commonWAN = { seconds: 60, down: 100000 }
+      await reloadTraffic()
+    })
+    assert.match(await rates.first().innerText(), />−0\.1%/)
+    assert.equal(await rates.filter({ hasText: '未知' }).count(), 2)
+    await page.evaluate(async () => {
+      payload.commonWAN.up = 100000
+      await reloadTraffic()
+    })
+    assert.match(await rates.last().innerText(), /<\+0\.1%/)
+    assert.ok(
+      await live
+        .locator('[data-meter], [data-difference]')
+        .evaluateAll((cards) =>
+          cards.every(
+            (card) => card.scrollWidth <= card.clientWidth && card.scrollHeight <= card.clientHeight
+          )
+        )
+    )
+    await page.evaluate(async () => {
+      payload.commonWAN = { seconds: 60, down: 0, up: 300 }
+      payload.issues = [{ code: 'stale', message: '过期', advice: '等待' }]
+      delete payload.meters.ipv6
+      await reloadTraffic()
+    })
+    assert.match(await rates.first().innerText(), /未知/)
+    assert.match(await rates.last().innerText(), /\+10.0%/)
+    assert.match(await live.innerText(), /IPv6 地址未知/)
+    assert.match(await live.locator('[data-meter="ipv6"]').innerText(), /未知/)
+    await audit()
     await page.evaluate(() => {
       ctx.to = ctx.from + 86400
       Object.assign(payload.services[0], { seconds: 86399, hairpinSeconds: 1 })

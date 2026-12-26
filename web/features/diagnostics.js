@@ -386,7 +386,30 @@ function bindTrend(view, { history }, ctx, state) {
   show(state.page ?? 0)
 }
 
-function report({ telemetry: t, issues, meters, history, difference, hardwareOffload }, ctx) {
+function differences(diff, common, ctx) {
+  if (!diff?.seconds) return '<p>共同覆盖缺失，差异量和差异率未知。</p>'
+  const valid = common?.seconds === diff.seconds
+  const down = valid ? common.down : null
+  const up = valid ? common.up : null
+  const bytes = (n) => Number.isInteger(n) && n >= 0
+  const rate = (value, base) => {
+    if (!bytes(base) || !base) return '未知'
+    const percent = (Math.abs(value) * 100) / base
+    const sign = value < 0 ? '−' : value > 0 ? '+' : ''
+    if (percent > 0 && percent < 0.1) return value < 0 ? '&gt;−0.1%' : '&lt;+0.1%'
+    return sign + percent.toFixed(1) + '%'
+  }
+  const rows = [
+    ['下载', diff.down, down],
+    ['上传', diff.up, up],
+    ['合计', diff.down + diff.up, bytes(down) && bytes(up) ? down + up : null]
+  ]
+  return `<p>共同覆盖 ${coverage(diff.seconds, ctx)}。差异率按共同覆盖的外网流量计算，合计按上下行总字节计算。</p>
+  <div class="wf-diag-grid wf-diag-diff">${rows.map(([label, value, base]) => `<article data-difference><span>${label}</span><strong>${signed(value)}</strong><small>${rate(value, base)}</small></article>`).join('')}</div>
+  ${!bytes(down) || !bytes(up) || !down || !up ? '<small>共同覆盖的外网字节缺失、覆盖时长不一致或分母为零时，对应差异率未知。</small>' : ''}`
+}
+
+function report({ telemetry: t, issues, meters, history, difference, commonWAN, hardwareOffload }, ctx) {
   if (!Array.isArray(issues) || !Array.isArray(history) || history.length > 96 || !meters || !t)
     throw Error()
   const stale = issues.some((i) => i.code === 'stale')
@@ -401,19 +424,32 @@ function report({ telemetry: t, issues, meters, history, difference, hardwareOff
         `<li>${ctx.privacy ? '外网 ' + (i + 1) : esc(w.name) + ' · ' + esc(w.device)}　${stale || !w.known ? '未知' : w.up ? '已连接' : '未连接'}</li>`
     )
     .join('')
+  const hasData = Object.keys(labels).some((k) => meters[k]?.seconds > 0)
+  const address =
+    stale || !t.wans?.length
+      ? '未知'
+      : t.wans.some((w) => w.known && w.up && w.ipv6) || t.ipv6 === true
+        ? '已观测'
+        : t.wans.every((w) => w.known) && t.ipv6 === false
+          ? '未观测到'
+          : '未知'
   const rows = Object.entries(labels)
-    .filter(([k]) => meters[k]?.seconds)
+    .filter(([k]) => meters[k]?.seconds || !['lan', 'ipv4'].includes(k))
     .map(([k, label]) => {
       const m = meters[k]
-      return `<article><strong>${label}</strong><div>↓ ${measured(m.down)}　↑ ${measured(m.up)}</div><small>${coverage(m.seconds, ctx)}</small></article>`
+      const content = m?.seconds
+        ? `<div>↓ ${measured(m.down)}　↑ ${measured(m.up)}</div><small>合计 ${measured(m.down + m.up)} · ${coverage(m.seconds, ctx)}</small>`
+        : `<div>未知</div><small>${k === 'unattributed' ? '无独立计量证据，不能用差异推算。' : '所选时段无覆盖'}</small>`
+      return `<article data-meter="${k}"><strong>${label}</strong>${content}</article>`
     })
     .join('')
   return `<section><h3>当前采集状态</h3><ul>${links || '<li>没有外网状态</li>'}</ul>
+ <p>当前所选外网 IPv6 地址${address}。下方 IPv6 终端覆盖仅反映所选时段的计量。地址和流量都不能代替主动连通性检测。</p>
  <p>内网 ${ctx.privacy ? (t.lans || []).length + ' 个' : (t.lans || []).map(esc).join('、') || '未获取'} · 终端规则${stale ? '未知' : t.rules ? '已加载' : '未就绪'} · 软件卸载配置${setting(t.softwareOffload)} · 硬件卸载配置${setting(hardwareOffload)}。配置开关无法确认实际加速状态。</p>
  ${issues.map((i) => `<div class="wf-diag-note"><strong>${esc(i.message)}</strong><div>${esc(i.advice)}</div></div>`).join('') || '<p>当前未报告采集异常。</p>'}</section>
- <section><h3>流量与覆盖</h3><div class="wf-diag-grid">${rows || '<p>所选时段暂无计量数据。</p>'}</div></section>
+ <section><h3>流量与覆盖</h3>${hasData ? '' : '<p>所选时段暂无计量数据。请调整时间范围或检查采集状态。</p>'}<div class="wf-diag-grid">${rows}</div></section>
  <section><h3>外网差异</h3><p>外网减去终端和路由器自身流量，仅比较共同覆盖时段。零轴上方为正，下方为负。</p>
- ${difference?.seconds ? `<p><strong>↓ ${measured(difference.down)}　↑ ${measured(difference.up)}</strong> · 共同覆盖 ${coverage(difference.seconds, ctx)}</p>` : ''}
+ ${differences(difference, commonWAN, ctx)}
  ${trend(history, ctx)}
  <details data-explain><summary data-keep="explain">为什么会有差异？</summary><p>部分内核的出口计数每包包含额外 14 字节以太网头。封装和代理都会影响差异，不能据此判断未归属流量。</p></details></section>`
 }

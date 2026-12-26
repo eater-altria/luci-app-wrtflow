@@ -220,6 +220,7 @@ func (cfg *trafficSettings) readTraffic(ctx context.Context, r *Runtime, op stri
 	}
 	rows := map[string]*trafficServiceRow{}
 	meters := map[string]trafficMeter{}
+	var commonWAN trafficMeter
 	step := max(sampleSeconds, (q.To-q.From+95)/96)
 	bins := []trafficBucket{}
 	for a := q.From; a < q.To; a += step {
@@ -314,6 +315,8 @@ func (cfg *trafficSettings) readTraffic(ctx context.Context, r *Runtime, op stri
 					b.add(devicePart(v, l, u))
 				}
 			}
+			commonWAN.add(w)
+			commonWAN.Seconds += u - l
 			bin.Down += int64(w.Down) - int64(b.Down)
 			bin.Up += int64(w.Up) - int64(b.Up)
 			bin.Seconds += u - l
@@ -356,5 +359,5 @@ func (cfg *trafficSettings) readTraffic(ctx context.Context, r *Runtime, op stri
 		diff.Up += b.Up
 		diff.Seconds += b.Seconds
 	}
-	return map[string]any{"defaultLAN": cfg.lanName(), "difference": diff, "hardwareOffload": sample.Offload, "meters": meters, "telemetry": t, "issues": issues, "history": bins}, nil
+	return map[string]any{"defaultLAN": cfg.lanName(), "difference": diff, "commonWAN": commonWAN, "hardwareOffload": sample.Offload, "meters": meters, "telemetry": t, "issues": issues, "history": bins}, nil
 }
