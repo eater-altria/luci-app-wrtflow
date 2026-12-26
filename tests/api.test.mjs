@@ -56,6 +56,20 @@ test('configuration revisions belong to one page and cannot move with a stale re
   await api.write('integrations.confirmCleanup', { confirm: 'verified', ref: 'abc' })
   assert.equal(commands.at(-1)[1].revision, 'ver7')
   assert.equal(api.revision('storage'), 'ver5')
+  await api.save('storage', a)
+  assert.equal(commands.at(-1)[1].revision, 'ver1')
+  const oldEditor = await api.config('integrations')
+  const first = api.revision('integrations', oldEditor)
+  await api.config('integrations')
+  oldEditor.mqtt = { cleanup: true }
+  await api.save('integrations', oldEditor)
+  assert.equal(commands.at(-1)[1].revision, first)
+  for (const method of ['quality.speed', 'alerts.test', 'alerts.mute', 'alerts.ack']) {
+    const module = method.split('.')[0]
+    const config = await api.config(module)
+    await api.write(method)
+    assert.equal(commands.at(-1)[1].revision, api.revision(module, config))
+  }
   const next = await connect()
   assert.equal(next.revision('integrations'), undefined)
 })

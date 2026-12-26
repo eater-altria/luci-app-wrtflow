@@ -58,6 +58,17 @@ func TestRevisionBindsMaskedSavesAndConfirmations(t *testing.T) {
 	if read("integrations.summary") != second {
 		t.Fatal("stale request changed version")
 	}
+	move := fmt.Sprintf(`{"module":"integrations","config":{"mqtt":{"enabled":true,"url":"mqtt://private-c.invalid:1883","id":"boxC","cleanup":true}},"revision":%q}`, second)
+	if out := call("config.set", move, true); out.Error != "invalid_arguments" || read("integrations.summary") != second {
+		t.Fatal("cleanup retargeted an unseen broker")
+	}
+	for _, method := range []string{"quality.speed", "alerts.test", "alerts.ack", "alerts.mute"} {
+		for _, args := range []string{`{}`, `{"revision":"stale"}`} {
+			if result := call(method, args, true); result.Error != "config_changed" {
+				t.Errorf("%s: accepted unversioned or stale action: %s", method, result.Error)
+			}
+		}
+	}
 	change := fmt.Sprintf(`{"module":"integrations","config":{"mqtt":{"enabled":true,"url":"********","id":"boxA","cleanup":true}},"revision":%q}`, second)
 	if out := call("config.set", change, true); out.Error != "" {
 		t.Fatal(out.Error)

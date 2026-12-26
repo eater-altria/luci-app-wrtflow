@@ -90,14 +90,17 @@ type Event struct {
 type Operation func(context.Context, *Runtime, string, json.RawMessage) (any, error)
 type Module struct {
 	Validate func(json.RawMessage) (any, error)
-	Apply    func(*Runtime, any)
-	Read     Operation
-	Write    Operation
-	Sample   func(*Runtime, Sample)
-	Event    func(*Runtime, Event)
-	Run      func(context.Context, *Runtime)
-	Snapshot func() any
-	Restore  func(json.RawMessage) error
+	// CheckChange runs only on an explicit update, after resolving masks
+	// and normalizing input, before writing or applying the new settings.
+	CheckChange func(previous json.RawMessage, next any) error
+	Apply       func(*Runtime, any)
+	Read        Operation
+	Write       Operation
+	Sample      func(*Runtime, Sample)
+	Event       func(*Runtime, Event)
+	Run         func(context.Context, *Runtime)
+	Snapshot    func() any
+	Restore     func(json.RawMessage) error
 }
 
 var factories = map[string]func() Module{}

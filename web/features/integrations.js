@@ -260,7 +260,7 @@ export async function mount(root, ctx) {
   ctx.signal.addEventListener('abort', dispose, { once: true })
   function show(c) {
     config = c
-    revision = current()
+    revision = ctx.revision?.('integrations', c)
     verified = false
     lock()
     if (ctx.writable && !ctx.privacy) {
@@ -367,7 +367,7 @@ export async function mount(root, ctx) {
     lock()
     status.textContent = '正在保存设置…'
     try {
-      const next = await ctx.save('integrations', c)
+      const next = await ctx.save('integrations', c, revision)
       if (!ctx.signal.aborted) {
         show(next)
         ctx.toast('集成设置已保存')

@@ -152,10 +152,23 @@ type intService struct {
 	pending     int
 }
 
+func intChange(previous json.RawMessage, next any) error {
+	target := next.(intConfig).MQTT
+	if !target.Cleanup {
+		return nil
+	}
+	var old intConfig
+	if json.Unmarshal(previous, &old) != nil || intScope(old.MQTT) != intScope(target) ||
+		old.MQTT.Username != target.Username || old.MQTT.Password != target.Password {
+		return errInvalid
+	}
+	return nil
+}
+
 func init() {
 	register("integrations", func() Module {
 		s := &intService{wake: make(chan struct{}, 1), outputs: map[string]*intOutput{"webhook": {wake: make(chan struct{}, 1)}, "influxEvents": {wake: make(chan struct{}, 1)}}}
-		return Module{Validate: intValidate, Apply: func(r *Runtime, v any) {
+		return Module{Validate: intValidate, CheckChange: intChange, Apply: func(r *Runtime, v any) {
 			s.Lock()
 			defer s.Unlock()
 			next := v.(intConfig)

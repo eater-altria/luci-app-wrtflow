@@ -64,7 +64,12 @@ export async function connect(signal) {
   }
   const write = async (method, args = {}) => {
     if (!writable) throw new Error('forbidden')
-    if (method === 'integrations.confirmCleanup' || method.startsWith('storage.')) {
+    if (
+      method === 'integrations.confirmCleanup' ||
+      method === 'quality.speed' ||
+      method.startsWith('alerts.') ||
+      method.startsWith('storage.')
+    ) {
       const version = revision(method.split('.')[0])
       if (version && !Object.hasOwn(args, 'revision')) args = { ...args, revision: version }
     }
@@ -76,7 +81,7 @@ export async function connect(signal) {
     write,
     revision,
     config: (module) => editor(module, read('config.get', { module })),
-    save: (module, config, expected = revision(module)) =>
+    save: (module, config, expected = revision(module, config) ?? revision(module)) =>
       editor(module, write('config.set', { module, config, revision: expected }))
   }
 }

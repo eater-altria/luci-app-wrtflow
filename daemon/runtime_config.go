@@ -375,6 +375,11 @@ func (c *settings) handleContext(ctx context.Context, write bool, args json.RawM
 		if err != nil {
 			return nil, err
 		}
+		if m.CheckChange != nil {
+			if err = m.CheckChange(current, value); err != nil {
+				return nil, err
+			}
+		}
 		buf, err := json.Marshal(value)
 		if err != nil || len(buf) > maxConfig {
 			return nil, errInvalid

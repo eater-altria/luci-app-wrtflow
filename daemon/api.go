@@ -166,12 +166,14 @@ func (g *gateway) call(ctx context.Context, q apiRequest, write bool) (any, erro
 			return nil, err
 		}
 	}
-	if write && (name == "storage" || q.Method == "integrations.confirmCleanup") {
+	needsVersion := q.Method == "integrations.confirmCleanup" || q.Method == "quality.speed" ||
+		q.Method == "alerts.test" || q.Method == "alerts.ack" || q.Method == "alerts.mute"
+	if write && (name == "storage" || needsVersion) {
 		var a map[string]json.RawMessage
 		if json.Unmarshal(q.Args, &a) != nil || g.config == nil {
 			return nil, errInvalid
 		}
-		if _, ok := a["revision"]; ok || name == "integrations" {
+		if _, ok := a["revision"]; ok || needsVersion {
 			_, current, err := g.config.record(ctx, name)
 			if err != nil {
 				return nil, err
