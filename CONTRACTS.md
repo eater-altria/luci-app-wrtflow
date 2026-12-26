@@ -89,3 +89,9 @@ LuCI 经 ubus 回退读取时，保留 request 输入和 response 字符串。�
 ### 主图的事件与时间
 
 `history.dashboard.events` 可选，元素与 `events.list` 一致，从最近 256 条中保留落在实际查询区间 `[from,to)` 的记录，排除未来时间。原始物理列接口 `history.query` 不附带事件。总览的最近事件列表继续使用 `system.summary.events` 最多 32 条。设备和接口页可以随主图取得同一时段标记，避免额外聚合查询。隐私模式隐藏标记，导出流量时不带事件详情。
+
+### r1 兼容状态与扩展证据
+
+原始 `devices.state.gz`、`quality.state.gz` 保持 r1 可解码的字段集合。独立的私有 `devices-extra.state.gz` 和 `quality-extra.state.gz` 只记录扩展证据，按原始状态 JSON 的 SHA-256 绑定主文件。额外证据缺失、损坏或与主文件不符时不得覆盖主档案。扩展记录失效时，原有档案、基础观测、已累计时长与历史记录仍可用。降级前先制作完整私有备份，停用旧版无法识别的探测类型和规则。
+
+存储层接收 `splitDeviceState(in map[string]deviceRecord) (base map[string]deviceRecord, evidence any)` 与 `splitQualityState(in qualityHistory) (base qualityHistory, evidence any)`。无扩展证据时返回 `nil`。恢复入口 `joinDeviceState(base, evidence json.RawMessage) (json.RawMessage, error)` 和 `joinQualityState(base, evidence json.RawMessage) (json.RawMessage, error)` 只补回新字段，补完后仍执行各模块的完整校验。主档及扩展各自的 JSON 上限为 1 MiB。
