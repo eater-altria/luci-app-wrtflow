@@ -1,0 +1,124 @@
+.wf-diag,
+.wf-diag [data-live] {
+  display: grid;
+  gap: var(--gap);
+  min-width: 0;
+  overflow-wrap: anywhere;
+  grid-template-columns: minmax(0, 1fr);
+}
+.wf-diag section {
+  background: var(--bg-cell);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--cell-shadow);
+  padding: var(--pad);
+}
+.wf-diag :is(h2, h3, p, ul) {
+  margin: 0;
+}
+.wf-diag :is(p, small, output) {
+  color: var(--muted);
+  display: block;
+  line-height: 1.55;
+}
+.wf-diag :is(section, article) > * + *,
+.wf-diag output:not(:empty) {
+  margin-top: 12px;
+}
+.wf-diag :is(button, summary, input, select, textarea) {
+  font: inherit;
+  color: var(--ink);
+  min-width: 44px;
+  min-height: 44px;
+}
+.wf-diag :is(input:not([type="checkbox"]), select, textarea) {
+  display: block;
+  width: 100%;
+  max-width: 100%;
+  margin-top: 5px;
+  padding: 9px;
+  background: var(--surface);
+  border: 1px solid var(--separator);
+  border-radius: var(--radius-sm);
+}
+.wf-diag button {
+  padding: 10px 14px;
+  border-radius: var(--radius-sm);
+  background: var(--chip);
+  color: var(--accent-text);
+  cursor: pointer;
+}
+.wf-diag button[type="submit"] {
+  background: var(--accent-fill);
+  color: white;
+}
+.wf-diag summary {
+  cursor: pointer;
+  padding-block: 10px;
+  font-weight: 600;
+}
+.wf-diag fieldset {
+  min-width: 0;
+  border: none;
+  padding: 0;
+  margin: 0;
+}
+.wf-diag fieldset > * {
+  margin-top: 12px;
+}
+.wf-diag label {
+  display: block;
+}
+.wf-diag .wf-diag-check {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.wf-diag input[type="checkbox"] {
+  margin: 0;
+  accent-color: var(--accent);
+}
+.wf-diag-grid {
+  display: grid;
+  gap: 12px;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 13rem), 1fr));
+  font-variant-numeric: tabular-nums;
+}
+.wf-diag-grid > * {
+  background: var(--surface);
+  padding: 14px;
+  border-radius: var(--radius-md);
+}
+.wf-diag-note {
+  color: var(--warning);
+  background: var(--warning-bg);
+  border-radius: var(--radius-md);
+  padding: 12px;
+}
+.wf-diag-list {
+  max-height: 28rem;
+  overflow: auto;
+  font-variant-numeric: tabular-nums;
+}
+.wf-diag-list article {
+  padding-block: 14px;
+  border-bottom: 1px solid var(--line);
+}
+.wf-diag-bar {
+  position: relative;
+  height: 6px;
+  margin-top: 4px;
+  background: var(--track);
+  border-radius: 6px;
+}
+.wf-diag-bar i {
+  position: absolute;
+  left: 50%;
+  height: 100%;
+  border-radius: 6px;
+  background: var(--download);
+}
+.wf-diag-bar[data-sign="minus"] i {
+  right: 50%;
+  left: auto;
+  background: var(--upload);
+}

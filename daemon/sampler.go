@@ -1,19 +1,24 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 	"unicode"
 )
 
 type Link struct {
 	Index  string
+	IfLink string
+	Lower  []string
 	RX, TX uint64
 	Role   string
 	Up     bool
@@ -45,7 +50,7 @@ func parseLinks(buf string) map[string]Link {
 	return links
 }
 
-func readLinks(lan, wan Network) (map[string]Link, error) {
+func readLinks(lans, wans []Network) (map[string]Link, error) {
 	data, err := os.ReadFile("/proc/net/dev")
 	if err != nil {
 		return nil, err
@@ -57,18 +62,35 @@ func readLinks(lan, wan Network) (map[string]Link, error) {
 	for name, b := range links {
 		dir := "/sys/class/net/" + name
 		b.Index = contents(dir + "/ifindex")
+		b.IfLink = contents(dir + "/iflink")
+		entries, _ := os.ReadDir(dir)
+		for _, entry := range entries {
+			if name, ok := strings.CutPrefix(entry.Name(), "lower_"); ok && validInterface.MatchString(name) {
+				b.Lower = append(b.Lower, name)
+			}
+		}
+		ports, _ := os.ReadDir(dir + "/brif")
+		for _, entry := range ports {
+			if validInterface.MatchString(entry.Name()) {
+				b.Lower = append(b.Lower, entry.Name())
+			}
+		}
 		state := contents(dir + "/operstate")
 		b.Up = (state == "up" || state == "unknown") && contents(dir+"/carrier") != "0"
 		b.Role = "other"
-		if name == wan.L3 || name == wan.Device {
-			b.Role = "wan"
+		for _, wan := range wans {
+			if name == wan.L3 || name == wan.Device {
+				b.Role = "wan"
+			}
 		}
-		if name == lan.L3 || name == lan.Device {
-			b.Role = "lan"
-		}
-		if validInterface.MatchString(lan.L3) {
-			if _, err := os.Stat(filepath.Join("/sys/class/net", lan.L3, "brif", name)); err == nil {
+		for _, lan := range lans {
+			if name == lan.L3 || name == lan.Device {
 				b.Role = "lan"
+			}
+			if validInterface.MatchString(lan.L3) {
+				if _, err := os.Stat(filepath.Join("/sys/class/net", lan.L3, "brif", name)); err == nil {
+					b.Role = "lan"
+				}
 			}
 		}
 		links[name] = b
@@ -77,14 +99,15 @@ func readLinks(lan, wan Network) (map[string]Link, error) {
 }
 
 func linkDelta(old, cur Link) (Bytes, bool) {
-	if old.Index == "" || old.Index != cur.Index || old.Role != cur.Role {
+	if old.Index == "" || old.Index != cur.Index || old.Role != cur.Role || old.Up != cur.Up {
 		return Bytes{}, false
 	}
 	rx, tx := counterDiff(cur.RX, old.RX), counterDiff(cur.TX, old.TX)
+	ok := cur.RX >= old.RX && cur.TX >= old.TX
 	if cur.Role == "lan" {
-		return Bytes{tx, rx}, true
+		return Bytes{tx, rx}, ok
 	}
-	return Bytes{rx, tx}, true
+	return Bytes{rx, tx}, ok
 }
 
 func cleanName(s string) string {
@@ -105,7 +128,7 @@ func cleanName(s string) string {
 
 type Host struct{ Name, IP string }
 
-func deviceHints() map[string]Host {
+func deviceHints(ctx context.Context) map[string]Host {
 	m := map[string]Host{}
 	for _, line := range strings.Split(contents("/tmp/dhcp.leases"), "\n") {
 		fields := strings.Fields(line)
@@ -116,7 +139,7 @@ func deviceHints() map[string]Host {
 		m[key] = Host{cleanName(fields[3]), fields[2]}
 	}
 	// Static leases take precedence over client-provided labels.
-	data, err := command("", "ubus", "call", "uci", "get", `{"config":"dhcp","type":"host"}`)
+	data, err := trafficCommand(ctx, "", "ubus", "call", "uci", "get", `{"config":"dhcp","type":"host"}`)
 	var doc struct {
 		Values map[string]struct {
 			Name, IP string
@@ -153,18 +176,27 @@ func deviceHints() map[string]Host {
 }
 
 type Sampler struct {
-	lanName, wanName             string
-	lan, wan                     Network
-	links                        map[string]Link
-	meter                        Meter
-	relays                       relayConfig
-	hints                        map[string]Host
-	nextNetwork, nextHints, prev int64
-	offload                      bool
-	wasWAN                       string
+	runtime                            *Runtime
+	readDevices                        func([]Network, []Network) (map[string]Link, error)
+	lanName, wanName                   string
+	links                              map[string]Link
+	meter                              Meter
+	relays                             relayConfig
+	hints                              map[string]Host
+	prev                               int64
+	settings                           *trafficSettings
+	config                             *trafficConfig
+	nextNetwork, nextHints             time.Time
+	networks                           map[string]Network
+	auto                               []serviceSpec
+	ignored                            int
+	offload, software, unknownDefaults bool
+	lastWAN                            string
+	linksAt                            time.Time
 }
 
 type Observation struct {
+	Telemetry Telemetry
 	Frame
 	Entities              map[string]Entity
 	LAN, WAN, DeviceError string
@@ -173,68 +205,399 @@ type Observation struct {
 	Offload               bool
 }
 
-// Sample outside the database lock. Reading nft or netifd must not block the UI.
-func (s *Sampler) observe(now int64) (Observation, error) {
-	if now >= s.nextNetwork || s.nextNetwork-now > 30 {
-		s.nextNetwork = now + 30
-		lan, err := network(s.lanName)
+func (o *Observation) issue(code, msg, advice string) {
+	for _, v := range o.Telemetry.Issues {
+		if v.Code == code {
+			return
+		}
+	}
+	o.Telemetry.Partial = true
+	o.Telemetry.Issues = append(o.Telemetry.Issues, Issue{"warning", code, msg, advice})
+}
+
+func (s *Sampler) refresh(ctx context.Context, c trafficConfig, now time.Time) {
+	s.nextNetwork = now.Add(30 * time.Second)
+	var doc struct {
+		Interfaces []Network `json:"interface"`
+	}
+	data, err := trafficCommand(ctx, "", "ubus", "call", "network.interface", "dump")
+	s.networks = map[string]Network{}
+	if err == nil && json.Unmarshal(data, &doc) == nil {
+		for _, n := range doc.Interfaces {
+			if validNetwork.MatchString(n.Name) {
+				s.networks[n.Name] = n
+			}
+		}
+	}
+	s.auto = nil
+	s.ignored = 0
+	if c.Auto {
+		data, err = trafficCommand(ctx, "", "ubus", "call", "uci", "get", `{"config":"firewall","type":"redirect"}`)
 		if err == nil {
-			s.lan = lan
-		} else {
-			s.nextNetwork = now + sampleSeconds
+			s.auto, s.ignored, err = discoverServices(data)
 		}
-		wan, err := network(s.wanName)
-		if err == nil {
-			s.wan = wan
-		} else {
-			s.nextNetwork = now + sampleSeconds
-		}
-		if !s.lan.Up || !s.wan.Up {
-			s.nextNetwork = now + sampleSeconds
+		if err != nil {
+			s.ignored = -1
 		}
 	}
-	if now >= s.nextHints || s.nextHints-now > 60 {
-		s.hints = deviceHints()
-		flag, err := command("", "uci", "-q", "get", "firewall.@defaults[0].flow_offloading_hw")
-		s.offload = err == nil && strings.TrimSpace(string(flag)) == "1"
-		s.nextHints = now + 60
+	if !now.Before(s.nextHints) {
+		s.hints = deviceHints(ctx)
+		s.nextHints = now.Add(time.Minute)
+		flags, e := trafficCommand(ctx, "", "uci", "-q", "show", "firewall.@defaults[0]")
+		s.unknownDefaults = e != nil
+		s.offload = strings.Contains(string(flags), ".flow_offloading_hw='1'")
+		s.software = strings.Contains(string(flags), ".flow_offloading='1'")
 	}
-	links, err := readLinks(s.lan, s.wan)
-	if err != nil {
-		return Observation{}, err
+}
+
+func (s *Sampler) selectNetworks(o *Observation, c trafficConfig) (lans, wans []Network) {
+	if len(c.LANs) == 0 {
+		c.LANs = []string{s.lanName}
 	}
-	o := Observation{Frame: Frame{Start: s.prev, End: now}, Entities: map[string]Entity{}, LAN: s.lan.L3, WAN: s.wan.L3, Offload: s.offload}
-	for name, link := range links {
-		key := "i:" + name
-		o.Entities[key] = Entity{Key: key, Role: link.Role, Name: name, Seen: now, Present: link.Up}
-		delta, ok := linkDelta(s.links[name], link)
+	if len(c.WANs) == 0 {
+		c.WANs = []string{s.wanName}
+	}
+	first := func(addrs []Address) string {
+		for _, a := range addrs {
+			if ip, err := netip.ParseAddr(a.Address); err == nil && ip.IsGlobalUnicast() {
+				return ip.String()
+			}
+		}
+		return ""
+	}
+	for _, name := range c.WANs {
+		n, known := s.networks[name]
+
+		state := WANState{Name: name, Known: known, Up: n.Up, IPv4: first(n.IPv4), IPv6: first(n.IPv6), Uptime: n.Uptime}
+		if validNetwork.MatchString(n.Protocol) {
+			state.Protocol = n.Protocol
+		}
+		if validInterface.MatchString(n.L3) {
+			state.Device = n.L3
+		}
+		o.Telemetry.WANs = append(o.Telemetry.WANs, state)
+		if !known || !n.Up || state.Device == "" {
+			o.issue("wan_down", "部分外网接口不可用", "检查逻辑网络名称、拨号及 netifd 状态。")
+			continue
+		}
+		if state.IPv6 != "" {
+			o.Telemetry.IPv6 = true
+		}
+		wans = append(wans, n)
+	}
+	for _, name := range c.LANs {
+		n := s.networks[name]
+
+		if !n.Up || !validInterface.MatchString(n.L3) {
+			if slices.Contains(c.Exclude, n.L3) || slices.Contains(c.Exclude, n.Device) {
+				continue
+			}
+			o.issue("lan_down", "部分内网接口不可用", "检查 VLAN、访客网络和网桥状态。")
+			continue
+		}
+		n.Prefixes = slices.Clone(n.Prefixes)
+		for _, p := range c.Local[name] {
+			cidr, err := netip.ParsePrefix(p)
+			if err == nil {
+				n.Prefixes = append(n.Prefixes, Address{cidr.Addr().String(), cidr.Bits()})
+			}
+		}
+		if len(n.prefixes()) == 0 && !slices.Contains(c.Exclude, n.L3) && !slices.Contains(c.Exclude, n.Device) {
+			o.issue("no_prefix", "内网缺少单播前缀", "核对地址分配或添加自定义本地网段。")
+		}
+		lans = append(lans, n)
+		o.Telemetry.LANs = append(o.Telemetry.LANs, name)
+	}
+	if len(wans) == 0 {
+		o.issue("no_wan", "外网无有效计量接口", "检查网络选择和排除项。")
+	}
+	if len(lans) == 0 {
+		o.issue("no_lan", "内网无有效计量接口", "检查网络选择和排除项。")
+	}
+	return
+}
+
+func (s *Sampler) interfaces(o *Observation, lans, wans []Network, links map[string]Link) (wan, lan []string, epoch string) {
+	for i, state := range o.Telemetry.WANs {
+		l := links[state.Device]
+		state.Index = l.Index
+		if state.Up && (!l.Up || l.Index == "") {
+			state.Up = false
+			o.issue("link_down", "外网链路状态不完整", "核对实际设备和载波状态。")
+		}
+		o.Telemetry.WANs[i] = state
+	}
+	lower := wanAncestors(wans, links)
+	now := time.Now()
+	elapsed := now.Sub(s.linksAt)
+	s.linksAt = now
+	for _, n := range wans {
+		if lower[n.L3] {
+			o.issue("wan_overlap", "外网同时包含上层与底层设备，已排除底层", "请核对 VLAN、网桥和拨号层级，缺少拓扑时按 VLAN 名推断。")
+			continue
+		}
+		if slices.Contains(wan, n.L3) {
+			continue
+		}
+		l := links[n.L3]
+		if l.Role != "wan" || !l.Up || l.Index == "" {
+			o.issue("wan_conflict", "外网接口缺失或与内网冲突", "检查三层设备及网桥成员关系。")
+			continue
+		}
+		wan = append(wan, n.L3)
+	}
+	for _, n := range lans {
+		if slices.Contains(lan, n.L3) {
+			continue
+		}
+		l := links[n.L3]
+		if !l.Up || l.Index == "" {
+			o.issue("lan_link", "内网链路不可用", "检查实际设备及 ifindex。")
+			continue
+		}
+		lan = append(lan, n.L3)
+		epoch += n.L3 + "#" + l.Index + ";"
+	}
+	if len(wan) > 0 {
+		o.WAN = wan[0]
+	}
+	if len(lan) > 0 {
+		o.LAN = lan[0]
+	}
+	var total Bytes
+	valid := len(wan) > 0
+	signature := ""
+	for _, n := range wan {
+		signature += n + "#" + links[n].Index + ";"
+	}
+	for name, l := range links {
+		old := s.links[name]
+		var limit counterLimit
+		if s.config != nil {
+			limit = s.config.Counters[name]
+		}
+		delta, ok := measuredLink(old, l, limit, elapsed)
+		if old.Index != "" && !ok {
+			o.issue("counter_reset", "接口重建、计数器重置或增量超限", "受影响接口本段留空，下一轮重新计算。")
+			ok = false
+		}
+		if slices.Contains(wan, name) {
+			valid = valid && ok
+			total.add(delta)
+		}
 		if !ok {
 			continue
 		}
+		key := "i:" + name
+		o.Entities[key] = Entity{Key: key, Role: l.Role, Name: name, Seen: o.End, Present: l.Up}
 		o.Values = append(o.Values, Value{key, delta})
-		if name == o.WAN && s.wasWAN == o.WAN && s.wan.Up {
-			o.Values = append(o.Values, Value{"wan", delta})
+	}
+	if valid && signature == s.lastWAN {
+		o.Values = append(o.Values, Value{"wan", total})
+	}
+	s.lastWAN = signature
+	s.links = links
+	return
+}
+
+// Sample outside the database lock. Reading nft or netifd must not block the UI.
+func (s *Sampler) observe(now int64) (Observation, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	return s.observeContext(ctx, now)
+}
+
+func (s *Sampler) observeContext(ctx context.Context, now int64) (out Observation, failure error) {
+	s.meter.edge.ctx = ctx
+	s.meter.inet.ctx = ctx
+	defer func() {
+		s.meter.edge.ctx = nil
+		s.meter.inet.ctx = nil
+		if ctx.Err() != nil {
+			failure = ctx.Err()
+			out.issue("sample_timeout", "本轮采样超过时间预算", "检查 ubus 和 nft 响应时间。")
+		}
+		if failure != nil {
+			out.issue("sample_failed", "本轮采样失败，历史保留缺口", "检查接口、采集服务和系统负载。")
+			out.Frame = Frame{Start: out.Start, End: now}
+			out.Entities = map[string]Entity{}
+			out.DeviceError = "unavailable"
+			s.prev = now
+			s.links = nil
+			s.lastWAN = ""
+			s.meter.prev = nil
+			s.meter.counters = nil
+			s.nextNetwork = time.Time{}
+		}
+		if s.runtime != nil {
+			signals := map[string]float64{"partial": 0, "failed": 0}
+			if out.Telemetry.Partial {
+				signals["partial"] = 1
+			}
+			if failure != nil {
+				signals["failed"] = 1
+			}
+			s.runtime.SetSignals("traffic", signals)
+		}
+	}()
+	if err := ctx.Err(); err != nil {
+		return Observation{Frame: Frame{Start: s.prev, End: now}}, err
+	}
+
+	var cfg *trafficConfig
+	if s.settings != nil {
+		cfg = s.settings.current.Load()
+	}
+	c := trafficConfig{}
+	if cfg != nil {
+		c = *cfg
+	}
+	clock := time.Now()
+	if cfg != s.config || !clock.Before(s.nextNetwork) {
+		s.refresh(ctx, c, clock)
+		s.config = cfg
+	}
+	o := Observation{Frame: Frame{Start: s.prev, End: now}, Entities: map[string]Entity{}, Offload: s.offload}
+	o.Telemetry.SoftwareOffload = s.software
+	if s.unknownDefaults {
+		o.issue("offload_unknown", "无法确认卸载状态", "检查防火墙默认配置读取权限。")
+	}
+	if s.software || s.offload {
+		o.issue("offload", "流量卸载可能使转发计量偏低", "检查软硬件卸载及厂商加速路径，比较独立接口计数。")
+	}
+	lans, wans := s.selectNetworks(&o, c)
+	if err := ctx.Err(); err != nil {
+		return o, err
+	}
+	read := s.readDevices
+	if read == nil {
+		read = readLinks
+	}
+	links, err := read(lans, wans)
+	if err != nil {
+		return o, err
+	}
+
+	wan, lan, epoch := s.interfaces(&o, lans, wans, links)
+	if len(wan) == 0 || len(lan) == 0 || o.Telemetry.Partial && !s.offload && !s.software {
+		s.nextNetwork = clock.Add(5 * time.Second)
+	}
+	s.prev = now
+	excluded := func(n Network) bool { return slices.Contains(c.Exclude, n.L3) || slices.Contains(c.Exclude, n.Device) }
+	var selected []Network
+	var selectedLAN []string
+	for _, n := range lans {
+		if !excluded(n) {
+			selected = append(selected, n)
+			if slices.Contains(lan, n.L3) && !slices.Contains(selectedLAN, n.L3) {
+				selectedLAN = append(selectedLAN, n.L3)
+			}
 		}
 	}
-	if _, ok := links[o.WAN]; !ok {
-		s.nextNetwork = now + sampleSeconds
+	lan = selectedLAN
+	active := []Network{}
+	for _, n := range selected {
+		if slices.Contains(lan, n.L3) {
+			active = append(active, n)
+		}
 	}
-	s.wasWAN = o.WAN
-	s.prev = now
-	s.links = links
-	relays, ignored := s.relays.resolve(s.lan)
-	o.IgnoredRelays = ignored
-	deltas, fresh, status := s.meter.sample(s.lan, now, relays)
-	if status != "unavailable" && status != "lan" {
+	lans = active
+	complete := len(lans) == len(selected)
+	for _, issue := range o.Telemetry.Issues {
+		if issue.Code == "lan_down" || issue.Code == "no_prefix" {
+			complete = false
+		}
+	}
+	if !complete {
+		o.issue("lan_partial", "所选内网未全部就绪，本段终端覆盖留空", "检查缺失网络的接口、载波和地址分配。")
+	}
+	var relays []relayMatch
+	o.IgnoredRelays = s.relays.ignored
+	for _, r := range s.relays.entries {
+		found := false
+		for _, l := range lans {
+			if gw := l.gatewayFor(r.addr.Addr()); gw.IsValid() {
+				relays = append(relays, relayMatch{r, gw})
+				found = true
+				break
+			}
+		}
+		if !found {
+			o.IgnoredRelays++
+		}
+	}
+	deltas, fresh, status := s.meter.sample(lans, epoch, c.CIDRs, relays)
+	o.DeviceError = status
+	if !complete && status == "" {
+		o.DeviceError = "lan"
+	}
+	o.Telemetry.Rules = status == "" || status == "starting" || status == "capacity"
+	if o.Telemetry.Rules {
 		for _, m := range relays {
 			o.Relays = append(o.Relays, strings.ToUpper(m.proto)+" "+m.addr.String())
 		}
 	}
-	o.DeviceError = status
-	o.Clients = deltas != nil
-	if deltas != nil {
-		o.clients(deltas, fresh, s.hints)
+	if len(relays) > 0 {
+		o.issue("relay", "旧代理计量可能包含路由器主动访问", "代理重连无法还原公网来源，请与 DNAT 统计分开查看。")
 	}
+	if o.IgnoredRelays > 0 {
+		o.issue("relay_skipped", "部分旧代理规则未生效", "检查后端地址和网关前缀。")
+	}
+	if status == "cleanup" {
+		o.issue("edge_cleanup", "旧终端计量表暂未清理", "检查 nft 权限，采集器将有限重试。")
+	} else if status == "reset" {
+		o.issue("edge_reset", "终端计数器回退或增量超限，本段已留空", "检查集合重建与规则刷新。")
+	} else if status == "capacity" {
+		o.issue("capacity", "终端集合已满，当前覆盖中断", "检查临时地址数量，缩小计量范围或等待空闲地址过期。")
+	} else if status != "" {
+		o.issue("edge_"+status, "终端计量尚无覆盖", "检查内网前缀、nft netdev 支持及表归属，等待基线建立。")
+	}
+	if deltas != nil && complete {
+		o.Clients = true
+		o.clients(deltas, fresh, s.hints)
+		totals := map[string]Bytes{}
+		for _, l := range lans {
+			for _, p := range l.prefixes() {
+				key := "ipv4"
+				if p.Addr().Is6() {
+					key = "ipv6"
+				}
+				totals[key] = Bytes{}
+			}
+		}
+		for k, b := range deltas {
+			key := "ipv4"
+			if strings.Contains(k.IP, ":") {
+				key = "ipv6"
+			}
+			v := totals[key]
+			v.add(b)
+			totals[key] = v
+		}
+		for k, b := range totals {
+			o.dimension(k, strings.ToUpper(k), "family", "", b)
+		}
+	}
+	services, skipped := selectedServices(c, s.auto, lans)
+	if s.ignored < 0 {
+		o.issue("uci", "自动转发发现失败", "检查 UCI firewall 读取权限，手动配置仍然有效。")
+	} else if skipped+s.ignored > 0 {
+		o.issue("service_skipped", "部分服务未纳入计量", "检查本地地址、端口范围、协议、排除项和 32 项上限。")
+	}
+	var local []Network
+	if c.LAN && complete {
+		local = lans
+	}
+	var serviceWAN []string
+	for _, dev := range wan {
+		for _, n := range wans {
+			if n.L3 == dev && !excluded(n) {
+				serviceWAN = append(serviceWAN, dev)
+				break
+			}
+		}
+	}
+	s.meter.forward(&o, wan, lan, epoch+s.lastWAN, services, local, c.CIDRs, serviceWAN)
 	return o, nil
 }
 
@@ -272,9 +635,15 @@ func (o *Observation) clients(deltas map[Pair]Bytes, fresh map[Pair]int64, hints
 	}
 }
 
-func (h *History) record(o Observation) bool {
-	if o.End < h.last() {
-		return false
+func (h *History) record(o Observation) bool { _, ok := h.recordTraffic(o); return ok }
+
+// recordTraffic returns the admitted observation for Runtime without modifying
+// the sampler's slices. An incomplete device set has no aggregate coverage.
+func (h *History) recordTraffic(o Observation) (Observation, bool) {
+	o.Telemetry.Issues = slices.Clone(o.Telemetry.Issues)
+	if o.Start < h.last() || o.Start >= o.End || o.End-o.Start > sampleSeconds*3 {
+		o.issue("frame_gap", "采样区间异常，本段已留空", "检查系统时间与采样延迟。")
+		return o, false
 	}
 	for k, e := range h.entities {
 		if e.Role == "device" {
@@ -288,7 +657,8 @@ func (h *History) record(o Observation) bool {
 			h.entities[k] = e
 		}
 	}
-	values := o.Values[:0]
+	values := make([]Value, 0, len(o.Values))
+	refused := false
 	for _, v := range o.Values {
 		if v.Key == "wan" {
 			values = append(values, v)
@@ -298,12 +668,16 @@ func (h *History) record(o Observation) bool {
 		prev, known := h.entities[v.Key]
 		if !known && len(h.entities) >= maxEntities {
 			h.limited = true
+			refused = true
+			if strings.HasPrefix(v.Key, "d:") || v.Key == "ipv4" || v.Key == "ipv6" {
+				o.Clients = false
+			}
 			continue
 		}
-		if e.IP == "" {
+		if e.IP == "" && o.End-prev.Seen <= 300 {
 			e.IP = prev.IP
 		}
-		if e.IPv6 == "" {
+		if e.IPv6 == "" && o.End-prev.Seen <= 300 {
 			e.IPv6 = prev.IPv6
 		}
 		if e.Name == "" {
@@ -312,6 +686,12 @@ func (h *History) record(o Observation) bool {
 		h.entities[v.Key] = e
 		values = append(values, v)
 	}
+	if refused {
+		o.issue("entity_limit", "历史实体已达上限，部分统计缺失", "检查终端数量及保留策略。")
+	}
+	if !o.Clients {
+		values = slices.DeleteFunc(values, func(v Value) bool { return strings.HasPrefix(v.Key, "d:") || v.Key == "ipv4" || v.Key == "ipv6" })
+	}
 	o.Values = values
-	return h.add(o.Frame)
+	return o, h.add(o.Frame)
 }

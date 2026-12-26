@@ -1,0 +1,299 @@
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"net/netip"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// Redirects are hints only. A forward hook still has to see actual DNAT.
+func discoverServices(data []byte) ([]serviceSpec, int, error) {
+	var doc struct {
+		Values map[string]struct {
+			Name, Target, Enabled string
+			IP                    string `json:"dest_ip"`
+			Port                  string `json:"dest_port"`
+			External              string `json:"src_dport"`
+			Proto                 any
+		}
+	}
+	if json.Unmarshal(data, &doc) != nil || doc.Values == nil {
+		return nil, 0, errInvalid
+	}
+	keys := make([]string, 0, len(doc.Values))
+	for k := range doc.Values {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	var out []serviceSpec
+	skipped := 0
+	for _, k := range keys {
+		v := doc.Values[k]
+		if v.Enabled == "0" || v.Enabled == "false" || v.Enabled == "off" || v.Target != "" && !strings.EqualFold(v.Target, "DNAT") {
+			continue
+		}
+		var protocols []string
+		switch p := v.Proto.(type) {
+		case nil:
+			protocols = []string{"tcp", "udp"}
+		case string:
+			protocols = strings.Fields(p)
+		case []any:
+			for _, a := range p {
+				if name, ok := a.(string); ok {
+					protocols = append(protocols, name)
+				}
+			}
+		}
+		if len(protocols) == 0 {
+			skipped++
+			continue
+		}
+		if v.Port == "" {
+			v.Port = v.External
+		}
+		port, _ := strconv.Atoi(v.Port)
+		external, _ := strconv.Atoi(v.External)
+		ip, _ := netip.ParseAddr(v.IP)
+		for _, proto := range protocols {
+			name := cleanName(v.Name)
+			if name == "" {
+				name = fmt.Sprintf("%s %d", strings.ToUpper(proto), external)
+			}
+			s := serviceSpec{name, ip.String(), proto, port, external}
+			if !s.valid() || len(out) >= 64 {
+				skipped++
+				continue
+			}
+			out = append(out, s)
+		}
+	}
+	return out, skipped, nil
+}
+func selectedServices(c trafficConfig, auto []serviceSpec, lans []Network) ([]serviceSpec, int) {
+	list := append([]serviceSpec{}, c.Services...)
+	if c.Auto {
+		list = append(list, auto...)
+	}
+	seen := map[string]bool{}
+	var out []serviceSpec
+	skipped := 0
+	for _, s := range list {
+		if seen[s.key()] {
+			continue
+		}
+		seen[s.key()] = true
+		ip, err := netip.ParseAddr(s.IP)
+		local, own := false, false
+		for _, lan := range lans {
+			for _, p := range lan.prefixes() {
+				if p.Contains(ip) && (ip.Is6() || p.Bits() >= 31 || ip != p.Addr() && p.Contains(ip.Next())) {
+					local = true
+				}
+			}
+			for _, a := range append(append([]Address{}, lan.IPv4...), lan.IPv6...) {
+				if addr, _ := netip.ParseAddr(a.Address); addr == ip {
+					own = true
+				}
+			}
+		}
+		for _, str := range c.CIDRs {
+			p, _ := netip.ParsePrefix(str)
+			if p.Contains(ip) {
+				local = false
+			}
+		}
+		if err != nil || !s.valid() || !local || own || len(out) >= 32 {
+			skipped++
+			continue
+		}
+		out = append(out, s)
+	}
+	return out, skipped
+}
+
+type counterTarget struct{ key, name, role, ip string }
+
+func inetRules(wans, lans []string, services []serviceSpec, local []Network, exclude []string, serviceWAN ...[]string) (string, []counterTarget) {
+	names := func(devs []string) string {
+		var q []string
+		for _, n := range devs {
+			if !validInterface.MatchString(n) {
+				return ""
+			}
+			q = append(q, strconv.Quote(n))
+		}
+		if len(q) == 0 {
+			return ""
+		}
+		return "{ " + strings.Join(q, ", ") + " }"
+	}
+	wan, lan := names(wans), names(lans)
+	var targets []counterTarget
+	var defs, rules strings.Builder
+	add := func(t counterTarget) int {
+		i := len(targets)
+		targets = append(targets, t)
+		fmt.Fprintf(&defs, "counter d%d { packets 0 bytes 0 }\ncounter u%d { packets 0 bytes 0 }\n", i, i)
+		return i
+	}
+	if wan != "" {
+		add(counterTarget{"router", "路由器自身", "router", ""})
+		fmt.Fprintf(&rules, "chain local_in { type filter hook input priority 10; policy accept; iifname %s counter name d0; }\nchain local_out { type filter hook output priority 10; policy accept; oifname %s counter name u0; }\n", wan, wan)
+	}
+	if len(serviceWAN) > 0 {
+		wan = names(serviceWAN[0])
+	}
+	if lan != "" && len(services) > 0 {
+		rules.WriteString("chain forwarded { type filter hook forward priority 10; policy accept;\n")
+		for _, x := range exclude {
+			p, err := netip.ParsePrefix(x)
+			if err != nil {
+				continue
+			}
+			family := "ip"
+			if p.Addr().Is6() {
+				family = "ip6"
+			}
+			fmt.Fprintf(&rules, "%s saddr %s return\n%s daddr %s return\n", family, p, family, p)
+		}
+		for _, s := range services {
+			if !s.valid() {
+				continue
+			}
+			family := "ip"
+			if strings.Contains(s.IP, ":") {
+				family = "ip6"
+			}
+			for _, path := range []struct{ prefix, dev string }{{"s:", wan}, {"hairpin:", lan}} {
+				if path.dev == "" {
+					continue
+				}
+				i := add(counterTarget{path.prefix + s.key(), s.Name, "service", s.IP})
+				fmt.Fprintf(&rules, "iifname %s oifname %s ct status dnat ct direction original %s daddr %s %s dport %d ct original proto-dst %d counter name d%d\n", path.dev, lan, family, s.IP, s.Proto, s.Port, s.External, i)
+				fmt.Fprintf(&rules, "iifname %s oifname %s ct status dnat ct direction reply %s saddr %s %s sport %d ct original proto-dst %d counter name u%d\n", lan, path.dev, family, s.IP, s.Proto, s.Port, s.External, i)
+			}
+		}
+		rules.WriteString("}\n")
+	}
+	if lanSpec := lanRules(local, exclude, lan, len(targets)); lanSpec != "" {
+		add(counterTarget{"lan", "局域网互传", "local", ""})
+		fmt.Fprintf(&rules, "chain lan_transfer { type filter hook forward priority 11; policy accept;\nct status dnat return\nct state { invalid, untracked } return\n%s}\n", lanSpec)
+	}
+	if len(targets) == 0 {
+		return "", nil
+	}
+	return fmt.Sprintf("table inet wrtflow {\ncomment %q\n%s%s}\n", tableOwner, defs.String(), rules.String()), targets
+}
+func (o *Observation) dimension(key, name, role, ip string, b Bytes) {
+	e := Entity{Key: key, Name: name, Role: role, Seen: o.End, Present: true}
+	if strings.Contains(ip, ":") {
+		e.IPv6 = ip
+	} else {
+		e.IP = ip
+	}
+	o.Entities[key] = e
+	o.Values = append(o.Values, Value{key, b})
+}
+func (m *Meter) forward(o *Observation, wans, lans []string, epoch string, services []serviceSpec, local []Network, exclude []string, serviceWAN ...[]string) {
+	spec, targets := inetRules(wans, lans, services, local, exclude, serviceWAN...)
+	snap, status := m.inet.sync("inet", spec, epoch, func(s tableSnapshot) bool {
+		if len(s.Counters) != 2*len(targets) || s.Rules != strings.Count(spec, "counter name ")+strings.Count(spec, " return\n") {
+			return false
+		}
+		for i := range targets {
+			for _, p := range []string{"d", "u"} {
+				if _, ok := s.Counters[p+strconv.Itoa(i)]; !ok {
+					return false
+				}
+			}
+		}
+		return true
+	})
+	now := time.Now()
+	elapsed := now.Sub(m.inetAt)
+	m.inetAt = now
+	prev := m.counters
+	m.counters = snap.Counters
+	if len(targets) == 0 {
+		if status == "cleanup" {
+			o.issue("inet_cleanup", "旧转发计量表暂未清理", "检查 nft 权限，采集器将有限重试。")
+		}
+		return
+	}
+	if status != "" || prev == nil {
+		o.issue("inet_"+status, "本机或转发计量尚无覆盖", "检查 nft inet、连接跟踪和自有表状态，等待下一轮采样。")
+		return
+	}
+	for i, t := range targets {
+		d, u := "d"+strconv.Itoa(i), "u"+strconv.Itoa(i)
+		down, okDown := nftDelta(prev[d], m.counters[d], elapsed)
+		up, okUp := nftDelta(prev[u], m.counters[u], elapsed)
+		if !okUp || !okDown {
+			o.issue("counter_reset", "计数器重置，本段已留空", "检查规则重建或防火墙重载。")
+			continue
+		}
+		o.dimension(t.key, t.name, t.role, t.ip, Bytes{down, up})
+	}
+}
+
+// Count a routed LAN packet once at forward, regardless of the number of LAN edges.
+func lanRules(lans []Network, exclude []string, dev string, id int) string {
+	var rules strings.Builder
+	if dev == "" {
+		return ""
+	}
+	for _, v6 := range []bool{false, true} {
+		family := "ip"
+		if v6 {
+			family = "ip6"
+		}
+		var nets []netip.Prefix
+		for _, l := range lans {
+			for _, p := range l.prefixes() {
+				if p.Addr().Is6() != v6 {
+					continue
+				}
+				covered := false
+				for _, n := range nets {
+					if n.Bits() <= p.Bits() && n.Contains(p.Addr()) {
+						covered = true
+						break
+					}
+				}
+				if covered {
+					continue
+				}
+				kept := nets[:0]
+				for _, n := range nets {
+					if !p.Contains(n.Addr()) {
+						kept = append(kept, n)
+					}
+				}
+				nets = append(kept, p)
+			}
+		}
+		if len(nets) == 0 || len(nets) > 64 {
+			continue
+		}
+		var list []string
+		for _, n := range nets {
+			list = append(list, n.String())
+		}
+		for _, x := range exclude {
+			p, err := netip.ParsePrefix(x)
+			if err == nil && p.Addr().Is6() == v6 {
+				fmt.Fprintf(&rules, "%s saddr %s return\n%s daddr %s return\n", family, p, family, p)
+			}
+		}
+		set := "{ " + strings.Join(list, ", ") + " }"
+		for _, direction := range []struct{ ct, prefix string }{{"original", "d"}, {"reply", "u"}} {
+			fmt.Fprintf(&rules, "iifname %s oifname %s ct direction %s %s saddr %s %s daddr %s counter name %s%d\n", dev, dev, direction.ct, family, set, family, set, direction.prefix, id)
+		}
+	}
+	return rules.String()
+}

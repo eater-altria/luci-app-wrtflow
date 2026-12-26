@@ -1,0 +1,306 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/netip"
+	"slices"
+	"sort"
+	"strings"
+	"sync/atomic"
+)
+
+type serviceSpec struct {
+	Name     string `json:"name"`
+	IP       string `json:"ip"`
+	Proto    string `json:"proto"`
+	Port     int    `json:"port"`
+	External int    `json:"external"`
+}
+
+func (s serviceSpec) key() string {
+	return fmt.Sprintf("%s:%d:%d:%s", s.Proto, s.External, s.Port, s.IP)
+}
+func (s serviceSpec) valid() bool {
+	ip, err := netip.ParseAddr(s.IP)
+	return err == nil && ip.String() == s.IP && ip.Zone() == "" && ip.IsGlobalUnicast() && !ip.Is4In6() &&
+		(s.Proto == "tcp" || s.Proto == "udp") && s.Port > 0 && s.Port <= 65535 && s.External > 0 && s.External <= 65535 &&
+		s.Name != "" && cleanName(s.Name) == s.Name && len([]rune(s.Name)) <= 64
+}
+
+type trafficConfig struct {
+	Revision uint64                  `json:"revision,omitempty"`
+	Counters map[string]counterLimit `json:"counterLimits,omitempty"`
+	WANs     []string                `json:"wans,omitempty"`
+	LANs     []string                `json:"lans,omitempty"`
+	Exclude  []string                `json:"excludeInterfaces,omitempty"`
+	Local    map[string][]string     `json:"localCIDRs,omitempty"`
+	CIDRs    []string                `json:"excludeCIDRs,omitempty"`
+	LAN      bool                    `json:"lanTotal"`
+	Auto     bool                    `json:"autoServices"`
+	Services []serviceSpec           `json:"services,omitempty"`
+}
+
+func validateTraffic(raw json.RawMessage) (any, error) {
+	var c trafficConfig
+	if decodeArgs(raw, &c) != nil || len(c.WANs) > 8 || len(c.LANs) > 8 || len(c.Exclude) > 16 || len(c.CIDRs) > 32 || len(c.Services) > 32 {
+		return nil, errInvalid
+	}
+	if len(c.Counters) > 32 || c.Revision > 9007199254740991 {
+		return nil, errInvalid
+	}
+	for n, l := range c.Counters {
+		if !validInterface.MatchString(n) || !l.valid() {
+			return nil, errInvalid
+		}
+	}
+	seen := map[string]bool{}
+	for _, names := range [][]string{c.WANs, c.LANs} {
+		for _, n := range names {
+			if !validNetwork.MatchString(n) || seen[n] {
+				return nil, errInvalid
+			}
+			seen[n] = true
+		}
+	}
+	for _, n := range c.Exclude {
+		if !validInterface.MatchString(n) {
+			return nil, errInvalid
+		}
+	}
+	total := 0
+	if len(c.Local) > 8 {
+		return nil, errInvalid
+	}
+	for n, ps := range c.Local {
+		if !validNetwork.MatchString(n) || len(ps) == 0 || len(c.LANs) > 0 && !slices.Contains(c.LANs, n) {
+			return nil, errInvalid
+		}
+		total += len(ps)
+		if total > 32 {
+			return nil, errInvalid
+		}
+		for _, p := range ps {
+			v, err := netip.ParsePrefix(p)
+			if err != nil || v.Masked().String() != p || v.Bits() == 0 || !v.Addr().IsGlobalUnicast() || v.Addr().Is4In6() {
+				return nil, errInvalid
+			}
+		}
+	}
+	for _, p := range c.CIDRs {
+		v, err := netip.ParsePrefix(p)
+		if err != nil || v.Masked().String() != p || v.Addr().Is4In6() {
+			return nil, errInvalid
+		}
+	}
+	for _, s := range c.Services {
+		if !s.valid() || seen[s.key()] {
+			return nil, errInvalid
+		}
+		seen[s.key()] = true
+	}
+	return c, nil
+}
+
+type trafficSettings struct{ current atomic.Pointer[trafficConfig] }
+
+// The platform serialises validation, persistence and Apply. Loading the
+// initial on-disk revision is unconditional. Revalidation is idempotent.
+func (cfg *trafficSettings) validate(raw json.RawMessage) (any, error) {
+	v, err := validateTraffic(raw)
+	if err != nil {
+		return nil, err
+	}
+	next := v.(trafficConfig)
+	if prev := cfg.current.Load(); prev != nil && next.Revision != prev.Revision+1 {
+		if next.Revision == 0 && prev.Revision == 0 {
+			return next, nil
+		}
+		a, _ := json.Marshal(prev)
+		b, _ := json.Marshal(next)
+		if !bytes.Equal(a, b) {
+			return nil, errors.New("config_conflict")
+		}
+	}
+	return next, nil
+}
+
+func init() {
+	register("traffic", func() Module {
+		cfg := new(trafficSettings)
+		return Module{Validate: cfg.validate, Apply: func(r *Runtime, v any) {
+			switch x := v.(type) {
+			case trafficConfig:
+				cfg.current.Store(&x)
+			case *Sampler:
+				x.settings = cfg
+				x.runtime = r
+			}
+		}, Read: readTraffic}
+	})
+}
+func (s *Sampler) bindTraffic(r *Runtime) { r.modules["traffic"].Apply(r, s) }
+
+type trafficMeter struct {
+	Bytes
+	Seconds int64 `json:"seconds"`
+}
+type trafficServiceRow struct {
+	serviceSpec
+	Key string `json:"key"`
+	trafficMeter
+	HairpinDown    uint64 `json:"hairpinDown"`
+	HairpinUp      uint64 `json:"hairpinUp"`
+	HairpinSeconds int64  `json:"hairpinSeconds"`
+}
+type trafficBucket struct {
+	From    int64 `json:"from"`
+	To      int64 `json:"to"`
+	Seconds int64 `json:"seconds"`
+	Down    int64 `json:"down"`
+	Up      int64 `json:"up"`
+}
+
+func serviceFromKey(k, name string) (serviceSpec, bool) {
+	var s serviceSpec
+	n, err := fmt.Sscanf(strings.Replace(k, ":", " ", 3), "%s %d %d %s", &s.Proto, &s.External, &s.Port, &s.IP)
+	s.Name = name
+	return s, err == nil && n == 4 && s.valid() && s.key() == k
+}
+func readTraffic(ctx context.Context, r *Runtime, op string, raw json.RawMessage) (any, error) {
+	if op != "services" && op != "diagnostics" {
+		return nil, errMethod
+	}
+	var q struct{ From, To int64 }
+	if decodeArgs(raw, &q) != nil || q.From < 1 || q.To <= q.From || q.To-q.From > 93*day || q.To > r.now().Unix()+day {
+		return nil, errInvalid
+	}
+	h := r.History()
+	rows := map[string]*trafficServiceRow{}
+	meters := map[string]trafficMeter{}
+	step := max(sampleSeconds, (q.To-q.From+95)/96)
+	bins := []trafficBucket{}
+	for a := q.From; a < q.To; a += step {
+		bins = append(bins, trafficBucket{From: a, To: min(q.To, a+step)})
+	}
+	h.visit(q.From, q.To, func(f Frame) {
+		if ctx.Err() != nil {
+			return
+		}
+		a, z := max(q.From, f.Start), min(q.To, f.End)
+		if a >= z {
+			return
+		}
+		part := func(b Bytes, l, u int64) Bytes { return b.part(l-f.Start, u-f.Start, f.End-f.Start) }
+		var wan, router Bytes
+		var wOK, rOK bool
+		for _, v := range f.Values {
+			if op == "services" {
+				prefix, k, _ := strings.Cut(v.Key, ":")
+				if prefix != "s" && prefix != "hairpin" {
+					continue
+				}
+				row := rows[k]
+				if row == nil {
+					spec, ok := serviceFromKey(k, h.entities[v.Key].Name)
+					if !ok {
+						continue
+					}
+					row = &trafficServiceRow{serviceSpec: spec, Key: "s:" + k}
+					rows[k] = row
+				}
+				b := part(v.Bytes, a, z)
+				if prefix == "s" {
+					row.add(b)
+					row.Seconds += z - a
+				} else {
+					row.HairpinDown += b.Down
+					row.HairpinUp += b.Up
+					row.HairpinSeconds += z - a
+				}
+				continue
+			}
+			key := v.Key
+			switch key {
+			case "wan":
+				wan, wOK = v.Bytes, true
+			case "router":
+				router, rOK = v.Bytes, true
+			case "lan", "ipv4", "ipv6", "unattributed":
+			default:
+				if !strings.HasPrefix(key, "d:") || !f.Clients {
+					continue
+				}
+				key = "devices"
+			}
+			m := meters[key]
+			m.add(part(v.Bytes, a, z))
+			if key != "devices" {
+				m.Seconds += z - a
+			}
+			meters[key] = m
+		}
+		if op != "diagnostics" || !f.Clients {
+			return
+		}
+		m := meters["devices"]
+		m.Seconds += z - a
+		meters["devices"] = m
+		if !wOK || !rOK {
+			return
+		}
+		for l := a; l < z; {
+			bin := &bins[(l-q.From)/step]
+			u := min(z, bin.To)
+			w, b := part(wan, l, u), part(router, l, u)
+			for _, v := range f.Values {
+				if strings.HasPrefix(v.Key, "d:") {
+					b.add(part(v.Bytes, l, u))
+				}
+			}
+			bin.Down += int64(w.Down) - int64(b.Down)
+			bin.Up += int64(w.Up) - int64(b.Up)
+			bin.Seconds += u - l
+			l = u
+		}
+	})
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	if op == "services" {
+		list := make([]*trafficServiceRow, 0, len(rows))
+		for _, v := range rows {
+			list = append(list, v)
+		}
+		sort.Slice(list, func(i, j int) bool { return list[i].Key < list[j].Key })
+		return map[string]any{"services": list}, nil
+	}
+	sample := r.Latest()
+	t := sample.Telemetry
+	issues := append([]Issue{}, t.Issues...)
+	if !sample.Valid || r.now().Unix()-sample.End > sampleSeconds*3 || sample.End > r.now().Unix() {
+		issues = append(issues, Issue{"warning", "stale", "当前采样缺失、过期或时钟异常", "检查采集进程和系统校时，历史仍可查询。"})
+	}
+	if h.limited {
+		issues = append(issues, Issue{"warning", "history_limit", "历史达到内存或对象上限", "检查设备规模与保留时长，部分历史可能已被淘汰。"})
+	}
+	if meters["wan"].Seconds < q.To-q.From || meters["devices"].Seconds < q.To-q.From || meters["router"].Seconds < q.To-q.From {
+		issues = append(issues, Issue{"warning", "coverage", "部分时段无法完整对账", "检查采集起点、接口重建及计量规则状态。"})
+	}
+	for _, b := range bins {
+		if b.Down < 0 || b.Up < 0 {
+			issues = append(issues, Issue{"info", "negative", "部分时段终端与本机合计超过外网", "检查代理、跨网段转发和封装差异，负值保留原符号。"})
+			break
+		}
+	}
+	diff := trafficBucket{From: q.From, To: q.To}
+	for _, b := range bins {
+		diff.Down += b.Down
+		diff.Up += b.Up
+		diff.Seconds += b.Seconds
+	}
+	return map[string]any{"difference": diff, "hardwareOffload": sample.Offload, "meters": meters, "telemetry": t, "issues": issues, "history": bins}, nil
+}

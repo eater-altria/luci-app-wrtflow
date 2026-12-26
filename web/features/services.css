@@ -1,0 +1,101 @@
+.wf-svc,
+.wf-svc [data-live] {
+  display: grid;
+  gap: var(--gap);
+  min-width: 0;
+  overflow-wrap: anywhere;
+  grid-template-columns: minmax(0, 1fr);
+}
+.wf-svc section {
+  background: var(--bg-cell);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--cell-shadow);
+  padding: var(--pad);
+}
+.wf-svc :is(h2, h3, p, ul) {
+  margin: 0;
+}
+.wf-svc :is(p, small, output) {
+  color: var(--muted);
+  display: block;
+  line-height: 1.55;
+}
+.wf-svc :is(section, article) > * + *,
+.wf-svc output:not(:empty) {
+  margin-top: 12px;
+}
+.wf-svc :is(button, summary, input, select, textarea) {
+  font: inherit;
+  color: var(--ink);
+  min-width: 44px;
+  min-height: 44px;
+}
+.wf-svc :is(input:not([type="checkbox"]), select, textarea) {
+  display: block;
+  width: 100%;
+  max-width: 100%;
+  margin-top: 5px;
+  padding: 9px;
+  background: var(--surface);
+  border: 1px solid var(--separator);
+  border-radius: var(--radius-sm);
+}
+.wf-svc button {
+  padding: 10px 14px;
+  border-radius: var(--radius-sm);
+  background: var(--chip);
+  color: var(--accent-text);
+  cursor: pointer;
+}
+.wf-svc button[type="submit"] {
+  background: var(--accent-fill);
+  color: white;
+}
+.wf-svc summary {
+  cursor: pointer;
+  padding-block: 10px;
+  font-weight: 600;
+}
+.wf-svc fieldset {
+  min-width: 0;
+  border: none;
+  padding: 0;
+  margin: 0;
+}
+.wf-svc fieldset > * {
+  margin-top: 12px;
+}
+.wf-svc label {
+  display: block;
+}
+.wf-svc .wf-svc-check {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.wf-svc input[type="checkbox"] {
+  margin: 0;
+  accent-color: var(--accent);
+}
+.wf-svc-grid {
+  display: grid;
+  gap: 12px;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 13rem), 1fr));
+  font-variant-numeric: tabular-nums;
+}
+.wf-svc-grid > * {
+  background: var(--surface);
+  padding: 14px;
+  border-radius: var(--radius-md);
+}
+.wf-svc-fields {
+  display: grid;
+  gap: 12px;
+  align-items: end;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 10rem), 1fr));
+  padding-block: 14px;
+  border-top: 1px solid var(--line);
+}
+.wf-svc-fields button {
+  color: var(--danger);
+}
