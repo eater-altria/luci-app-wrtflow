@@ -538,6 +538,17 @@ func (h *History) queryContext(ctx context.Context, q Query, status Status, now 
 		a = z
 	}
 	clients := q.Target == "devices" || strings.HasPrefix(q.Target, "d:")
+	// Dense frames are sorted by physical key. Reuse each column's identity
+	// only while its key matches. Sparse and re-ordered frames fall back to
+	// normal lookup without sharing any mutable state between requests.
+	type column struct {
+		physical string
+		row      *Row
+		selected bool
+	}
+	var small [64]column
+	columns := small[:]
+	allDevices := q.Target == "devices"
 	point := 0
 	h.visit(q.From, q.To, func(f Frame) {
 		if ctx.Err() != nil {
@@ -572,35 +583,48 @@ func (h *History) queryContext(ctx context.Context, q Query, status Status, now 
 				}
 			}
 		}
-		for _, v := range f.Values {
-			if idx != nil && len(idx.owner) > 0 {
-				if owner := idx.owner[v.Key]; owner != "" {
-					v.Key = owner
+		if len(f.Values) > len(columns) {
+			columns = make([]column, max(len(f.Values), 2*len(columns)))
+		}
+		split := r.Series[point][1] < z
+		for i, v := range f.Values {
+			c := &columns[i]
+			if c.physical != v.Key {
+				key := v.Key
+				if idx != nil && len(idx.owner) > 0 {
+					if owner := idx.owner[key]; owner != "" {
+						key = owner
+					}
+				}
+				*c = column{v.Key, rows[key], (key == q.Target && !allDevices) || (allDevices && strings.HasPrefix(key, "d:"))}
+				// A raw counter can precede an end-of-frame discovery.
+				if len(undiscovered) != 0 {
+					delete(undiscovered, key)
 				}
 			}
 			// Clip per entity first, including integer rounding, so that the
 			// device breakdown, graph and CSV always agree exactly.
-			clipped := v.part(a-f.Start, z-f.Start, f.End-f.Start)
-			if row := rows[v.Key]; row != nil {
-				// First discovery uses the end of a sample. A counter in an
-				// earlier frame is stronger evidence than that timestamp.
-				if len(undiscovered) != 0 {
-					delete(undiscovered, v.Key)
-				}
+			clipped := v.Bytes
+			if a != f.Start || z != f.End {
+				clipped = v.part(a-f.Start, z-f.Start, f.End-f.Start)
+			}
+			if row := c.row; row != nil {
 				row.add(clipped)
 				if recent {
 					row.Recent.add(v.Bytes)
 					row.CurrentSeconds = elapsed
 				}
 			}
-			if (v.Key == q.Target && q.Target != "devices") || (q.Target == "devices" && strings.HasPrefix(v.Key, "d:")) {
+			if c.selected {
 				selected.add(clipped)
-				selectedRecent.add(v.Bytes)
+				if recent {
+					selectedRecent.add(v.Bytes)
+				}
 				visible = true
 				// Most frames fit entirely in one point. For frames that span
 				// a boundary, slice the original integers independently for
 				// every member, never a rounded or merged subtotal.
-				if r.Series[point][1] < z {
+				if split {
 					for i, at := point, a; at < z; i++ {
 						p := &r.Series[i]
 						end := min(z, p[1])

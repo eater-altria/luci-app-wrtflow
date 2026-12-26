@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"testing"
 )
 
@@ -55,4 +56,50 @@ func TestDashboardExcludeUndiscoveredRows(t *testing.T) {
 		}
 	}
 	t.Fatalf("first sample missing %+v", v.Rows)
+}
+
+func TestDashboardShiftingColumns(t *testing.T) {
+	h := newHistory(90)
+	const n = 160
+	keys := make([]string, n)
+	index := &dashboardIndex{owner: map[string]string{}}
+	for i := range keys {
+		keys[i] = fmt.Sprintf("d:%04d", i)
+		if i%7 == 1 {
+			index.owner[keys[i]] = keys[0]
+		} else {
+			h.entities[keys[i]] = Entity{Key: keys[i], Role: "device", Present: true}
+		}
+	}
+	for _, target := range []string{"wan", "devices", keys[0], keys[89]} {
+		frames := newHistory(90)
+		frames.entities = h.entities
+		var want, latest Bytes
+		for f := 0; f < 68; f++ {
+			start := t0 + int64(f)*5
+			frame := Frame{Start: start, End: start + 5, Clients: true}
+			latest = Bytes{}
+			var all Bytes
+			for i, k := range keys {
+				if (i+f)%11 == 0 || f%13 == 0 && i > 35 {
+					continue
+				}
+				v := Bytes{uint64(i*5 + f), uint64(i + f*7)}
+				frame.Values = append(frame.Values, Value{k, v})
+				all.add(v)
+				if target == "devices" || target == "wan" || k == target || index.owner[k] == target {
+					want.add(v)
+					latest.add(v)
+				}
+			}
+			frame.Values = append(frame.Values, Value{"wan", all})
+			if !frames.add(frame) {
+				t.Fatal(f)
+			}
+		}
+		result, err := frames.queryContext(context.Background(), Query{t0, t0 + 340, target}, Status{}, t0+340, index)
+		if err != nil || result.Total != want || result.Covered != 340 || result.Recent != latest {
+			t.Fatal(target, err, result.Total, want, result.Covered, result.Recent, latest)
+		}
+	}
 }
