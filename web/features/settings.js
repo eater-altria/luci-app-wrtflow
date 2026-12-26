@@ -134,12 +134,20 @@ function systemHTML(st, privacy) {
   const uptime = st.started > 0 && st.now >= st.started ? duration(st.now - st.started) : '—'
   const clock = st.clockStable === true ? '时钟稳定' : st.clockStable === false ? '时钟未稳定' : '时钟未知'
   const issues = Array.isArray(st.issues) ? st.issues : []
+  const used = st.historyUsage
+  const ratio = (n, limit) =>
+    Number.isFinite(n) && Number.isFinite(limit) ? number(n) + ' / ' + number(limit) : '—'
   return (
     `<div class="ws-highlight"><strong>${lookup(profiles, st.profile)}</strong><span>${clock}</span></div>` +
     facts([
       ['已运行', uptime],
-      ['最近采样', time(st.last)]
+      ['最近采样', time(st.last)],
+      ['采样间隔', st.interval > 0 ? number(st.interval) + ' 秒' : '—'],
+      ['保存间隔', st.saveMinutes > 0 ? number(st.saveMinutes) + ' 分钟' : '—'],
+      ['内存读数', ratio(used?.readings, used?.readingLimit)],
+      ['历史帧数', ratio(used?.frames, used?.frameLimit)]
     ]) +
+    (used?.reservedFrames > 0 ? `<p>另有 ${number(used.reservedFrames)} 帧等待持久化。</p>` : '') +
     (privacy && issues.length
       ? `<p>有 ${issues.length} 项提示，隐私模式已隐藏详情。</p>`
       : issues.map((i) => `<p class="ws-alert">${esc(i.message)} ${esc(i.advice)}</p>`).join(''))

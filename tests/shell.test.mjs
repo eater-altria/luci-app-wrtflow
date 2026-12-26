@@ -169,3 +169,25 @@ test('superseded analytics reads cannot publish a late response even if transpor
   assert.deepEqual(renders, [1, 3])
   host.dispose()
 })
+
+test('critical storage advice takes precedence and never exposes text in privacy mode', async () => {
+  const { healthTarget } = await import('../web/overview.js')
+  const issues = [
+    { level: 'warning', code: 'stale', message: '正在启动' },
+    { level: 'critical', code: 'store', message: '无法保存' },
+    { level: 'critical', code: 'migration.recoveryRequired', message: '需要核对迁移凭证' }
+  ]
+  const v = cardValues({}, { issues }, false, false)
+  assert.equal(v.health[1], '需要核对迁移凭证')
+  assert.equal(healthTarget(issues), 'settings')
+  assert.equal(healthTarget([{ code: 'offload' }]), 'diagnostics')
+  assert.equal(healthTarget([{ code: 'nikki.down' }]), 'integrations')
+  assert.equal(healthTarget([{ code: 'quality.wanDown' }]), 'quality')
+  assert.equal(healthTarget([]), 'quality')
+  assert.deepEqual(cardValues({}, { issues }, false, true).health, ['3 项异常', '问题详情已隐藏'])
+  assert.equal(
+    cardValues({}, { issues: [{ level: 'info', message: '原目录已保留' }] }, false, false).health[0],
+    '1 项提示'
+  )
+  assert.equal(issues[0].code, 'stale')
+})

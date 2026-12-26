@@ -31,6 +31,20 @@ export function overviewEvent(event) {
 }
 
 const missing = '—'
+function primaryIssue(issues) {
+  const score = (issue) =>
+    (issue.level === 'critical' ? 6 : issue.level === 'info' ? 0 : 3) +
+    (issue.code === 'migration.recoveryRequired' ? 2 : issue.code === 'migration.failed' ? 1 : 0)
+  return issues?.reduce((best, v) => (!best || score(v) > score(best) ? v : best), null)
+}
+export function healthTarget(issues) {
+  const code = primaryIssue(issues)?.code || ''
+  if (!code || code.startsWith('quality.')) return 'quality'
+  if (code.startsWith('nikki.')) return 'integrations'
+  if (/^(?:migration\.|state\.|backup\.|(?:store|quota|damaged|legacy|budget|clock)$)/.test(code))
+    return 'settings'
+  return 'diagnostics'
+}
 export function cardValues(d, info, bits, privacy) {
   const current = (dir) =>
     d.currentSeconds > 0 && Number.isFinite(d.recent?.[dir]) ? d.recent[dir] / d.currentSeconds : null
@@ -44,8 +58,12 @@ export function cardValues(d, info, bits, privacy) {
   const issues = info?.issues
   const events = info?.events?.slice().sort((a, b) => b.at - a.at)
   const rtt = info?.signals?.['quality.rtt']
+  const issue = primaryIssue(issues)
+  const failures = issues?.filter((v) => v.level !== 'info').length
   const health = issues?.length
-    ? issues.length + ' 项异常'
+    ? failures
+      ? failures + ' 项异常'
+      : issues.length + ' 项提示'
     : issues && Object.keys(info?.signals || {}).length
       ? '未发现异常'
       : missing
@@ -60,7 +78,7 @@ export function cardValues(d, info, bits, privacy) {
       issues?.length
         ? privacy
           ? '问题详情已隐藏'
-          : issues[0].message
+          : issue.message
         : Number.isFinite(rtt)
           ? '往返延迟 ' + numeric(rtt, 1) + ' ms'
           : '暂无延迟记录'
@@ -79,7 +97,7 @@ export function overview(s, d) {
     .map((id) => {
       const [title, glyph] = cards[id]
       const [value, note] = values[id]
-      const view = { online: 'devices', alerts: 'alerts', health: 'quality' }[id]
+      const view = { online: 'devices', alerts: 'alerts', health: healthTarget(s.info?.issues) }[id]
       const action =
         id === 'events' && !s.privacy && s.info?.events?.length
           ? 'data-action="events"'

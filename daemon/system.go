@@ -194,11 +194,21 @@ func (sys *systemService) read(ctx context.Context, r *Runtime, op string, raw j
 		if decodeArgs(raw, &struct{}{}) != nil {
 			return nil, errInvalid
 		}
-		_, st, err := r.View(ctx)
+		h, st, err := r.View(ctx)
 		if err != nil {
 			return nil, err
 		}
-		return map[string]any{"version": 1, "started": sys.started, "now": now.Unix(), "clockStable": sys.clock.Load(), "status": st, "last": r.Latest().End, "profile": c.Profile, "budgets": profiles, "issues": sys.health(r, st), "signals": r.Signals(), "modules": slices.Clone(r.order)}, nil
+		frames := 0
+		for _, tier := range h.tiers {
+			frames += len(tier)
+		}
+		return map[string]any{
+			"version": 1, "started": sys.started, "now": now.Unix(), "clockStable": sys.clock.Load(),
+			"status": st, "last": r.Latest().End, "profile": c.Profile, "budgets": profiles,
+			"historyUsage": map[string]int{"readings": h.readings, "frames": frames, "reservedFrames": len(h.reserve), "readingLimit": h.readingLimit, "frameLimit": h.frameLimit},
+			"interval":     c.Interval, "saveMinutes": c.SaveMinutes,
+			"issues": sys.health(r, st), "signals": r.Signals(), "modules": slices.Clone(r.order),
+		}, nil
 	case "summary":
 		var q struct {
 			Zone string `json:"zone"`

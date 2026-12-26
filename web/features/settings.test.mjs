@@ -55,9 +55,18 @@ test('settings in an offline browser', async (t) => {
       started: 1000,
       last: 1998,
       clockStable: true,
+      interval: 5,
+      saveMinutes: 15,
+      historyUsage: {
+        readings: 1234,
+        readingLimit: 212992,
+        frames: 88,
+        frameLimit: 14000,
+        reservedFrames: 2
+      },
       budgets: {
-        standard: { heapMiB: 52, readers: 4, readings: 320000, frames: 14000 },
-        advanced: { heapMiB: 160, readers: 8, readings: 1150000, frames: 36000 }
+        standard: { heapMiB: 52, readers: 4, readings: 212992, frames: 14000 },
+        advanced: { heapMiB: 160, readers: 8, readings: 655360, frames: 36000 }
       },
       issues: [{ message: '<img src=x>private', advice: '检查' }]
     }
@@ -123,6 +132,8 @@ test('settings in an offline browser', async (t) => {
   await t.test('responsive layout and escaped status under light and dark themes', async () => {
     assert.equal(await loc('#feature img').count(), 0)
     assert.match(await page.innerText('[data-system]'), /<img/)
+    assert.match(await page.innerText('[data-system]'), /1,234 \/ 212,992/)
+    assert.match(await page.innerText('[data-system]'), /2 帧等待持久化/)
     assert.match(await page.innerText('[data-storage]'), /90 天.*提前裁剪/)
     assert.match(await page.innerText('[data-storage]'), /24 小时.*4 份/)
     assert.match(

@@ -114,3 +114,17 @@ func TestMigrationHealthAdvice(t *testing.T) {
 		}
 	}
 }
+
+func TestSystemHistoryUsage(t *testing.T) {
+	a, _ := isolatedService(t)
+	a.server.publish(a.r, serviceFrame(t0+1195), 5, true)
+	v, e := a.sys.read(context.Background(), a.r, "status", []byte("{}"))
+	if e != nil {
+		t.Fatal(e)
+	}
+	item := v.(map[string]any)
+	usage := item["historyUsage"].(map[string]int)
+	if usage["readings"] != 2 || usage["readingLimit"] != a.server.h.readingLimit || usage["frames"] != 1 || usage["reservedFrames"] != 0 || usage["frameLimit"] != a.server.h.frameLimit || item["interval"] != 5 || item["saveMinutes"] != 15 {
+		t.Fatal(usage, item["interval"], item["saveMinutes"])
+	}
+}
