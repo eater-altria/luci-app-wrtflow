@@ -80,7 +80,7 @@ function download(kind, data) {
   const a = document.createElement('a')
   a.download = 'wrtflow-' + data.current.from + '.' + kind
   const rows = [
-    ['from', 'to', 'type', 'key', 'name', 'down_B', 'up_B', 'total_B', 'covered_s', 'share_pct', 'live_Bps']
+    ['from', 'to', 'type', 'key', 'name', 'down_B', 'up_B', 'total_B', 'covered_s', 'share_pct']
   ]
   if (kind === 'csv') {
     for (const type of ['current', 'previous']) {
@@ -100,14 +100,20 @@ function download(kind, data) {
           r.bytes?.up,
           r.bytes?.total,
           r.covered,
-          r.sharePct,
-          r.live?.total
+          r.sharePct
         ])
   }
   a.href = URL.createObjectURL(
-    new Blob([kind === 'json' ? JSON.stringify(data) : csv(rows)], {
-      type: kind === 'json' ? 'application/json' : 'text/csv;charset=utf-8'
-    })
+    new Blob(
+      [
+        kind === 'json'
+          ? JSON.stringify(data, (key, value) => (key === 'live' ? undefined : value))
+          : csv(rows)
+      ],
+      {
+        type: kind === 'json' ? 'application/json' : 'text/csv;charset=utf-8'
+      }
+    )
   )
   a.click()
   setTimeout(() => URL.revokeObjectURL(a.href), 30000)
@@ -154,10 +160,16 @@ export function mount(root, ctx) {
     pending = false
   const rate = (n) => (Number.isFinite(n) ? format(n, true, ctx.bits) : '—')
   const bytes = (n) => (Number.isFinite(n) ? format(n) : '—')
-  const label = (r, i) =>
-    ctx.privacy && r.key !== 'wan'
-      ? (r.key.startsWith('d:') ? '设备' : r.key.startsWith('g:') ? '分组' : '接口') + ' ' + (i + 1)
-      : r.name
+  const aliases = new Map()
+  const counts = { 设备: 0, 分组: 0, 接口: 0 }
+  function label(r) {
+    if (!ctx.privacy || r.key === 'wan') return r.name
+    if (!aliases.has(r.key)) {
+      const kind = r.key.startsWith('d:') ? '设备' : r.key.startsWith('g:') ? '分组' : '接口'
+      aliases.set(r.key, kind + ' ' + ++counts[kind])
+    }
+    return aliases.get(r.key)
+  }
   root.innerHTML = `<div class="an">
  <form><div class="an-flex"><label>对比周期<select name="period">${options({ day: '前一天同期', week: '前一周同期', month: '前一月同期', custom: '自选区间' })}</select></label>
  <label>曲线粒度<select name="step">${options({ 0: '自动', 60: '分钟', 900: '15 分钟', 3600: '小时', 86400: '24 小时' })}</select></label>
@@ -216,10 +228,20 @@ export function mount(root, ctx) {
       ['本账期已用', billing.bytes],
       ['全期估算', billing.estimate]
     ]
-    const delta = b.bytes?.total && c.bytes ? (c.bytes.total / b.bytes.total - 1) * 100 : null
+    const span = (s) => s.to - s.from
+    const coverage = (s) =>
+      duration(span(s)) + ' · 覆盖 ' + duration(s.covered) + '（' + percent(s.covered / span(s)) + '）'
+    const change = (current, previous) => {
+      if (!previous || !Number.isFinite(current)) return '—'
+      const delta = (current / previous - 1) * 100
+      return (delta > 0 ? '+' : '') + delta.toFixed(1) + '%'
+    }
+    const comparable = span(c) === span(b) && c.covered === span(c) && b.covered === span(b)
     el('.an-summary').innerHTML =
-      `<h2>WAN 流量分析</h2><p>${esc(zone)} · 本期 ${range(c)} · 覆盖 ${duration(c.covered)}</p>
- <p>对比 ${range(b)} · 覆盖 ${duration(b.covered)} · 合计变化 ${delta == null ? '—' : (delta > 0 ? '+' : '') + delta.toFixed(1) + '%'}</p>
+      `<h2>WAN 流量分析</h2><p>${esc(zone)} · 本期 ${range(c)} · ${coverage(c)}</p>
+ <p>对比 ${range(b)} · ${coverage(b)}</p>
+ ${comparable ? '<p>合计变化 ' + change(c.bytes?.total, b.bytes?.total) + '</p>' : '<strong>区间时长不同或采样不完整，流量合计不可直接比较。</strong>'}
+ <p>按实际覆盖时间计算的均速变化 ${change(c.average?.total, b.average?.total)}</p>
  <div class="an-cards">${cards
    .map(([title, v, isRate]) => {
      const fmt = isRate ? rate : bytes
@@ -245,7 +267,7 @@ export function mount(root, ctx) {
     }
     const lines = report.lines.map((l, i) => ({
       ...l,
-      name: label(l, i),
+      name: label(l),
       color: ['#007aff', '#ff9500', '#34c759', '#af52de', '#ff375f', '#5ac8fa', '#a2845e'][i]
     }))
     cleanup = multiChart(area, {
@@ -266,11 +288,11 @@ export function mount(root, ctx) {
     el('.an-help').textContent =
       (report.fallback ? '部分设备缺少目录，按原始记录显示。' : '') +
       (tab === 'interfaces' ? '接口可能重复计量，不计算占比。' : '占比按本期全部终端合计计算。') +
-      ' 实时取最近 30 秒内的最新样本。'
+      ' 实时仅显示落在本期内、最近 30 秒的最新样本，导出不含实时速率。'
     el('.an-list').innerHTML =
       rows
         .map(({ r, i }, n) => {
-          const name = esc(label(r, i))
+          const name = esc(label(r))
           return `<div><div class="an-flex"><b>${n + 1}</b>${tab === 'devices' ? `<button data-device="${i}">${name}</button>` : `<strong>${name}</strong>`} ${bytes(r.bytes?.total)} ${pct(r.sharePct)}
  ${tab === 'groups' ? '' : `<button data-line="${i}" aria-pressed="${chosen.has(r.key)}">${chosen.has(r.key) ? '移除' : '叠加'}</button>`}</div>
  <p>↓ ${bytes(r.bytes?.down)}　↑ ${bytes(r.bytes?.up)} · 实时 ${rate(r.live?.total)}（↓ ${rate(r.live?.down)}　↑ ${rate(r.live?.up)}）</p></div>`
@@ -283,9 +305,12 @@ export function mount(root, ctx) {
       ? heatmap(report, el('.an-dir').value)
       : '所选区间无 WAN 采样'
   }
+  const exportButtons = root.querySelectorAll('[data-export]')
+  const enableExport = (enabled) => exportButtons.forEach((button) => (button.disabled = !enabled))
   async function load() {
     const id = ++serial
     pending = true
+    enableExport(false)
     status.textContent = '正在读取流量…'
     try {
       const { period, ...args } = active
@@ -300,14 +325,17 @@ export function mount(root, ctx) {
       if (disposed || ctx.signal.aborted || serial !== id) return
       if (!validReport(data)) throw new Error('invalid_report')
       report = data
+      if (ctx.privacy) for (const tab of Object.keys(tabs)) report[tab].forEach(label)
       el('.an-results').hidden = false
       summary()
       ranking()
       heat()
       chart()
+      enableExport(true)
       status.textContent = data.current.covered ? '' : '本期无 WAN 采样，请检查采集状态或更换区间。'
     } catch {
       if (disposed || serial !== id || ctx.signal.aborted) return
+      report = null
       chosen.clear()
       cleanup?.()
       cleanup = null
@@ -341,7 +369,16 @@ export function mount(root, ctx) {
       load()
     }
     if (d.cell) el('output').textContent = d.cell
-    if (!ctx.privacy && ['csv', 'json'].includes(d.export)) download(d.export, report)
+    if (
+      !pending &&
+      !disposed &&
+      !ctx.signal.aborted &&
+      report.current.from === ctx.from &&
+      report.current.to === ctx.to &&
+      !ctx.privacy &&
+      ['csv', 'json'].includes(d.export)
+    )
+      download(d.export, report)
   }
   ctx.refresh(() => {
     if (!disposed && !pending) return load()
