@@ -384,13 +384,14 @@ func intStorageStatus(ctx context.Context, r *Runtime) (Status, error) {
 
 // MQTT also needs configured series that have no current measurement.
 func intReadPoints(ctx context.Context, r *Runtime, c intConfig, includeMissing bool) ([]intPoint, error) {
-	if err := ctx.Err(); err != nil {
+	snapshot, err := r.metricSnapshot(ctx)
+	if err != nil {
 		return nil, err
 	}
 	var out []intPoint
 	add := func(n, k, v, u string, b bool) { out = append(out, intPoint{n, k, v, u, b}) }
 	has := func(k string) bool { return slices.Contains(c.Metrics, k) }
-	sample := r.Latest()
+	sample := snapshot.sample
 	if has("traffic") {
 		valid := sample.Valid && sample.Seconds > 0 && !math.IsInf(sample.Seconds, 0)
 		owners := map[string]string{}
@@ -399,7 +400,7 @@ func intReadPoints(ctx context.Context, r *Runtime, c intConfig, includeMissing 
 			owners[k] = k
 		}
 		// The selected identity is independent of the availability of a sample.
-		for _, d := range r.Devices() {
+		for _, d := range snapshot.devices {
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
@@ -461,7 +462,7 @@ func intReadPoints(ctx context.Context, r *Runtime, c intConfig, includeMissing 
 	}
 	if has("devices") && sample.Valid && sample.Clients {
 		n := 0
-		for _, d := range r.Devices() {
+		for _, d := range snapshot.devices {
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
@@ -482,12 +483,11 @@ func intReadPoints(ctx context.Context, r *Runtime, c intConfig, includeMissing 
 		add("storage_bytes", "", strconv.FormatInt(st.DiskBytes, 10), "B", false)
 		add("storage_limit_bytes", "", strconv.FormatInt(st.DiskLimit, 10), "B", false)
 	}
-	signals := r.Signals()
 	for _, f := range [][3]string{
 		{"quality.rtt", "rtt_milliseconds", "ms"}, {"quality.jitter", "jitter_milliseconds", "ms"}, {"quality.lossPct", "loss_percent", "%"}, {"quality.wanDown", "wan_down", "bool"}, {"quality.dnsDown", "dns_down", "bool"}, {"quality.ipv6Down", "ipv6_down", "bool"}, {"quality.redials", "redials_last_hour", ""}, {"alerts.active", "active_alerts", ""}, {"system.storagePct", "storage_percent", "%"}, {"system.storeFailed", "store_failed", "bool"}, {"system.collectorFailed", "collector_failed", "bool"}, {"nikki.down", "nikki_down", "bool"}, {"nikki.active", "nikki_connections", ""},
 	} {
-		v, ok := signals[f[0]]
-		group, _, _ := strings.Cut(f[0], ".")
+		group, key, _ := strings.Cut(f[0], ".")
+		v, ok := snapshot.signals[group][key]
 		if ok && has(group) && !math.IsNaN(v) && !math.IsInf(v, 0) {
 			add(f[1], "", strconv.FormatFloat(v, 'g', -1, 64), f[2], f[2] == "bool")
 		} else if has(group) && includeMissing {
