@@ -3,6 +3,7 @@ package main
 import (
 	"compress/gzip"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -222,4 +223,62 @@ func BenchmarkStorageQuarterHourCheckpoints(b *testing.B) {
 		}
 	}
 	b.ReportMetric(float64(s.writtenBytes)/float64(b.N), "written-B/hour")
+}
+
+func TestRetryAfterDirectorySyncFailure(t *testing.T) {
+	for _, replace := range []bool{false, true} {
+		h, s := sampleHistory(), tmpStore(t)
+		h.add(testFrame(t0))
+		s.syncDir = func(string) error { return os.ErrInvalid }
+		if err := s.save(h.checkpoint(), h.last(), false); err == nil || s.saved != 0 || h.pending.Load() != 0 {
+			t.Fatal(err, s.saved)
+		}
+		s.syncDir = nil
+		h.add(testFrame(t0 + 5))
+		if replace {
+			checkedF01(t, os.WriteFile(filepath.Join(s.dir, fileName(t0, hour)), []byte("replaced"), 0600))
+			if err := s.save(h.checkpoint(), h.last(), false); err == nil || s.saved != 0 {
+				t.Fatal(err, s.saved)
+			}
+			continue
+		}
+		checkedF01(t, s.save(h.checkpoint(), h.last(), false))
+		b := coldF(t, s, h.last())
+		r := mustQuery(t, b, Query{t0, t0 + 10, "wan"}, h.last())
+		if r.Total.Down != 210 || r.Covered != 10 || h.uncertain.Load() != 0 {
+			t.Fatal(r)
+		}
+	}
+}
+
+func TestOversizedHourShards(t *testing.T) {
+	h, s := newHistory(90), tmpStore(t)
+	var values []Value
+	for i := 0; i < 240; i++ {
+		key := fmt.Sprintf("d:02:00:00:00:00:%02x", i)
+		h.entities[key] = Entity{Key: key}
+		values = append(values, Value{key, Bytes{1, 2}})
+	}
+	for i := int64(0); i < hour; i += 5 {
+		h.add(Frame{t0 + i, t0 + i + 5, i%10 == 0, values})
+		if i+5 == quarter {
+			checkedF01(t, s.save(h.checkpoint(), h.last(), false))
+		}
+	}
+	checkedF01(t, s.save(h.checkpoint(), h.last(), false))
+	fs, err := s.files()
+	checkedF01(t, err)
+	if len(fs) < 2 || fs[0].width != hour || fs[1].width != shardWidth {
+		t.Fatal(fs)
+	}
+	loaded := coldF(t, s, h.last())
+	r := mustQuery(t, loaded, Query{t0, t0 + hour, values[0].Key}, h.last())
+	if r.Total.Down != 720 || r.Covered != hour {
+		t.Fatal(r.Total, r.Covered)
+	}
+	h.add(Frame{t0 + hour, t0 + hour + 5, true, values})
+	checkedF01(t, s.save(h.checkpoint(), h.last(), false))
+	if s.saved != t0+hour+5 {
+		t.Fatal(s.saved)
+	}
 }

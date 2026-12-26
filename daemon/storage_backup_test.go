@@ -149,3 +149,20 @@ func TestMountReplacement(t *testing.T) {
 		t.Fatal("unmounted path accepted")
 	}
 }
+
+func TestConfiguredParentMount(t *testing.T) {
+	parent := "1 0 1:2 / /mnt/data rw - ext4 /dev/a rw\n"
+	child := "2 1 1:3 / /mnt/data/usb rw - ext4 /dev/b rw\n"
+	s := Store{dir: "/mnt/data/usb/wrtflow", mountPoint: "/mnt/data"}
+	checkedF01(t, s.checkMount(parent))
+	stage := s.stageStore(filepath.Join(s.dir, ".stage-123"))
+	checkedF01(t, stage.checkMount(parent))
+	if stage.checkMount(parent+child) == nil || s.checkMount(parent+child) == nil {
+		t.Fatal("unexpected deeper mount")
+	}
+	cold := Store{dir: s.dir}
+	checkedF01(t, cold.checkMount(parent+child))
+	if cold.checkMount(parent) == nil {
+		t.Fatal("unexpected parent")
+	}
+}

@@ -23,6 +23,20 @@ func (s *Store) configure(h *History) {
 
 var mountUnescape = strings.NewReplacer(`\040`, " ", `\011`, "\t", `\012`, "\n", `\134`, "\\")
 
+func (s *Store) expectedMount() string {
+	if s.mountPoint != "" {
+		return s.mountPoint
+	}
+	if strings.HasPrefix(s.dir, "/mnt/") {
+		return filepath.Dir(s.dir)
+	}
+	return ""
+}
+
+func (s *Store) stageStore(dir string) *Store {
+	return &Store{dir: dir, mountPoint: s.expectedMount(), mountID: s.mountID}
+}
+
 // Select the deepest enclosing mount, including bind mounts on the same
 // device. A parent left behind after an unmount must not accept writes.
 func (s *Store) checkMount(info string) error {
@@ -38,7 +52,7 @@ func (s *Store) checkMount(info string) error {
 			id = strings.Join([]string{fields[0], fields[2], fields[3], fields[4]}, " ")
 		}
 	}
-	if id == "" || s.mountID != "" && s.mountID != id {
+	if best != s.expectedMount() || id == "" || s.mountID != "" && s.mountID != id {
 		return errors.New("storage unmounted or replaced")
 	}
 	s.mountID = id
@@ -50,6 +64,9 @@ func (s *Store) check() error {
 	path := s.dir
 	if !filepath.IsAbs(path) || filepath.Clean(path) != path || path == "/" {
 		return errors.New("invalid storage path")
+	}
+	if s.mountPoint != "" && !strings.HasPrefix(path, "/mnt/") {
+		return errors.New("unexpected mount setting")
 	}
 	if strings.HasPrefix(path, "/mnt/") {
 		data, err := os.ReadFile("/proc/self/mountinfo")
