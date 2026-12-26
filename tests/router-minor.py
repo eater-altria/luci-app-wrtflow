@@ -1,6 +1,8 @@
 """Offline guest only. Migrate v1, hot-upgrade r1 to r2, then restore r1."""
 import argparse
 import hashlib
+import json
+import zlib
 from pathlib import Path
 import runpy
 import tarfile
@@ -146,8 +148,12 @@ def profile(g):
     return next((d for d in g.api('devices.list')['devices'] if d['key'] == 'd:' + MAC), None)
 
 
-def address(device):
-    return next((row for row in device.get('addresses') or [] if row['ip'] == IP), {})
+def address(g, device):
+    rows = [a for a in device.get('addresses') or [] if a.get('ip') == IP]
+    assert len(rows) == 1 and rows[0].get('key') == 'd:' + MAC, 'wrong address owner'
+    at = rows[0].get('at')
+    assert type(at) is int and 0 < at <= int(g.shell('date +%s')), 'invalid address time'
+    return rows[0]
 
 
 def check_private_state(g):
@@ -168,6 +174,63 @@ def snapshot_digests(g):
     return tuple(row.split()[0] for row in rows)
 
 
+def read_snapshot(g, name, digest):
+    # Keep each serial reply below Guest.until's buffer. LuCI supplies ucode
+    # even on images without the BusyBox hexdump applet.
+    limit = 1 << 20
+    chunk = 65536
+    data = bytearray()
+    for n in range((limit + 4096) // chunk + 1):
+        cmd = (f'cd {STATE} && f={name}.state.gz && test -f "$f" && test ! -L "$f" && '
+               f'test "$(wc -c < "$f")" -le {limit+4096} || exit 1; '
+               f'if command -v hexdump >/dev/null; then dd if="$f" bs={chunk} skip={n} count=1 '
+               """2>/dev/null | hexdump -v -e '1/1 "%02x"'; else """
+               f"""ucode -e 'import {{ readfile }} from "fs"; print(hexenc(substr("""
+               f"""readfile("{name}.state.gz"),{n*chunk},{chunk})));'; fi""")
+        part = bytes.fromhex(g.shell(cmd))
+        if len(part) > chunk:
+            raise ValueError
+        data.extend(part)
+        if len(part) < chunk:
+            break
+    if len(data) > limit + 4096 or hashlib.sha256(data).hexdigest() != digest:
+        raise ValueError
+    stream = zlib.decompressobj(31)
+    raw = stream.decompress(data, limit + 129)
+    prefix = b'{"version":1,"data":'
+    if not stream.eof or stream.unused_data or not raw.startswith(prefix) or not raw.endswith(b'}\n'):
+        raise ValueError
+    # Hash exactly what Go marshalled, including its original string escapes.
+    payload = raw[len(prefix):-2]
+    if len(payload) > limit:
+        raise ValueError
+    return json.loads(payload), hashlib.sha256(payload).hexdigest()
+
+
+def verify_snapshot(g, digests, previous, at):
+    try:
+        base, digest = read_snapshot(g, 'devices', digests[0])
+        extra, _ = read_snapshot(g, 'devices-extra', digests[1])
+        key = 'd:' + MAC
+        rows = base[key]['Addresses']
+        entries = extra['evidence'][key]['a']
+        assert extra['base'] == digest and 0 < len(entries) <= len(rows) <= 8
+        last = 0
+        found = False
+        for entry in entries:
+            i = entry['i']
+            assert type(i) is int and last < i <= len(rows)
+            last = i
+            row = rows[i-1]
+            if row.get('ip') == IP and row.get('key') == key and row.get('at') == at:
+                assert type(row['at']) is int and type(entry['s']) is int and entry['s'] == previous
+                found = True
+        assert found
+    except (AssertionError, ValueError, KeyError, TypeError, AttributeError, RuntimeError, zlib.error):
+        # Guest.shell errors may include console data. Never log private bytes.
+        raise AssertionError('invalid r2 device snapshot') from None
+
+
 def save_evidence(g, previous):
     # The passive lease must be observed twice. It proves address continuity,
     # not reachability. Remove it before downgrade so r1 cannot rediscover it.
@@ -178,7 +241,7 @@ def save_evidence(g, previous):
         for _ in range(45):
             device = profile(g)
             assert device and PROFILE.items() <= device['profile'].items(), 'profile lost'
-            row = address(device)
+            row = address(g, device)
             at = row.get('at')
             if (type(at) is int and type(row.get('since')) is int and
                     row['since'] == previous < at and at >= start):
@@ -192,7 +255,8 @@ def save_evidence(g, previous):
     g.api('devices.update', {'keys': [device['key']], 'profile': PROFILE.copy()}, True)
     after = snapshot_digests(g)
     assert all(len(new) == 64 and new != old for old, new in zip(before, after)), 'unchanged r2 private snapshot'
-    print('PASS r2 continuous address checkpoint', previous, at, flush=True)
+    verify_snapshot(g, after, previous, at)
+    print('PASS r2 continuous address checkpoint', flush=True)
     return at
 
 
@@ -249,11 +313,11 @@ def exercise(g):
         assert device and PROFILE.items() <= device['profile'].items(), 'profile lost'
         if index == 0:
             first = device['first']
-            observed = address(device).get('at')
+            observed = address(g, device).get('at')
             assert type(first) is int and type(observed) is int and 0 < first <= observed, 'initial address missing'
         else:
             assert device['first'] == first, 'device discovery time changed'
-            assert address(device).get('at') == observed, 'saved address lost'
+            assert address(g, device).get('at') == observed, 'saved address lost'
             if version == R2:
                 observed = save_evidence(g, observed)
                 check_private_state(g)

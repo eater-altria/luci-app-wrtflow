@@ -1,6 +1,10 @@
 """Offline controls for the minor upgrade. No guest or firmware required."""
+import gzip
+import hashlib
+import json
 from pathlib import Path
 from types import SimpleNamespace
+import subprocess
 import tarfile
 import tempfile
 import runpy
@@ -9,6 +13,37 @@ import zlib
 from unittest.mock import Mock, patch
 
 minor = runpy.run_path(str(Path(__file__).with_name('router-minor.py')))
+
+
+def snapshots(fault):
+    key = 'd:' + minor['MAC']
+    addr = dict(key=key, ip=minor['IP'], at=42)
+    entry = dict(i=2, s=22)
+    if fault == 'disk owner':
+        addr['key'] = 'd:02:34:00:00:00:02'
+    if fault == 'disk time':
+        addr['at'] = 43
+    if fault == 'disk index':
+        entry['i'] = 1
+    if fault == 'disk since':
+        entry['s'] = 21
+    base = {key: dict(Addresses=[dict(addr, ip='192.0.2.33'), addr], Host='A&B')}
+
+    def encode(data):
+        return json.dumps(data, separators=(',', ':')).replace('&', r'\u0026').encode()
+
+    def pack(raw):
+        return gzip.compress(b'{"version":1,"data":' + raw + b'}\n', mtime=0)
+
+    raw = encode(base)
+    digest = '0'*64 if fault == 'binding' else hashlib.sha256(raw).hexdigest()
+    evidence = {key: dict(a=[entry])} if fault != 'disk key' else {}
+    extra = pack(encode(dict(base=digest, evidence=evidence)))
+    if fault == 'gzip':
+        extra = b'not gzip'
+    if fault == 'truncated':
+        extra = extra[:-1]
+    return pack(raw), extra
 
 
 class Minor(unittest.TestCase):
@@ -32,6 +67,10 @@ class Minor(unittest.TestCase):
         for fault, message in [('no repeat', 'continuous'), ('stale', 'continuous'),
                                ('no save', 'snapshot'), ('stale extra', 'snapshot'), ('damaged', 'damaged'),
                                ('warning', 'system.storage'), ('missing profile', 'profile lost'),
+                               ('owner', 'address'), ('future', 'address'),
+                               ('gzip', 'snapshot'), ('truncated', 'snapshot'), ('binding', 'snapshot'),
+                               ('disk owner', 'snapshot'), ('disk index', 'snapshot'), ('disk time', 'snapshot'),
+                               ('disk key', 'snapshot'), ('disk since', 'snapshot'),
                                ('old address', 'address'), ('policy', 'interval'),
                                ('uci', 'UCI changed'), ('history', 'bytes changed')]:
             with self.subTest(fault=fault), patch('time.sleep'), self.assertRaisesRegex(AssertionError, message):
@@ -46,6 +85,7 @@ class Minor(unittest.TestCase):
         g.running.side_effect = [11, 12, 13]
         windows = []
         lease = False
+        base, extra = snapshots(fault)
 
         def query(start, end):
             if end == 20 + len(windows)*10 + 10:
@@ -57,11 +97,15 @@ class Minor(unittest.TestCase):
             if method == 'devices.list':
                 if fault == 'missing profile' and len(windows) == 3:
                     return {'devices': []}
-                addr = dict(ip='192.0.2.34', at=22)
+                addr = dict(key='d:'+minor['MAC'], ip='192.0.2.34', at=22)
                 if len(windows) == 2 and lease and fault != 'no repeat':
                     addr.update(since=22, at=28 if fault == 'stale' else 42)
                 if len(windows) == 3 and fault != 'old address':
                     addr['at'] = 42
+                    if fault == 'owner':
+                        addr['key'] = 'd:02:34:00:00:00:02'
+                if fault == 'future' and (len(windows) == 3 or len(windows) == 2 and lease):
+                    addr['at'] = 500
                 return {'devices': [{'key': 'd:'+minor['MAC'], 'profile': minor['PROFILE'],
                                     'first': 22, 'addresses': [addr]}]}
             if method == 'events.list':
@@ -93,13 +137,17 @@ class Minor(unittest.TestCase):
                 return ('c' if fault == 'uci' and len(windows) == 3 else 'b')*64 + '  -'
             if '.damaged' in cmd:
                 return 'devices.state.gz.damaged' if fault == 'damaged' and len(windows) == 3 else ''
+            if 'hexdump' in cmd:
+                return (extra if 'devices-extra.state.gz' in cmd else base).hex()
             if 'devices-extra.state.gz' in cmd:
                 saved = sum(c.args[0] == 'devices.update' for c in g.api.call_args_list) == 2
-                base = 'd' if saved else 'c'
-                extra = 'e' if fault == 'stale extra' or not saved else 'f'
-                return base*64 + '\n' + ('missing' if fault == 'no save' else extra*64)
+                b = hashlib.sha256(base).hexdigest() if saved else 'c'*64
+                e = 'e'*64 if fault == 'stale extra' or not saved else hashlib.sha256(extra).hexdigest()
+                return b + '\n' + ('missing' if fault == 'no save' else e)
             self.assertNotIn('.apk-new', cmd)
-            return str(20+10*len(windows)) if cmd == 'date +%s' else 'h-original'
+            if cmd == 'date +%s':
+                return '42' if lease and len(windows) == 2 else str(20+10*len(windows))
+            return 'h-original'
 
         g.shell.side_effect = shell
         swap = Mock(side_effect=[11, 12, 13])
@@ -117,6 +165,40 @@ class Minor(unittest.TestCase):
                                                       'profile': minor['PROFILE']}, True)] * 2)
         self.assertEqual(sum(call.args[0].endswith('uci export wrtflow | sha256sum')
                              for call in g.shell.call_args_list), 4)
+
+    def test_snapshot_shell(self):
+        # Exercise the exact shell quoting and the console framing budget.
+        with tempfile.TemporaryDirectory() as root:
+            files = snapshots(None)
+            for name, blob in zip(('devices', 'devices-extra'), files):
+                (Path(root) / (name + '.state.gz')).write_bytes(blob)
+
+            def shell(cmd):
+                self.assertLess(len(cmd.encode()) + 90, 512)
+                self.assertNotIn('\n', cmd)
+                cmd = cmd.replace('cd ' + minor['STATE'], 'cd .')
+                return subprocess.check_output(['/bin/sh', '-c', cmd], cwd=root, text=True)
+
+            g = Mock(shell=shell)
+            minor['verify_snapshot'](g, [hashlib.sha256(b).hexdigest() for b in files], 22, 42)
+            raw = b'{"version":1,"data":"' + b'x'*65536 + b'"}\n'
+            blob = gzip.compress(raw, compresslevel=0)
+            (Path(root) / 'devices.state.gz').write_bytes(blob)
+            value, _ = minor['read_snapshot'](g, 'devices', hashlib.sha256(blob).hexdigest())
+            self.assertEqual(len(value), 65536)
+
+    def test_snapshot_limits(self):
+        base, extra = snapshots(None)
+        for bad in (extra + b'!', extra + extra, gzip.compress(bytes((1 << 20) + 129))):
+            g = Mock()
+            g.shell.side_effect = [base.hex(), bad.hex()]
+            with self.assertRaisesRegex(AssertionError, 'snapshot'):
+                minor['verify_snapshot'](g, [hashlib.sha256(b).hexdigest() for b in (base, bad)], 22, 42)
+        g = Mock()
+        g.shell.side_effect = RuntimeError('private console output')
+        with self.assertRaisesRegex(AssertionError, '^invalid r2 device snapshot$') as error:
+            minor['verify_snapshot'](g, ['a', 'b'], 22, 42)
+        self.assertTrue(error.exception.__suppress_context__)
 
     def test_effective_options(self):
         good = dict(profile='lite', interval=2, saveMinutes=10)
