@@ -88,6 +88,7 @@ func (s *intService) sendMetrics(ctx context.Context, r *Runtime, c intConfig) {
 var intEventName = regexp.MustCompile("^[a-zA-Z0-9_.-]{1,64}$")
 
 type intOutput struct {
+	boundary        uint64
 	endpoint        intEndpoint
 	queue           []Event
 	wake            chan struct{}

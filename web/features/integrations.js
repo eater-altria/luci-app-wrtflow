@@ -131,7 +131,14 @@ function summary(data, c, privacy) {
       )
   }
   if (c.mqtt?.cleanup)
-    html += line('MQTT 清理', data.cleaned === true ? '清理完成' : '尚未完成，请保留原配置')
+    html += line(
+      'MQTT 清理',
+      data.cleaned === true
+        ? data.cleanupPartial
+          ? '仅清理已知主题，请核查原代理上的历史数据'
+          : '清理完成'
+        : '尚未完成，请保留原配置'
+    )
   let out = card('最近一次传输', html)
   if (!c.nikki?.enabled) return out
   const v = data.nikki
@@ -189,6 +196,19 @@ export async function mount(root, ctx) {
   )
   let config,
     version = 0
+  const dispose = () => {
+    ++version
+    config = undefined
+    form.hidden = true
+    set.replaceChildren()
+    status.replaceChildren()
+    form.onsubmit = null
+  }
+  if (ctx.signal.aborted) {
+    dispose()
+    return
+  }
+  ctx.signal.addEventListener('abort', dispose, { once: true })
   function show(c) {
     config = c
     if (ctx.writable && !ctx.privacy) {
@@ -200,6 +220,7 @@ export async function mount(root, ctx) {
     }
   }
   async function refresh() {
+    if (ctx.signal.aborted) return
     const seq = ++version
     if (ctx.privacy || !ctx.writable) {
       if (!form.hidden) {
@@ -248,4 +269,5 @@ export async function mount(root, ctx) {
   }
   ctx.refresh(refresh)
   await refresh()
+  return dispose
 }
