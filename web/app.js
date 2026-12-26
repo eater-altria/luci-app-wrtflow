@@ -28,6 +28,7 @@ const s = {
   filter: '',
   limit: 30,
   lines: { down: true, up: true },
+  historyDirty: false,
   paused: false
 }
 let data = null,
@@ -133,6 +134,7 @@ function ctx() {
     },
     invalidateHistory() {
       if (page !== s.page || s.view !== 'devices') return
+      s.historyDirty = true
       $('download').close()
       exportData = exportSvg = null
       // Never join the extension refresh queue from one of its own callbacks.
@@ -174,7 +176,7 @@ function syncState() {
   $('calendar').setAttribute('aria-pressed', s.range === 'custom')
   for (const b of container.querySelectorAll('[data-line]'))
     b.setAttribute('aria-pressed', s.lines[b.dataset.line])
-  document.querySelector('.export').disabled = !data || !!failure
+  document.querySelector('.export').disabled = !data || !!failure || s.historyDirty
 }
 
 function render() {
@@ -263,6 +265,7 @@ async function load(interactive = true, rangeChanged = false) {
       throw new Error('network')
     if (request !== controller) return
     data = next
+    s.historyDirty = false
     // Relative presets resolve against the last collected frame, not wall time.
     s.bounds = [next.from, next.to]
     received = Date.now()
@@ -680,6 +683,12 @@ const actions = {
     s.paused = !s.paused
     if (s.paused) {
       clearTimeout(timer)
+      if (controller && s.bounds && !s.external && s.historyDirty) {
+        // Supersede the moving query with a mandatory read of the visible interval.
+        syncState()
+        void load()
+        return
+      }
       if (controller && s.bounds) {
         controller.abort()
         controller = null

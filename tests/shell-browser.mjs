@@ -528,6 +528,10 @@ async function pausedNavigation(regressions) {
   p.on('pageerror', (e) => errors.push(e.message))
   const clock = 1788481197
   const original = [clock - 600, clock]
+  let release
+  const gate = new Promise((resolve) => {
+    release = resolve
+  })
   let reads = 0
   await p.route('**/session', (r) =>
     r.fulfill({ json: { version: 1, data: { writable: true, token: 'fixture' } } })
@@ -536,16 +540,37 @@ async function pausedNavigation(regressions) {
   await p.route('**/data?*', async (r) => {
     const n = reads++
     const result = fixture(new URL(r.request().url()).searchParams, clock + n * 5)
+    result.rows = result.rows.slice(0, n ? 1 : 2)
     if (n) {
       for (const item of [result, ...result.rows]) item.currentSeconds = 0
     }
+    if (n === 1 || n === 2) await gate
     await r.fulfill({ json: result })
   })
   const ready = async () => p.waitForSelector('#dashboard[aria-busy=false]')
   const bounds = () => p.evaluate(() => [window.deviceCtx.from, window.deviceCtx.to])
   await p.goto(origin + '/#devices')
   await ready()
+  const pending = p.waitForRequest((r) => r.url().includes('/data?'))
+  await p.evaluate(() => window.deviceCtx.invalidateHistory())
+  await pending
+  // Independently arriving device metadata triggers render() during the history read.
+  await p.evaluate(() => window.deviceCtx.updateDevices({ names: {} }))
+  assert.ok(await p.isDisabled('[data-action=export]'))
   await p.click('#pause')
+  assert.ok(await p.isDisabled('[data-action=export]'))
+  release()
+  await ready()
+  if ((await p.locator('#rows tr').count()) !== 1)
+    regressions.push('P1 stale ranking after immediate pause')
+  const download = async () => {
+    await p.click('[data-action=export]')
+    const [file] = await Promise.all([p.waitForEvent('download'), p.click('[data-save=json]')])
+    return JSON.parse(await readFile(await file.path(), 'utf8'))
+  }
+  const saved = await download()
+  if (saved.rows.length !== 1) regressions.push('P1 stale export')
+  assert.deepEqual([saved.from, saved.to], original)
   async function follow(selector) {
     await Promise.all([p.waitForResponse((r) => r.url().includes('/data?')), p.click(selector)])
     await ready()
