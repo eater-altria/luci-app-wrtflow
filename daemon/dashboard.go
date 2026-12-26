@@ -107,6 +107,22 @@ func (r *Runtime) dashboard(ctx context.Context, q Query) (Result, error) {
 		h.entities[key] = e
 	}
 	result, err := h.queryContext(ctx, q, st, now, &idx)
+	if err != nil {
+		return result, err
+	}
+	// Use the resolved range. Negative starts and open ends refer to the
+	// latest frame, and can differ from the router's current wall time.
+	if err := acquireUntil(ctx, r.mu.TryRLock); err != nil {
+		return Result{}, err
+	}
+	events := make([]Event, 0)
+	for _, e := range r.events {
+		if e.At >= result.From && e.At < result.To && e.At <= now {
+			events = append(events, e)
+		}
+	}
+	r.mu.RUnlock()
+	result.Events = &events
 	// Filter only the output. Physical timestamps remain evidence for
 	// historical slices, even when the local clock has moved backwards.
 	for i := range result.Rows {

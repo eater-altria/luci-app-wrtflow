@@ -597,6 +597,7 @@ type Status struct {
 }
 type Result struct {
 	Status
+	Events *[]Event `json:"events,omitempty"` // dashboard only, present even for an empty window
 	Query
 	Now            int64      `json:"now"`
 	First          int64      `json:"first"`
