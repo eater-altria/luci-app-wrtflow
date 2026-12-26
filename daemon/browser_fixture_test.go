@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -31,8 +32,55 @@ func TestBrowserFixture(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	app, frame, now := seedBrowserFixture(t, ctx, dir, size, time.Now)
+	closeClients, err := app.api.listen(filepath.Join(dir, "read.sock"), filepath.Join(dir, "write.sock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeClients()
+	done := make(chan struct{})
+	// Disk commands use the real worker. Background checkpointing is
+	// intentionally disabled for ephemeral, synthetic data.
+	go func() {
+		defer close(done)
+		check := time.NewTicker(250 * time.Millisecond)
+		defer check.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-check.C:
+				if app.disk.rescan.Load() {
+					app.disk.refresh(app.disk.options.Load(), app.r.now().Unix())
+				}
+			case job := <-app.disk.jobs:
+				app.disk.perform(job)
+			}
+		}
+	}()
+	fmt.Println("WRTFLOW_PREVIEW_EPOCH", now)
+	fmt.Println("WRTFLOW_PREVIEW_READY")
+	go func() { var b [1]byte; _, _ = os.Stdin.Read(b[:]); cancel() }()
+	timer := time.NewTicker(5 * time.Second)
+	defer timer.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			<-done
+			return
+		case <-timer.C:
+			if size > 0 {
+				app.server.publish(app.r, frame(now, 5), 5, true)
+				now += 5
+			}
+		}
+	}
+}
+
+func seedBrowserFixture(t *testing.T, ctx context.Context, dir string, size int, clock func() time.Time) (*service, func(int64, int64) Observation, int64) {
+	t.Helper()
 	c := serviceOptions{days: 3650, limit: 16, history: filepath.Join(dir, "wrtflow"), config: filepath.Join(dir, "config"), router: "WRTFlow Lab"}
-	app, err := newService(ctx, c, time.Now)
+	app, err := newService(ctx, c, clock)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -90,13 +138,13 @@ func TestBrowserFixture(t *testing.T) {
 		f.Values = append(f.Values, Value{"wan", sum})
 		return f
 	}
-	now := time.Now().Unix()
+	now := clock().Unix()
 	if size > 0 {
 		h := app.server.h
 		for at := now - 35*day; at < now-hour; at += 3 * hour {
 			v := frame(at, min(3*hour, now-hour-at))
 			for k, e := range v.Entities {
-				h.entities[k] = e
+				h.entities[k] = mergeEvidence(h.entities[k], e)
 			}
 			slices.SortFunc(v.Values, func(a, b Value) int { return strings.Compare(a.Key, b.Key) })
 			h.insert(len(h.tiers)-4, v.Frame, sampleRates(v.Frame, float64(v.End-v.Start)))
@@ -127,45 +175,59 @@ func TestBrowserFixture(t *testing.T) {
 			}
 		}
 	}
-	closeClients, err := app.api.listen(filepath.Join(dir, "read.sock"), filepath.Join(dir, "write.sock"))
-	if err != nil {
-		t.Fatal(err)
+	return app, frame, now
+}
+
+// The host validator reads the real API responses without opening sockets.
+func TestTransportFixed(t *testing.T) {
+	if os.Getenv("WRTFLOW_TRANSPORT_FIXED") != "1" {
+		t.Skip("run tests/router-transport-fixed.py")
 	}
-	defer closeClients()
-	done := make(chan struct{})
-	// Disk commands use the real worker. Background checkpointing is
-	// intentionally disabled for ephemeral, synthetic data.
-	go func() {
-		defer close(done)
-		check := time.NewTicker(250 * time.Millisecond)
-		defer check.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-check.C:
-				if app.disk.rescan.Load() {
-					app.disk.refresh(app.disk.options.Load(), app.r.now().Unix())
+	for _, size := range []int{10, 80, 200, 500} {
+		t.Run(strconv.Itoa(size), func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			const epoch = 1788481234
+			app, _, now := seedBrowserFixture(t, ctx, t.TempDir(), size, func() time.Time { return time.Unix(epoch, 0) })
+			h := app.server.h
+			crosses := false
+			h.visit(now-hour, now, func(f Frame) {
+				if f.Start < now-hour && f.End > now-hour {
+					crosses = true
 				}
-			case job := <-app.disk.jobs:
-				app.disk.perform(job)
+			})
+			if size >= 200 && !crosses {
+				t.Fatal("hour must start inside a compacted frame")
 			}
-		}
-	}()
-	fmt.Println("WRTFLOW_PREVIEW_READY")
-	go func() { var b [1]byte; _, _ = os.Stdin.Read(b[:]); cancel() }()
-	timer := time.NewTicker(5 * time.Second)
-	defer timer.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			<-done
-			return
-		case <-timer.C:
-			if size > 0 {
-				app.server.publish(app.r, frame(now, 5), 5, true)
-				now += 5
+			for i := 0; i < size; i++ {
+				key := fmt.Sprintf("d:02:20:26:00:%02x:%02x", i/256, i%256)
+				if first := h.entities[key].discovery(); first != epoch-35*day+3*hour {
+					t.Fatalf("%s first=%d", key, first)
+				}
 			}
-		}
+			for index, method := range []string{"history.dashboard", "devices.list", "analytics.report", "analytics.report"} {
+				args := map[string]any{"from": now - hour, "to": now}
+				switch method {
+				case "history.dashboard":
+					args["target"] = "wan"
+				case "devices.list":
+					args = map[string]any{}
+				case "analytics.report":
+					args["zone"] = "UTC"
+					keys := []string{}
+					if index == 3 {
+						for i := 0; i < 6; i++ {
+							keys = append(keys, fmt.Sprintf("d:02:20:26:00:00:%02x", i))
+						}
+					}
+					args["keys"] = keys
+				}
+				req, err := json.Marshal(map[string]any{"version": 1, "method": method, "args": args})
+				if err != nil {
+					t.Fatal(err)
+				}
+				fmt.Printf("FIXED %d %d %s %s\n", size, epoch, req, app.api.response(ctx, req, false))
+			}
+		})
 	}
 }

@@ -158,7 +158,7 @@ def fixture_name(index):
     return f'家庭终端 {index+1:03d}'
 
 
-def validate(data, method, count, args, history=None):
+def validate(data, method, count, args, history=None, *, epoch=None):
     rows = data['rows' if method == 'history.dashboard' else 'devices']
     devices = {r['key']: r for r in rows if r['key'].startswith('d:')}
     expected = [f'd:02:20:26:00:{i//256:02x}:{i%256:02x}' for i in range(count)]
@@ -171,8 +171,15 @@ def validate(data, method, count, args, history=None):
         if row['name'] != fixture_name(i):
             raise ValueError('wrong device name ' + key)
         if method == 'devices.list':
+            # Every fixture device is observed on every tick. First evidence
+            # is the end of the first three-hour frame, not its start.
+            first, last = row['first'], row['last']
+            if epoch is not None and (first != epoch - 35*86400 + 3*3600 or last < epoch):
+                raise ValueError('wrong first or last observation ' + key)
+            if row['fresh'] is not (0 <= last - first < 86400):
+                raise ValueError('wrong fresh flag ' + key)
             ips = {a['ip'] for a in row['addresses'] if a['key'] == key}
-            if (row['members'] != [key] or row['state'] != 'online' or not row['fresh'] or
+            if (row['members'] != [key] or row['state'] != 'online' or
                     not 0 < row['first'] <= row['last'] or not 0 < row['online'] <= row['known'] or
                     ips != {f'192.0.{2+i//240}.{2+i%240}', f'2001:db8::{i+1:x}'}):
                 raise ValueError('bad device ' + key)
@@ -229,6 +236,8 @@ def validate(data, method, count, args, history=None):
         if len(lines) != len(data['lines']) or set(lines) != {'wan', *args['keys']}:
             raise ValueError('missing or duplicate selected lines')
         for key, line in lines.items():
+            if key != 'wan' and line.get('name') != devices[key]['name']:
+                raise ValueError('wrong curve name ' + key)
             summary = current if key == 'wan' else devices[key]
             curve(line['points'], start, end, volume(summary['bytes']), summary['covered'])
         for direction in ('down','up'):
@@ -274,7 +283,7 @@ def receive(g, path, fields, row):
     return body
 
 
-def measure(g, ram, count, method, args, case, history):
+def measure(g, ram, count, method, args, case, history, epoch):
     request = compact(dict(version=1, method=method, args=args))
     fields = {'request': request}
     raw = g.shell('echo ' + shlex.quote(request) + ' | wrtflow api >/tmp/raw && '
@@ -295,7 +304,7 @@ def measure(g, ram, count, method, args, case, history):
             if path != '/data':
                 assert doc['version'] == 1
                 doc = doc['data']
-            row['verified'] = validate(doc, method, count, args, history)
+            row['verified'] = validate(doc, method, count, args, history, epoch=epoch)
             assert row.get('http', 200) == 200 and row.get('ubus', 0) == 0
         except (OSError, http.client.HTTPException, AssertionError, ValueError, TypeError,
                 KeyError, IndexError) as exc:
@@ -419,6 +428,7 @@ def exercise(g, ram, budget, counts, workload_only):
     for n in counts:
         emit(ram=ram, count=n, budgetMiB=budget)
         folder = start(g, n, budget)
+        epoch = int(g.shell(f"awk '/^WRTFLOW_PREVIEW_EPOCH /{{print $2}}' {folder}/output"))
         initial = memory(g)
         g.shell(f'cd {folder} || exit 1; sh /tmp/watch.sh </dev/null >>mem.log 2>watch.err & echo $! >watch.pid')
         # End at an already published sample. A wall-clock endpoint may gain
@@ -433,7 +443,7 @@ def exercise(g, ram, budget, counts, workload_only):
             ('analytics.report', dict(period, keys=[]), 'hour'),
             ('analytics.report', dict(period, keys=[f'd:02:20:26:00:00:{i:02x}' for i in range(6)]), 'six')
         ]:
-            ok &= measure(g, ram, n, method, args, case, history)
+            ok &= measure(g, ram, n, method, args, case, history, epoch)
             g.shell(f"awk '/MemAvailable/{{print $2}}' /proc/meminfo >>{folder}/mem.log")
         if n == 500:
             args = {'from': now-3600, 'to': now, 'target': 'wan'}

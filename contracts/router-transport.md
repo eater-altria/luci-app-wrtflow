@@ -2,11 +2,12 @@
 
 ## 复现
 
-在 `9956789` 的独立归档中加入 J20 改动。宿主检查只需 Python 3。三个客机入口共用 `tests/router-lifecycle.py` 的镜像校验与启动方式。将已校验的 ImmortalWrt 25.12.2 armsr/armv8 generic 内核和 ext4 根镜像压缩包按原名放进本地 `.work/vm/`，备好 QEMU 和本机 Go 工具链。没有远程目标和下载选项。禁止使用 Python 优化模式。
+在 `53d857b` 的独立归档中加入 J25 改动。宿主单元检查使用 Python 3，固定时间回归还需要本机 Go 工具链。三个客机入口共用 `tests/router-lifecycle.py` 的镜像校验与启动方式。将已校验的 ImmortalWrt 25.12.2 armsr/armv8 generic 内核和 ext4 根镜像压缩包按原名放进本地 `.work/vm/`，备好 QEMU 和本机 Go 工具链。没有远程目标和下载选项。禁止使用 Python 优化模式。
 
 ```sh
 export GOMAXPROCS=2 GOCACHE="$PWD/.work/go-cache"
 python3 tests/router-transport-checks.py
+python3 tests/router-transport-fixed.py
 ```
 
 三个入口默认各启动一台 256 MiB 客机，使用仓库根目录的 `dist/luci-app-wrtflow-2.0.0-r1.aarch64_generic.apk`。均支持 `--current FILE` 指定其他位置的同版本 ARM64 包和 `--ram 256`。每次运行使用临时系统盘和只读输入盘，两个用户态网络均设置 `restrict=on`，仅通过动态分配的宿主回环端口访问客机 HTTP。退出时关闭客机并删除临时盘。以下客机命令应分别运行。
@@ -20,6 +21,14 @@ python3 tests/router-transport-http.py --ram 256
 默认保留安装包的守护程序和 LuCI 控制器。仅显式指定 `--inject` 时才从当前源码编译替换程序、复制控制器并重启客机 rpcd 和 uhttpd。启动日志记录内存、APK 的 SHA-256 和注入状态。三条路径均检查 read 与 cursor 签名及缺少 socket 扩展的回退环境。
 
 主测试先核实 procd 服务及真实采样、保存与重启，再停止服务，确认进程与套接字已清理，接入 `TestBrowserFixture` 和定长夹具。`--count 500` 可只运行一组业务数据。会话测试只另编定长夹具，在客机内暂时包装 rpcd 入口，将调用转交给原包的入口脚本，比对会话摘要后恢复入口。HTTP 对照默认不编译任何程序。
+
+## J25 首次发现与曲线归属
+
+预填 35 天历史时，同一设备按物理键合并发现证据。首帧持续三小时，首次观测发生在帧末，故每台设备的 `first` 都应比夹具初始化时刻早 3013200 秒。客机从预览进程的 `WRTFLOW_PREVIEW_EPOCH` 读取这一时刻，独立核对所有设备的 `first`。后续五秒采样可以推进 `last`，不会改变首次观测时间或查询窗口。
+
+服务端以读取时刻距首次发现不足 86400 秒判定新设备。夹具中的终端每次采样均有观测，最后一次观测已足以证明所有预填设备应为 `fresh=false`。宿主单元用例分别核对 86399 秒时为真、86400 秒时为假，并拒绝把首次证据重置为最近一小时。分析报告中每条非 WAN 曲线的名称必须与同键设备名称一致。逐键字节核对和分族合计容差保持不变。
+
+固定时间回归将时钟设为 Unix 秒 `1788481234`，200 和 500 台场景要求查询左边界严格落在聚合帧内部。四档共 16 份 Go API 正常响应通过校验。逐档篡改新设备标记、首次发现时间或交换两条曲线的名称，12 个反例均被拒绝。该检查在宿主进程内执行，不经过客机、套接字或 HTTP。
 
 ## J20 宿主复核
 

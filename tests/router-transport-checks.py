@@ -42,13 +42,18 @@ class Controls(unittest.TestCase):
         names = ['家庭存储', '书房电脑', '客厅电视', '游戏主机', '平板电脑', '影音服务器']
         for i, key in enumerate(['wan', *args['keys']]):
             down = 3600 - i * 100
-            data['lines'].append(dict(key=key, points=[[100, 3700, down, 7200, 3600]]))
+            data['lines'].append(dict(key=key, name=names[i-1] if i else 'WAN', points=[[100, 3700, down, 7200, 3600]]))
             if i:
                 data['devices'].append(dict(key=key, name=names[i-1], covered=3600,
                                             sharePct=100*(down+7200)/62700,
                                             bytes=dict(down=down, up=7200)))
         history = {key: (100, 3700, 3500-100*i, 7200) for i, key in enumerate(args['keys'])}
         self.assertEqual(t['validate'](data, 'analytics.report', 6, args, history), 6)
+        renamed = deepcopy(data)
+        a, b = renamed['lines'][1:3]
+        a['name'], b['name'] = b['name'], a['name']
+        with self.assertRaisesRegex(ValueError, 'curve name'):
+            t['validate'](renamed, 'analytics.report', 6, args, history)
         swapped = deepcopy(data)
         a, b = swapped['devices'][:2]
         for field in ('bytes', 'covered', 'sharePct'):
@@ -125,6 +130,30 @@ class Controls(unittest.TestCase):
                 wrong[0]['name'] = names[1]
             with self.subTest(index=index), self.assertRaisesRegex(ValueError, 'name'):
                 t['validate']({'devices': wrong}, 'devices.list', 12, {})
+
+    def test_first_and_fresh(self):
+        key = 'd:02:20:26:00:00:00'
+        epoch = 1788481234
+        row = dict(key=key, name='家庭存储', members=[key], state='online',
+                   last=epoch, online=5, known=5, profile=dict(pinned=True), group='影音',
+                   addresses=[dict(key=key, ip=ip) for ip in ('192.0.2.2', '2001:db8::1')])
+
+        def check(anchor=None):
+            return t['validate']({'devices': [row]}, 'devices.list', 1, {}, epoch=anchor)
+
+        for age, fresh in [(86399, True), (86400, False), (3013200, False)]:
+            with self.subTest(age=age):
+                row.update(first=epoch-age, fresh=fresh)
+                self.assertEqual(check(), 1)
+                row['fresh'] = not fresh
+                with self.assertRaisesRegex(ValueError, 'fresh'):
+                    check()
+        row.update(first=epoch-3013200, last=epoch+5, fresh=False)
+        self.assertEqual(check(epoch), 1)
+        for age in (3600, 3013201, 35*86400):
+            row.update(first=epoch-age, fresh=age < 86400)
+            with self.assertRaisesRegex(ValueError, 'first'):
+                check(epoch)
 
     def test_ubus_byte_limits(self):
         def read(blocks):
