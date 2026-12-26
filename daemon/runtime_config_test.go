@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -176,5 +177,53 @@ func TestConfigDirectorySyncFailure(t *testing.T) {
 	}
 	if !bytes.Equal(c.values["test"], openSettings(dir, r).values["test"]) {
 		t.Fatal("live settings differ from reload")
+	}
+}
+
+func TestNullConfigDoesNotResetLivePolicy(t *testing.T) {
+	for _, tc := range []struct {
+		module, good string
+		bad          []string
+	}{
+		{"storage", `{"days":7200,"limitMiB":256,"backupHours":24,"backupCount":8}`, []string{`{"days":null,"limitMiB":null,"backupHours":null,"backupCount":null}`, `{"backupDir":null}`, `{"backupMount":null}`}},
+		{"system", `{"profile":"lite","interval":12,"saveMinutes":60,"downMbps":200}`, []string{`{"profile":null,"interval":null}`, `{"saveMinutes":null}`, `{"downMbps":null}`}},
+		{"quality", `{"interval":30}`, []string{`{"speed":{"minutes":null}}`, `{"speed":null}`, `{"targets":[null]}`}},
+		{"integrations", `{"prometheus":true}`, []string{`{"mqtt":{"password":null}}`, `{"entities":[null]}`, `{"prometheus":null}`}},
+		{"alerts", `{"maskDevices":true}`, []string{`{"maskDevices":null}`, `{"rules":[null]}`}},
+	} {
+		t.Run(tc.module, func(t *testing.T) {
+			a, c := isolatedService(t)
+			write := func(v, rev string) string {
+				raw := fmt.Sprintf(`{"version":1,"method":"config.set","args":{"module":%q,"revision":%s,"config":%s}}`, tc.module, rev, v)
+				return string(a.api.response(context.Background(), []byte(raw), true))
+			}
+			cfg := a.api.config
+			if got := write(tc.good, fmt.Sprintf("%q", cfg.revisions[tc.module])); !strings.Contains(got, `"config":`) {
+				t.Fatal(got)
+			}
+			prev, rev := string(cfg.values[tc.module]), cfg.revisions[tc.module]
+			path := filepath.Join(c.config, tc.module+".json")
+			before, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := write(prev, fmt.Sprintf("%q", rev)); !strings.Contains(got, `"config":`) {
+				t.Fatal("canonical roundtrip", got)
+			}
+			for _, v := range append(tc.bad, "{}") {
+				r := fmt.Sprintf("%q", rev)
+				if v == "{}" {
+					r = "null"
+				}
+				got := write(v, r)
+				if !strings.Contains(got, `"error":"invalid_arguments"`) {
+					t.Errorf("accepted %s revision %s", v, r)
+				}
+				after, err := os.ReadFile(path)
+				if err != nil || !bytes.Equal(before, after) || string(cfg.values[tc.module]) != prev || cfg.revisions[tc.module] != rev {
+					t.Fatal("invalid input changed live or persisted configuration")
+				}
+			}
+		})
 	}
 }

@@ -181,6 +181,14 @@ func filterSecrets(value, previous any, hide bool, depth int) error {
 			if !canonicalPrivateKey(k) {
 				return errInvalid
 			}
+			// Go silently ignores null when decoding into a scalar with
+			// defaults. Only round-trip a null already emitted by this
+			// module for an absent collection. Never clear secrets this way.
+			if x == nil && !hide {
+				if prior, ok := old[k]; !ok || prior != nil || secretKey(k) {
+					return errInvalid
+				}
+			}
 			if secretKey(k) {
 				if x == nil || x == "" {
 					continue
@@ -208,6 +216,9 @@ func filterSecrets(value, previous any, hide bool, depth int) error {
 	case []any:
 		old, _ := previous.([]any)
 		for _, x := range v {
+			if x == nil && !hide {
+				return errInvalid
+			}
 			if err := filterSecrets(x, previousEntry(old, x), hide, depth+1); err != nil {
 				return err
 			}
@@ -286,10 +297,19 @@ func openSettings(dir string, r *Runtime) *settings {
 	return c
 }
 
+type configVersion string
+
+func (v *configVersion) UnmarshalJSON(raw []byte) error {
+	if len(raw) == 0 || raw[0] != '"' {
+		return errInvalid
+	}
+	return json.Unmarshal(raw, (*string)(v))
+}
+
 type configRequest struct {
 	Module   string          `json:"module"`
 	Config   json.RawMessage `json:"config,omitempty"`
-	Revision string          `json:"revision,omitempty"`
+	Revision configVersion   `json:"revision,omitempty"`
 }
 
 // Revision IDs are local to one process and convey nothing about secrets.
@@ -355,7 +375,7 @@ func (c *settings) handleContext(ctx context.Context, write bool, args json.RawM
 		return nil, err
 	}
 	if write {
-		if req.Revision != "" && req.Revision != revision {
+		if req.Revision != "" && string(req.Revision) != revision {
 			return nil, errors.New("config_changed")
 		}
 		if len(req.Config) > maxConfig {
