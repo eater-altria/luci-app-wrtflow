@@ -104,3 +104,42 @@ func TestCarrierRebuiltSource(t *testing.T) {
 		}
 	}
 }
+
+func TestCarrierUnresolvedIfLink(t *testing.T) {
+	for _, mode := range []string{"carrier-rebuilt", "other-removed"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newCarrierFixture()
+			setLower := func(index string) {
+				p := f.l["ppp0"]
+				p.IfLink = index
+				f.l["ppp0"] = p
+			}
+			setLower("2")
+			f.sample(t, nil, "eth0.10", false)
+			f.sample(t, &Bytes{120, 60}, "eth0.10", false)
+			switch mode {
+			case "carrier-rebuilt":
+				l := f.l["eth0.10"]
+				l.Index = "13"
+				f.l["eth0.10"] = l
+			case "other-removed":
+				f.l["eth0.20"] = Link{Up: true, Index: "5", IfLink: "1", Role: "other"}
+				setLower("5")
+				f.sample(t, nil, "", true)
+				delete(f.l, "eth0.20")
+			}
+			for i := range 3 {
+				o := f.sample(t, nil, "", true)
+				if o.Telemetry.WANs[0].Carrier != "eth0.10" {
+					t.Fatal("lost carrier mapping")
+				}
+				if i > 0 && !slices.Contains(o.Values, Value{"i:eth0.10", Bytes{120, 60}}) {
+					t.Fatal("lost raw counter", o.Values)
+				}
+			}
+			setLower(f.l["eth0.10"].Index)
+			f.sample(t, nil, "", true)
+			f.sample(t, &Bytes{120, 60}, "eth0.10", false)
+		})
+	}
+}

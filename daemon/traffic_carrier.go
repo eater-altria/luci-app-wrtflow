@@ -103,6 +103,11 @@ func (g carrierGraph) dedicated(w WANState, links map[string]Link, networks map[
 	// A cached netifd mapping must agree with every explicit lower link
 	// on every sample. A dotted PPP name alone is not topology evidence.
 	session := links[w.Device]
+	// A stale iflink still contradicts the binding after its device disappears
+	// from the name graph. Only zero, self and absent indices give no evidence.
+	if idx := session.IfLink; idx != "" && idx != "0" && idx != session.Index && idx != l.Index {
+		return false
+	}
 	if len(session.Lower) != 0 || session.IfLink != "" {
 		for _, lower := range g.parents[w.Device] {
 			if lower != dev {
