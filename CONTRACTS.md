@@ -55,3 +55,11 @@ LuCI 经 ubus 回退读取时，保留 request 输入和 response 字符串。�
 - devices.list 允许 limit 和 offset 分页，省略时保留全部设备的读法。分页时返回 total，列表编辑器不依赖一次响应容纳所有设备的完整长备注。响应过大必须明确报错。设备页不得静默丢弃草稿。
 - storage.status 中 earliest 反映磁盘清理后仍保留的最早历史，memoryEarliest 为当前可查询历史。lastBackupSuccess 和 lastBackupFailure 记录本次运行中当前目标的最近结果时间。backupProblem 区分 manual、scheduled、both 和 inventory。信号 backup.failed 计入 system.storeFailed。
 - alerts.status、alerts.history 和 quality.summary 与 integrations.summary 一样，返回查询期间保持一致的模块 revision。状态查询跨越配置变更时返回 config_changed。
+
+## 并发读写和恢复
+
+- `alerts.ack` 除模块版本外，必须提交 `states[id].incidentRef`。恢复后再次触发会更换引用。旧实例报 `incident_changed`，静默仍作用于规则。
+- `integrations.metrics` 在导出前后校验配置版本。跨版本返回 `config_changed`，成功时仍返回文本。只读请求在并发配额已满时最多等候 350 毫秒，连接池上限 8，查询及排队合用 5 秒期限。管理套接字独立，管理操作不重放。
+- `devices.list` 支持 offset、limit、catalog。设备写入可以带完整 expected 版本映射。设备清单的分页与 rpcd 传输层的游标互相独立。详见 [设备契约](contracts/devices.md) 和 [传输契约](contracts/router-transport.md)。
+- 分析页面用 `ctx.explicitRange` 识别用户切换区间。暂停应冻结轮询并保留主动查询。写入提交状态尚未确认时，旧报表不得作为已核实的结果导出。
+- 归档清理、手动备份、定时备份和恢复的暂存名均受目录项上限约束。与活动历史共用目录时，为原子替换留出一个名额。首次创建嵌套目录前检查上级预算。

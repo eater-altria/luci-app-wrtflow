@@ -1,8 +1,10 @@
 # WRTFlow 2 接口指南
 
-本文依据 `071d8ac` 的 [公共契约](CONTRACTS.md)、[LuCI 控制器](package/root/usr/share/ucode/luci/controller/admin/wrtflow.uc) 和 [守护进程网关](daemon/api.go)。产品版本为 2，调用协议仍为 **1**。守护进程只监听本机 Unix 套接字。浏览器通过已登录的 LuCI 访问。
+本文依据本版本的 [公共契约](CONTRACTS.md)、[LuCI 控制器](package/root/usr/share/ucode/luci/controller/admin/wrtflow.uc) 和 [守护进程网关](daemon/api.go)。产品版本为 2，调用协议仍为 **1**。守护进程只监听本机 Unix 套接字。浏览器通过已登录的 LuCI 访问。
 
 **默认不外发。** 本文的读取示例不会开启探测、测速、通知、控制器轮询或指标推送。写操作请先确认目标与影响。设备地址、组名、事件、历史和存储路径仍可能包含私人信息，前端隐私模式仅控制显示。
+
+快速跳转到[权限与传输](#传输和权限)、[版本与配置](#配置与脱敏)、[事件流](#系统与事件)、[历史](#历史和计量)、[设备](#设备)、[分析](#长周期分析)、[质量](#网络质量和测速)、[告警](#告警和通知)、[备份](#存储和备份)、[集成](#外部集成)和[错误处理](#错误处理与复现)。
 
 ## 快速读取
 
@@ -13,14 +15,18 @@ const base = '/cgi-bin/luci/admin/status/wrtflow'
 async function wrt(path, form) {
   const res = await fetch(base + path, {
     credentials: 'same-origin',
+    mode: 'same-origin',
+    redirect: 'manual',
     cache: 'no-store',
     ...(form ? { method: 'POST', body: new URLSearchParams(form) } : {})
   })
+  if (res.type === 'opaqueredirect' || res.status === 401) throw Error('请重新登录')
   if (!res.headers.get('content-type')?.includes('application/json'))
     throw Error('请检查 LuCI 登录状态和路径')
   const reply = await res.json()
   if (!res.ok || reply.error || reply.version !== 1)
     throw Error(reply.error || String(res.status))
+  if (!Object.hasOwn(reply, 'data')) throw Error('响应缺少 data')
   return reply.data
 }
 const read = (method, args = {}) =>
@@ -44,6 +50,8 @@ async function manage(method, args = {}) {
 }
 ```
 
+下文 JavaScript 示例复用这两个函数。后续示例按顺序复用前面定义的变量。写入示例仅定义函数，调用时才执行。管理操作前请确认当前会话有权修改目标，且用户已核对变更内容。不要记录完整会话、配置、事件或请求体。
+
 ## 传输和权限
 
 ### LuCI
@@ -63,11 +71,11 @@ POST 使用 `application/x-www-form-urlencoded`，`request` 是完整的单行 J
 
 ### 协议 1
 
-请求、成功和失败分别如下，每行是独立消息。
+请求、成功和失败分别如下，每行是独立消息。示例版本串仅说明格式，调用时使用实际响应中的值。
 
 ```jsonl
 {"version":1,"method":"config.get","args":{"module":"system"}}
-{"version":1,"data":{"config":{"profile":"standard","interval":5,"saveMinutes":15,"downMbps":0,"upMbps":0}}}
+{"version":1,"data":{"revision":"0123456789abcdef0123456789abcdef","config":{"profile":"standard","interval":5,"saveMinutes":15,"downMbps":0,"upMbps":0}}}
 {"version":1,"error":"invalid_arguments"}
 ```
 
@@ -91,7 +99,7 @@ printf '%s\n' '{"version":1,"method":"quality.summary","args":{}}' | /usr/sbin/w
 | CLI，标准输入传协议 JSON，标准输出读响应 | `wrtflow api` | `wrtflow manage` |
 | Unix 流套接字 | `/var/run/wrtflow/data.sock` | `/var/run/wrtflow/manage.sock` |
 
-- [rpcd 插件](package/root/usr/libexec/rpcd/wrtflow) 支持直接传 `version,method,args`，直接模式版本缺省或 0 时补 1。也可传 `{"request":"完整协议 JSON 字符串"}`，非空 request 优先，返回 `{"response":"协议响应 JSON 字符串"}`，需再次解析，可避开 ubus 对大整数的转换。插件外层输入上限 148480 字节，内层仍限 72 KiB。使用远程 rpcd 时由会话 ACL 授权。浏览器 CSRF 令牌只用于 LuCI 管理表单。
+- [rpcd 插件](package/root/usr/libexec/rpcd/wrtflow) 支持直接传 `version,method,args`，直接模式版本缺省或 0 时补 1。也可传 `{"request":"完整协议 JSON 字符串"}`，非空 request 优先，返回的 `response` 为字符串，可避开 ubus 对大整数的转换。只读调用若有非空 `next`，在原会话用 `read` 仅传 `{"cursor":"上次的 next"}` 续取，依次拼接所有 response 后解析一次。分块过期或缺失时丢弃整批，重新发起读取。原生对象响应上限为 48 KiB。字符串传输每块最多 320 KiB，整批最多 7 块、总长 2 MiB。游标单次有效，20 秒后失效，最多同时保留 3 个未完成快照。LuCI 控制器使用当前认证会话绑定分块。受信任的本机调用没有提供会话时使用单独的本机命名空间。直接模式超限可收到 `response_limit`。管理操作不使用分块续取。插件外层输入上限 148480 字节，内层仍限 72 KiB。使用远程 rpcd 时由会话 ACL 授权。浏览器 CSRF 令牌只用于 LuCI 管理表单。
 - 本机直连依赖私有目录及套接字权限。每次连接发送一帧 UTF-8 JSON，以 LF 结束，读取一帧后关闭。请求最多 72 KiB，响应最多 2 MiB，均另加换行。服务端读、写连接期限分别为 5、14 秒。读取并发按 lite、standard、advanced 分别为 2、4、8，管理最多 2 个连接，写操作串行，竞争可返回 `busy`。
 - [CLI](daemon/main.go) 的 `query FROM TO TARGET` 和 data.sock 上带非空 target 的旧裸 Query 继续返回原始键的裸 Result。CLI 本地传输失败可能输出 `{"error":"unavailable"}` 并以 1 退出。进程退出成功也应检查业务错误。向管理员入口发送凭据时通过受保护的标准输入传递。
 
@@ -105,16 +113,65 @@ printf '%s\n' '{"version":1,"method":"quality.summary","args":{}}' | /usr/sbin/w
 
 ## 方法索引
 
+| 模块 | 只读入口 | 管理入口 |
+| --- | --- | --- |
+| 配置 | `config.get` | `config.set` |
+| 系统与事件 | `system.status`、`system.summary`、`events.list` | — |
+| 历史与计量 | `history.query`、`history.dashboard`、`traffic.services`、`traffic.diagnostics` | — |
+| 设备 | `devices.list`、`devices.detail` | `devices.update`、`devices.merge`、`devices.split` |
+| 分析 | `analytics.report` | — |
+| 质量 | `quality.summary` | `quality.speed` |
+| 告警 | `alerts.status`、`alerts.history` | `alerts.ack`、`alerts.mute`、`alerts.test` |
+| 存储 | `storage.status` | `storage.backup`、`storage.restore`、`storage.delete`、`storage.maintain` |
+| 集成 | `integrations.summary`、`integrations.metrics` | `integrations.confirmCleanup` |
+
 以下各节列出 `args` 和成功时的 `data`。`?` 表示可选。除标明“写”的方法外，均走只读入口。配置统一使用 `config.get` 和 `config.set`。
 
 ### 配置与脱敏
 
 | 方法 | 参数 | 返回 |
 | --- | --- | --- |
-| `config.get` | `{module}` | `{config}`，当前模块的脱敏配置 |
-| `config.set`（写） | `{module,config}` | `{config}`，校验、规范化和脱敏后的完整配置 |
+| `config.get` | `{module}` | `{config,revision}`，当前模块的脱敏配置 |
+| `config.set`（写） | `{module,config,revision}` | `{config,revision}`，校验、规范化和脱敏后的完整配置 |
 
 支持 `system`、`storage`、`traffic`、`devices`、`quality`、`alerts`、`integrations`。`devices` 配置只有 `{}`。历史、分析、事件没有配置入口。先读取，修改后提交完整单模块对象，缺省字段可能恢复默认值。每模块配置及规范化结果上限 64 KiB，集成模块另限 32 KiB。配置写失败可能返回 `config_write_failed`。
+
+#### 并发修改
+
+平台 `revision` 是不透明字符串，与 `config` 同级。实际配置变化及守护进程重启都会换版，普通采样不换版。用打开编辑器时取得的版本提交，成功后同时替换本地配置及版本。收到 `config_changed` 时保留草稿，重读后比对，确认合并结果再提交。切勿把新版本直接套在旧表单上重试。
+
+| 请求 | 版本来源和校验 |
+| --- | --- |
+| `config.set` | 所有模块都建议传原版本。非空旧版本被拒绝。为兼容旧脚本，部分写入允许省略版本，无法防止并发覆盖。quality、alerts、integrations 写回保留掩码或开启 MQTT 清理必须带版本 |
+| `quality.speed`、`alerts.ack`、`alerts.mute`、`alerts.test`、`integrations.confirmCleanup` | 必须提供对应模块版本。管理锁内先校验再执行，缺失、空值或不匹配均返回 `config_changed` |
+| 全部 `storage.*` 写请求 | 可兼容省略版本的旧调用。提供时必须匹配，建议始终使用查看清单时的版本。恢复和删除另验文件引用 |
+| `devices.update`、`devices.merge`、`devices.split` | 使用每个主档案的 `expected` 映射。设备模块的配置版本不能替代档案版本 |
+| `traffic` 配置 | 同时提交平台字符串版本和 `config.revision` 数字版本。后者有独立的递增规则 |
+
+`quality.summary`、`alerts.status`、`alerts.history`、`integrations.summary`、`storage.status` 在 data 中返回模块 revision。单次读取跨越配置变更会返回 `config_changed`。`integrations.metrics` 成功时保留字符串响应。如果导出期间撤销了设备选择或关闭 Prometheus，该次请求也会返回 `config_changed`。多个响应分别成功也要比较版本。状态与当前表单版本不一致时暂停操作，尤其不能用旧地址、旧规则或旧清单触发外部动作。模块版本只保护配置，活动告警、任务和观测仍会独立变化。
+
+```js
+// 保存前保留原对象和原版本，编辑副本只修改需要的字段。
+const original = await read('config.get', { module: 'system' })
+async function saveInterval(seconds) {
+  return manage('config.set', {
+    module: 'system',
+    revision: original.revision,
+    config: { ...original.config, interval: seconds }
+  })
+}
+
+// configConflict 是示例中的客户端判断函数。线上协议返回下列两个错误码。
+function configConflict(error) {
+  return error.message === 'config_changed' || error.message === 'config_conflict'
+}
+```
+
+示例中的 original 仅代表一次编辑。再次保存前请改用上一次成功返回的对象或重新读取。
+
+页面扩展通过 [web/api.js](web/api.js) 调用 `ctx.config(module)` 和 `ctx.save(module, config, revision)`，返回值直接是脱敏配置。用 `ctx.revision(module, original)` 读取原对象版本。保存时优先采用显式版本，其次是传入对象的版本，最后才是页面最近取得的该模块版本。复制或重组对象时显式传原版本。受保护的 `ctx.write` 在参数缺少 revision 时可补入已缓存的版本。独立脚本需自行传递。
+
+#### 凭据保留
 
 [配置处理](daemon/runtime_config.go) 将非空 `url`、`token`、`secret`、`password`、`apiKey` 等私密字段替换为字符串 `********`。原样回传表示保留，空字符串表示清除，启用状态下仍须满足必填项。字段名使用规范大小写。数组按 `id` 与 `kind` 的组合匹配旧项。更换地址不能沿用旧接收端的令牌或密码，缺少可保留值返回 `missing_secret`。不要把掩码作为新凭据提交。
 
@@ -123,31 +180,36 @@ printf '%s\n' '{"version":1,"method":"quality.summary","args":{}}' | /usr/sbin/w
 | 方法 | 参数 | 返回 |
 | --- | --- | --- |
 | `system.status` | `{}` | `version,started,now,clockStable,last,status,profile,budgets,issues,signals,modules`。status 含下文历史状态字段，budgets 按档位给出 `heapMiB,readings,frames,readers` |
-| `system.summary` | `{zone?}`，默认 UTC，最长 80 字节 | `today,month,online,downMbps,upMbps,signals,events,issues,activeAlerts`。两个 WAN 周期为 `{down,up,covered}` 或 null，事件最多最近 32 条 |
+| `system.summary` | `{zone?}`，默认 UTC，最长 80 字节 | `today,month,online,downMbps,upMbps,signals,events,issues,activeAlerts`。两个 WAN 周期为 `{down,up,covered}` 或 null。online 不含归档设备，online 与 activeAlerts 可为 null。事件最多最近 32 条 |
 | `events.list` | `{after?,wait?}`，默认均为 0。after 为无符号序号，wait 为 0–3 整秒 | `{events,last,reset}`。游标等于当前序号时才等待，全局同时最多一个等待者 |
 
 [系统配置](contracts/system.md) 的 `profile` 取 lite、standard（默认）、advanced。`interval` 为 1–15 秒，默认 5。`saveMinutes` 为 1–1440 分钟，默认 15。`downMbps/upMbps` 各为 0–1000000，0 表示未设置。`issues` 中系统诊断项含 `level,code,message,advice`。
 
-事件为 `{id,at,kind,key,message,level}`，级别为 info、warning、critical。事件窗口最多 256 条，按序号递增。首次读取用 `after=0`，以后传上次的 `last`。游标超前或非零游标落在已淘汰区间时，`reset=true` 并返回当前可用窗口。清除旧游标和去重缓存，重新读取领域状态，再采用新窗口的 last，不能只取旧值和新值的最大值。
+事件序号不保证相邻，不能用时间戳推算。`system.status.last` 是最新采样结束秒，只有 `events.list.last` 用作事件游标。事件为 `{id,at,kind,key,message,level}`，级别为 info、warning、critical。事件窗口最多 256 条，按序号递增。首次读取用 `after=0`，以后传上次的 `last`。游标超前、非零游标不晚于本次启动基线，或游标后已有事件被淘汰时，`reset=true` 并返回当前可用窗口。清除旧游标和去重缓存，重新读取领域状态，再采用新窗口的 last，不能只取旧值和新值的最大值。
 
-`/events` 使用相同游标，接受最多 16 位十进制数字。每次等待最多 3 秒，写入 `retry: 1500` 和本批消息后结束。普通消息的 `id` 为事件序号，`data` 为事件 JSON。跨重启游标失效时支持自动重设，服务端先发送 `event: reset`、`id: 0`、`data: {}`。原生 EventSource 会重连，客户端仍须处理 reset。空批次不证明没有状态变化。
+`/events` 使用相同游标，接受最多 16 位十进制数字。每次等待最多 3 秒，写入 `retry: 1500` 和本批消息后结束。普通消息的 `id` 为事件序号，`data` 为事件 JSON。跨重启游标失效时支持自动重设，服务端先发送 `event: reset`、`id: 0`、`data: {}`。原生 EventSource 会重连，客户端仍须处理 reset。空批次不证明没有状态变化。下游忙或读取失败也可能只收到 retry。需要明确错误时调用 `events.list`，避免同时开启多个长轮询。事件流入口是 `/events`，没有独立的 `stream` 方法。
 
 ```js
 const stream = new EventSource(base + '/events?after=0')
 stream.onmessage = e => console.log(e.lastEventId, JSON.parse(e.data).kind)
 stream.addEventListener('reset', async () => {
-  const current = await read('system.status')
-  console.log(current.last, current.signals)
+  // 清除旧游标和本地事件缓存，按需重读领域数据。
+  try {
+    const current = await read('system.status')
+    console.log(current.last, current.clockStable)
+  } catch {
+    stream.close()
+  }
 })
 // 离开页面时执行 stream.close()
 ```
 
 | 来源 | 事件 kind | signals 键 |
 | --- | --- | --- |
-| 系统与计量 | `system.start`、`system.gap`、`system.storage`、`system.config` | `system.storagePct`、`system.storeFailed`、`system.collectorFailed`、`traffic.failed`、`traffic.partial`、`runtime.eventDrops` |
+| 系统与计量 | `system.start`、`system.gap`、`system.storage`、`system.migration`、`system.config` | `system.storagePct`、`system.storeFailed`、`system.collectorFailed`、`traffic.failed`、`traffic.partial`、`state.failed`、`backup.failed`、`runtime.eventDrops` |
 | 设备 | `device.new`、`device.online`、`device.offline` | 在线数见 system.summary |
 | 质量 | `wan.down`、`wan.up`、`wan.redial`、`wan.ip`、`quality.change`、`speed.complete` | `quality.wanDown`、`quality.redials`、`quality.ipv6Down`、`quality.dnsDown`、`quality.rtt`、`quality.jitter`、`quality.lossPct` |
-| 告警与控制器 | `alert.open`、`alert.recover`、`nikki.down`、`nikki.up` | `alerts.active`、`alerts.failed`、`nikki.down`、`nikki.active` |
+| 告警与控制器 | `alert.open`、`alert.recover`、`nikki.down`、`nikki.up` | `alerts.active`、`alerts.failed`、`alerts.dropped`、`nikki.down`、`nikki.active` |
 
 信号是实时数值，布尔量用 0/1，缺键表示未知。redials 为近一小时次数。事件通知异步分派，缓冲 128 项，突发额外容纳 2048 项。eventDrops 反映分派丢弃，独立于告警或集成的投递计数。
 
@@ -163,15 +225,25 @@ stream.addEventListener('reset', async () => {
 | --- | --- |
 | `from,to,target,now,first,last,step,resolution` | 已解析查询、当前时间、历史边界、图表步长及源帧分辨率 |
 | `covered,clientSeconds,currentSeconds,total,recent` | 目标覆盖、终端覆盖、当前速率分母、区间字节与最近帧字节。total 和 recent 含 down、up。仅在 currentSeconds 为正且对应计量有效时计算 recent / currentSeconds |
-| `series,rows` | 曲线点为 `[起点,终点,下行字节,上行字节,覆盖秒]`。行含 `key,name,role,down,up,recent`，可含 `ip,ipv6,mac,seen,present` |
+| `series,rows` | 曲线点为 `[起点,终点,下行字节,上行字节,覆盖秒]`。行含 `key,name,role,down,up,recent,currentSeconds`，速率用本行的 currentSeconds 作分母，零表示未知，可含 `ip,ipv6,mac,seen,present` |
 | `router,wan,lan,saved,diskBytes,diskLimit,days` | 运行与存储状态，另可含 `deviceError,storeError,relays,ignoredRelays,hardwareOffload,limited` |
 
 [流量计量](contracts/traffic.md) 的两种读取都要求绝对时间 `{from,to}`，起点正，最多 93 天，结束不晚于当前时间加一天。
 
 - `traffic.services` 返回 `{services}`。每项含 `key,name,ip,proto,port,external,down,up,seconds,hairpinDown,hairpinUp,hairpinSeconds`。分别依据 seconds 和 hairpinSeconds 判断 WAN 入站与 LAN 回流覆盖。
-- `traffic.diagnostics` 返回 `defaultLAN,telemetry,hardwareOffload,meters,history,difference,issues`。telemetry 含 `wans,lans,softwareOffload,ipv6,rules,partial` 和可选 issues。meters 按计量键给出 `{down,up,seconds}`。difference 和最多 96 桶 history 仅在共同覆盖期计算 WAN 减终端减本机的有符号差值，不能据此断定流量归属。
+- `traffic.diagnostics` 返回 `defaultLAN,telemetry,hardwareOffload,meters,history,difference,issues`。telemetry 含 `wans,lans,softwareOffload,ipv6,rules,partial` 和可选 issues。meters 按计量键给出 `{down,up,seconds}`。difference 和最多 96 桶 history 仅在共同覆盖期计算 WAN 减终端减本机的有符号差值，不能据此断定流量归属。difference 与 history 元素均为 `{from,to,seconds,down,up}`。issues 为诊断项数组，局部异常不代表所有计量均缺测。
 
 `traffic` 配置的 `revision` 缺省为 0。编辑时提交当前值加 1，冲突收到 `config_conflict` 后重新读取。`wans,lans` 各最多 8 个逻辑网络名，空配置继承启动参数和旧 relay。`excludeInterfaces` 最多 16 个实际接口，`excludeCIDRs` 最多 32 个网段，`localCIDRs` 按 LAN 名映射附加网段，合计最多 32 个。`counterLimits` 按实际接口配置 `{bits,maxMbps}`，最多 32 项，位宽 32/64，单方向上限 1–1000000 整数 Mbps。`lanTotal,autoServices` 默认关闭。`services` 最多 32 项 `{name,ip,proto,port,external}`，proto 为 tcp/udp，后端和外部端口均为 1–65535。
+
+```js
+async function saveMetering(originalTraffic, editedConfig) {
+  return manage('config.set', {
+    module: 'traffic',
+    revision: originalTraffic.revision,
+    config: { ...editedConfig, revision: (originalTraffic.config.revision ?? 0) + 1 }
+  })
+}
+```
 
 ### 设备
 
@@ -179,15 +251,44 @@ stream.addEventListener('reset', async () => {
 
 | 方法 | 参数 | 结果或行为 |
 | --- | --- | --- |
-| `devices.list` | `{}` | `{devices,full}`。设备含 `key,name,group,state,members,first,last,archived,profile,vendor,fresh,online,continuous,known,addresses`。state 为 online、offline、unknown，online、continuous、known 为秒数 |
-| `devices.detail` | `{key,from,to,zone}`。允许成员键，起点正，最多 93 天，to ≤ 253402300799，zone 必填且最多 64 字节 | `device,connections,periods,series,serviceEvidence`。device 可含 timeline。连接来源不可用时 connections 为 null。series 为最多 96 个双向合计平均 B/s 或 null。serviceEvidence 只提示地址相交的服务候选 |
-| `devices.update`（写） | `{keys,profile}` | 仅修改给出的档案字段 |
-| `devices.merge`（写） | `{keys}` | 第一项为主档案，合并后最多 8 个原始成员 |
-| `devices.split`（写） | `{keys}` | 解散所选逻辑组，恢复原档案 |
+| `devices.list` | `{limit?,offset?}` | `{devices,full}`，分页时另含 `total,catalog`。设备含 `key,revision,name,group,state,members,first,last,archived,profile,vendor,fresh,online,continuous,known,addresses`。state 为 online、offline、unknown，online、continuous、known 为秒数 |
+| `devices.detail` | `{key,from,to,zone}`。允许成员键，起点正，最多 93 天，to ≤ 253402300799，zone 必填且最多 64 字节 | `device,connections,periods,series,serviceEvidence`。device 可含 timeline（`{at,state}` 数组）。connections 是摘要字符串数组，来源不可用时为 null。series 为最多 96 个双向合计平均 B/s 或 null。serviceEvidence 按服务键给出地址与服务帧相交的最新观测秒，仅作候选依据 |
+| `devices.update`（写） | `{keys,profile,expected?}` | 仅修改提供的非空字段集合，字段值不能为 null |
+| `devices.merge`（写） | `{keys,expected?}` | 至少两项，第一项为主档案，合并后最多 8 个原始成员 |
+| `devices.split`（写） | `{keys,expected?}` | 解散所选逻辑组，恢复原档案 |
 
-`profile` 可含 `name,group,note,kind,icon,tags,pinned,archived`。名称、组名、备注分别最多 64、32、160 字节。标签最多 8 个，每个最多 24 字节。kind 和 icon 可为空或使用 smartphone、tablet、monitor、laptop、router、tv、server、cctv、speaker、box、watch、printer、lightbulb、gamepad-2。
+`full` 表示原始档案达到 512 份。归档和合并不释放原始名额。`addresses` 项为 `{key,ip,at}`，详情比列表保留更多历史。`fresh` 指首次发现后一天内。仅在 known 大于零时以 online / known 计算在线率。unknown 不计为空闲或离线。
 
-`periods` 含 `selected,today,week,month,history,current`，各含 `down,up,seconds`。selected 可带 `peak,peakAt,rank,sharePct,frameDown,frameUp,measuredDown,measuredUp`。peak 为双向合计最高帧均速，frame 为方向帧均速峰值，measured 为单 MAC 已保存的方向实测峰值。两方向峰值不能直接相加。
+传 limit 或 offset 任一项即分页，按逻辑主键升序排列。limit 为 1–128，默认 128，offset 为 0–512，默认 0。total 是逻辑档案数。catalog 用于检查跨页的档案及成员关系是否一致，普通采样不会锁定各页的实时状态。省略两项读取全表，极端长文本可能触发 `response_limit`。
+
+`expected` 是从勾选或开始编辑时保留的主键到 revision 的映射。键集合须与 keys 完全相同，值须为非空字符串。格式错误返回 `invalid_arguments`，版本不符或主键已被合并返回 `device_changed`，整批拒绝。手动修改资料或成员关系会更新版本。旧脚本省略 expected 时保留无条件写入行为。冲突后保留原草稿，重新核对主键、成员和已编辑字段，不能把从设备草稿直接转移至新主设备。
+
+```js
+async function inventory() {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const rows = []
+    let first
+    for (;;) {
+      const page = await read('devices.list', { offset: rows.length, limit: 128 })
+      first ??= page
+      if (first.catalog !== page.catalog || first.total !== page.total) break
+      rows.push(...page.devices)
+      if (rows.length === page.total) return rows
+      if (!page.devices.length || rows.length > page.total) break
+    }
+  }
+  throw Error('档案目录持续变化，请稍后重新读取')
+}
+async function saveNote(device, note) {
+  return manage('devices.update', {
+    keys: [device.key], expected: { [device.key]: device.revision }, profile: { note }
+  })
+}
+```
+
+`profile` 可含 `name,group,note,kind,icon,tags,pinned,archived`。名称、组名、备注分别最多 64、32、160 字节。标签最多 8 个，非空且不重复，每个最多 24 字节。文本按 UTF-8 原文字节计算，不允许首尾空白、单独的星号、控制字符及 Unicode 格式字符。标签用字符串数组，`["A,B","C，D"]` 是两个标签。kind 和 icon 可为空或使用 smartphone、tablet、monitor、laptop、router、tv、server、cctv、speaker、box、watch、printer、lightbulb、gamepad-2。
+
+`periods` 含 `selected,today,week,month,history,current`，各含 `down,up,seconds`。selected 可带 `peak,peakAt,rank,sharePct,frameDown,frameUp,measuredDown,measuredUp`。peak 为双向合计最高帧均速，frame 为方向帧均速峰值，measured 为单 MAC 已保存的方向实测峰值。方向峰值对象含 `rate,at,seconds?`。两方向峰值不能直接相加。当前速率用 current 中对应字节数除以 `rateSeconds`，缺少该字段时显示未知。seconds 仅表示覆盖。today、week、month 取所选时区当前日、周一和月初以来的累计，history 为保留期。首次发现前缺少本机计数证据的时段无覆盖。
 
 ### 长周期分析
 
@@ -198,18 +299,42 @@ stream.addEventListener('reset', async () => {
 - current 和 previous 为 WAN 摘要，含 `from,to,covered,resolution,bytes,average,peak,measured,p95,windows,utilPct`。字节与速率分别按 down、up、total 统计。p95 至少需要 20 个完整、Unix 对齐的 900 秒窗口。measured 无索引时为 null。
 - lines 每条含 `key,name,points,peak,measured,merged?`，点格式同历史 series，最多 240 点。无记录或已并入主设备的选择可能被省略。calendar 按当地日期，heat 从周一零点起共 168 格，每格含 down、up、covered。
 - billing 给出当前账期 `from,to,covered,bytes,estimate`，至少覆盖一天且覆盖率达到 80% 才估算。排行项含 `key,name,bytes,covered,live,sharePct`。fallback 指示目录回退。超限或缺少历史服务可返回 `analytics_limit`、`analytics_unavailable`。
+- 实测峰值 measured 按方向返回 `down,downAt,up,upAt`，缺失方向省略。多 MAC 仅返回同帧聚合峰值。p95 剔除源帧超过 900 秒或覆盖不完整的窗口。live 仅在最近 30 秒内的有效样本完整落入本期时可用。重复小时合并，跳过的小时无覆盖。
+
+```js
+const { from, to } = report
+const zone = 'Asia/Shanghai'
+const analysis = await read('analytics.report', {
+  from, to, zone, compare: { from: from - 86400, to: to - 86400 }, billDay: 1
+})
+const services = await read('traffic.services', { from, to })
+```
+
+示例沿用已解析的历史区间，固定平移 24 小时。按当地自然日比较时，分别计算当地日期边界，避免在夏令时切换日固定减去 86400 秒。
 
 ### 网络质量和测速
 
 [质量契约](contracts/quality.md) 区分被动 WAN 状态、主动探测和独立授权的测速。
 
-- `quality.summary` 读取 `{from?,to?,zone?}`，省略 to 取当前时间，省略 from 或传 0 取 to 前 24 小时，默认 UTC。起点正，最多 93 天，to ≤ 253402300799，zone 最长 80 字节。返回 `days,changes,speeds,running,wan,probes,issues`。wan 为 up、down 或空串。days 项为 `date,covered,offline,longest,count,onlinePct`，间隙超过 300 秒不连续计时。changes 含 `at,name,kind,address`，为接口观测，不能据此推断 NAT 外地址。
+- `quality.summary` 读取 `{from?,to?,zone?}`，省略 to 取当前时间，省略 from 或传 0 取 to 前 24 小时，默认 UTC。起点正，最多 93 天，to ≤ 253402300799，zone 最长 80 字节。返回 `revision,days,changes,speeds,running,lastSpeed,wan,probes,issues,probeHistory,probeEvents,probeOldest`。wan 为 up、down 或空串。days 项为 `date,covered,offline,longest,count,onlinePct`，间隙超过 300 秒不连续计时。changes 含 `at,name,kind,address`，为接口观测，不能据此推断 NAT 外地址。
 - probes 为实时结果，含 `id,kind,path,state,ipv6,at,samples,rtt,jitter,lossPct,dns,connect,response`。每目标最近 20 次，未达到判定次数时 state 为空。issues 是诊断字符串数组。变化最多保留 512 次，测速最多 64 次。speeds 项含 `at,ok,down,up,idle,loaded,downBytes,upBytes`，速率用 Mbps，后两项为 HTTP 载荷字节。
-- `quality.speed`（写）接收 `{}`，返回 `{running:true}` 表示启动。至少间隔 300 秒，禁用或忙时返回 `speed_disabled` 或 `speed_busy`。查看后续 summary 和 `speed.complete`。每方向最多 4 MiB，整次最多 30 秒，产生的流量计入 WAN。
+- `probeOldest` 是最早保留的探测秒，无记录时为 0。最多保留最近 2048 次单目标观测。`probeHistory` 在所选区间划分最多 96 个时段，再按目标、协议和路径分组，每项含 `from,to,id,kind,path,samples,rtt,jitter,lossPct`。无观测的时段省略。rtt 取成功观测均值，jitter 取同桶连续成功观测的 RTT 绝对差均值，缺测为 null。
+- `probeEvents` 项含 `at,id,kind,path,state,event,issues`。event 为 down、recovered 或 observed，后者表示区间起点已有异常或诊断证据变化。issues 只提供诊断线索。实时探测超过两个探测间隔会失效，direct 仅表示没有显式配置代理。显式 IPv6 目标才提供 IPv6 证据。
+- `quality.speed`（写）接收 `{revision}`，返回 `{running:true}` 表示启动。至少间隔 300 秒，禁用或忙时返回 `speed_disabled` 或 `speed_busy`。查看后续 summary 和 `speed.complete`。每方向最多 4 MiB，整次最多 30 秒，产生的流量计入 WAN。`lastSpeed` 为最近启动秒，0 表示无记录。不能用 running 为 false 单独判定成功。下载不足 64 KiB 或上传未完整发送 4 MiB 时对应速率为空。idle 和 loaded 为 HEAD 估计的空载与传输期间响应时间，缺测为 null。上传载荷计数不能证明对端收到全部内容。
 
-`quality` 配置默认关闭主动操作。`enabled` 开启后需要 1–8 个 `targets`。`interval` 为 10–3600 秒（默认 60），`timeout` 为 1–8 秒（默认 4），`fail,recover` 各 1–10 次（默认 3、2）。目标含唯一 `id`（1–24 位字母数字、短横线或下划线）、`kind,url`。icmp 填 IP，tcp 和 dns 填 IP 与端口，dns 另填 `domain`，http 填 HTTP(S) 地址，可设 `proxy.url`。同一 HTTP 目标更换代理且保留 URL 时须重填 URL，并在目标 `secret` 中传入相同明文 URL 作一次性确认，校验后移除。
+`quality` 配置默认关闭主动操作。`enabled` 开启后需要 1–8 个 `targets`。`interval` 为 10–3600 秒（默认 60），`timeout` 为 1–8 秒（默认 4），`fail,recover` 各 1–10 次（默认 3、2）。目标含唯一 `id`（1–24 位字母数字、短横线或下划线）、`kind,url`。icmp 填 IP，tcp 和 dns 填 IP 与端口，dns 另填 `domain`，http 填 HTTP(S) 地址，可设 `proxy.url` 指定 HTTP 正向代理，代理地址不能带路径或查询串。禁止在地址中嵌入用户名、密码或片段。HTTP 探测不跟随重定向，GET 要求 2xx 且响应体最多 64 KiB。DNS 探测查询 A 记录。同一 HTTP 目标更换代理且保留 URL 时须重填 URL，并在目标 `secret` 中传入相同明文 URL 作一次性确认，校验后移除。
 
 `speed.enabled` 独立控制测速。启用时需同时配置 `speed.download.url` 和 `speed.upload.url`，分别支持 GET/HEAD 和 POST。`speed.minutes` 为 0 时仅手动，60–10080 时定时运行。
+
+```js
+const quality = await read('quality.summary', { from, to, zone })
+async function startSpeed(checked) {
+  if (checked.running || !checked.revision) throw Error('请重新核对测速状态')
+  return manage('quality.speed', { revision: checked.revision })
+}
+```
+
+调用 startSpeed 前核对已保存的目标与费用。启动后可每两秒读取一次 `quality.summary`，例如最多 18 次。历史区间必须覆盖启动时刻才能查到对应记录，未确认完成时不要重复启动。
 
 ### 告警和通知
 
@@ -217,39 +342,82 @@ stream.addEventListener('reset', async () => {
 
 | 方法 | 参数 | 返回 |
 | --- | --- | --- |
-| `alerts.status` | `{}` | `active,states,failed,dropped,sent`。states 按规则 ID 索引，含 `active,ack,mute,since,hits,last,seen`，可含 `sampleEnd,opened` |
-| `alerts.history` | `{key?}`，按原目标键精确过滤 | `{alerts}`，最新在前，最多 256 条。每项含 `at,id,key,level,kind,message,suppressed`，可含 `dropped,eventId` |
-| `alerts.ack`（写） | `{id}`，确认当前活动告警 | `{ok:true}` |
-| `alerts.mute`（写） | `{id,seconds}`，0–604800，0 解除 | `{ok:true}` |
-| `alerts.test`（写） | `{kind}`，仅已启用的渠道，绕过静默 | `{ok:true}` 表示入队，队列满返回 `queue_full` |
+| `alerts.status` | `{}` | `revision,active,states,failed,dropped,sent,channels?`。states 按规则 ID 索引，含 `active,ack,mute,since,hits,last,seen`，可含 `sampleEnd,opened` |
+| `alerts.history` | `{key?}`，按原目标键精确过滤 | `{alerts,revision}`，最新在前，最多 256 条。每项含 `at,id,key,level,kind,message,suppressed`，可含 `dropped,eventId` |
+| `alerts.ack`（写） | `{id,revision,incidentRef}`，只确认本次活动告警 | `{ok:true}` |
+| `alerts.mute`（写） | `{id,seconds,revision}`，seconds 必填，0–604800，0 解除 | `{ok:true}` |
+| `alerts.test`（写） | `{kind,revision}`，仅已启用的渠道，绕过静默 | `{ok:true}` 表示入队，队列满返回 `queue_full` |
 
-`alerts` 配置含 `zone`（默认 Local）、`quiet`（空或 `HH:MM-HH:MM`，可跨午夜）、`rules` 和 `channels`。默认无规则和通知。
+`active` 为活动规则数，states 中的 mute 是静默截止秒。channels 按渠道 kind 给出 `{sent,failed,dropped}`。历史 kind 为 open 或 recover。确认时还要提交 `states[id].incidentRef`，它在同一规则下次触发时更换。缺少引用返回 `invalid_arguments`，活动已结束或合法引用过期返回 `incident_changed`。eventId 仅关联源事件。设备规则按当前逻辑设备全部成员计量，历史保留原键。查询合并前的告警需分别查询成员键。当前分组告警另查 `g:组名`，不据此推断历史归属。
 
-- 最多 32 条规则，每项 `id,name,enabled,level,target,any,count,duration,cooldown,conditions`。id 唯一，1–32 位字母数字、短横线或下划线。level 同事件级别。target 取 wan、设备键或组键。any 默认为 false。连续次数 1–720，持续 0–86400 秒，冷却 0–604800 秒。
-- 每条 1–6 个 `{metric,threshold,direction?,window?}`，按大于等于正阈值匹配。支持上表 quality 和 system 信号、offline、device.new、wan.ip、rate、bytes、deviation。布尔与事件阈值为 1。纯全局条件用 wan，offline 指定设备，事件单独成规则并使用 wan、count 1、duration 0。
+```js
+const [rules, activity, recent] = await Promise.all([
+  read('config.get', { module: 'alerts' }), read('alerts.status'), read('alerts.history')
+])
+if ([activity, recent].some(x => x.revision !== rules.revision)) throw Error('config_changed')
+async function acknowledge(id) {
+  const current = activity.states[id]
+  if (!current?.active || !current.incidentRef) throw Error('incident_changed')
+  return manage('alerts.ack', { id, incidentRef: current.incidentRef, revision: activity.revision })
+}
+async function muteRule(id, seconds) {
+  return manage('alerts.mute', { id, seconds, revision: rules.revision })
+}
+```
+
+`alerts` 配置含 `maskDevices`（默认 false）、`zone`（默认 Local）、`quiet`（空或 `HH:MM-HH:MM`，可跨午夜）、`rules` 和 `channels`。默认无规则和通知。开启 maskDevices 后通知与 `alert.open`、`alert.recover` 事件隐藏设备 MAC，本地历史、原始发现事件、规则名和组名仍可能包含身份信息。
+
+- 最多 32 条规则，每项 `id,name,enabled,level,target,any,count,duration,cooldown,conditions`。name 非空且最多 96 字节。id 唯一，1–32 位字母数字、短横线或下划线。level 同事件级别。target 取 wan、设备键或组键。any 默认为 false。连续次数 1–720，持续 0–86400 秒，冷却 0–604800 秒。
+- 每条 1–6 个 `{metric,threshold,direction?,window?}`，按大于等于正阈值匹配，阈值最多 10¹⁸，百分比信号最多 100。支持 `quality.wanDown`、`quality.ipv6Down`、`quality.dnsDown`、`quality.lossPct`、`quality.redials`、`quality.rtt`、`quality.jitter`、`system.storeFailed`、`system.collectorFailed`、`system.storagePct`、offline、device.new、wan.ip、rate、bytes、deviation。布尔与事件阈值为 1。纯全局条件用 wan，offline 指定设备，事件单独成规则并使用 wan、count 1、duration 0。
 - 后三个流量指标要求 direction 取 down、up 或 total，分别以 B/s、B、百分比设阈值。bytes 另选 day、week、month、24h 或 30d。deviation 比较连续两小时均速，要求各覆盖至少 90% 且基线为正。含历史条件的规则每分钟评估，其余按样本或事件评估。未知中断连续命中，保留活动告警。
-- 最多 6 个渠道，`kind` 唯一，`enabled` 默认关闭。webhook 填完整 HTTPS `url`，bark、gotify 填 HTTPS 根 `url` 和 `token`，ha 填完整 HTTPS 服务 `url` 和 `token`，telegram 填 `token,chat`，smtp 填 `smtps://主机:端口` 形式的 `url` 及 `from,to,password`。仅成功入队的触发通知启动冷却。静默与冷却不补发，历史可能仍有记录。
+- 最多 6 个渠道，`kind` 唯一，`enabled` 默认关闭。webhook 填完整 HTTPS `url`，bark、gotify 填 HTTPS 根 `url` 和 `token`，ha 填完整 HTTPS 服务 `url` 和 `token`，telegram 填 `token,chat`，smtp 填 `smtps://主机:端口` 形式的 `url` 及 `from,to,password`。仅成功入队的触发通知启动冷却。入口和各渠道分别最多排队 64 项。只有成功发出触发通知的渠道才发送对应恢复通知。更换启用渠道、凭据、地址或脱敏策略可能取消待发消息。静默与冷却不补发，历史可能仍有记录。
+
+以下是可放进 rules 数组的单条规则。默认关闭。启用后连续三个有效样本的 WAN 下载速率达到 1 MiB/s 即满足触发条件。保存时保留其余规则和渠道。
+
+```json
+{"id":"wan_down_rate","name":"下载速率","enabled":false,"level":"warning","target":"wan","any":false,"count":3,"duration":0,"cooldown":600,"conditions":[{"metric":"rate","direction":"down","threshold":1048576}]}
+```
 
 ### 存储和备份
 
-[存储契约](contracts/storage.md) 和 [设置说明](contracts/settings.md) 列出保留策略及挂载要求。`storage.status` 读取 `{}`，返回 `path,bytes,limit,earliest,estimatedDays,writtenBytes,lastSave,problem,busy,jobId,jobs,lastOp,lastResult,lastAt,backups,nextBackup`。容量用字节，预计保留天数可为 null。backups 项含 `name,ref,kind,bytes,at`。配置另用 `config.get` 读取。
+[存储契约](contracts/storage.md) 和 [设置说明](contracts/settings.md) 列出保留策略及挂载要求。`storage.status` 读取 `{}`，返回 `revision,path,bytes,limit,earliest,memoryEarliest,estimatedDays,writtenBytes,lastSave,problem,busy,jobId,jobs,lastOp,lastResult,lastAt,backups,nextBackup`。容量用字节，预计保留天数可为 null。backups 项含 `name,ref,kind,bytes,at`。配置另用 `config.get` 读取。
+
+- `earliest` 为磁盘清理后仍保留的最早历史，`memoryEarliest` 为当前内存可查询的最早历史。两者可能不同。迁移期间还可返回 `legacyBytes,legacyChanged`，迁移保护机制见[历史存储契约](contracts/storage.md)。
+- `problem` 描述历史存储问题。可选 `stateProblem` 指模块状态写入问题。`backupProblem` 可为 manual、scheduled、both 或 inventory，分别表示手动备份、定时备份、两者或清单异常。`backup.failed` 会影响 `system.storeFailed`。可选 `lastBackupSuccess,lastBackupFailure` 为本次运行中当前目标最近成功和失败的 Unix 秒，缺失不表示从未备份。
 
 | 写方法 | 参数 | 作用 |
 | --- | --- | --- |
-| `storage.backup` | `{}` | 创建历史备份 |
-| `storage.restore` | `{name,ref,confirm:"restore"}` | 从指定备份恢复历史 |
-| `storage.delete` | `{name,ref,confirm:"delete"}` | 删除指定备份 |
-| `storage.maintain` | `{confirm:"maintain"}` | 执行维护、压缩与清理 |
+| `storage.backup` | `{revision}` | 创建历史备份 |
+| `storage.restore` | `{revision,name,ref,confirm:"restore"}` | 先创建回滚备份，再恢复指定历史，保留提交任务后收到的样本 |
+| `storage.delete` | `{revision,name,ref,confirm:"delete"}` | 删除指定备份 |
+| `storage.maintain` | `{revision,confirm:"maintain"}` | 执行维护、压缩与清理 |
 
-name 使用服务端返回的标识，最长 100 字节，不能传文件路径。恢复和删除必须回传 name 与 ref，切换目录、文件替换或清单变化时重新读取并确认。四种写操作返回 `{accepted:true,jobId}` 仅表示入队。轮询 storage.status，核对 jobs 中同一 jobId 的 op、at 与 result（running、ok、failed）。保留最近 8 条管理任务，任务缺失时无法确认结果。时钟未稳定或已有任务时可返回 `clock_unstable`、`busy`。历史备份不包含模块配置和凭据。
+表中按推荐的版本保护方式调用。name 使用服务器返回的完整标识，包含 local、manual 或 scheduled 前缀及斜杠，最长 100 字节，不能传文件路径。ref 是该清单条目的 32 字符引用，不能用任务号、时间戳或模块版本代替。恢复和删除必须回传 name 与 ref，切换目录、文件替换或清单变化时重新读取并确认。四种写操作返回 `{accepted:true,jobId}` 仅表示入队。轮询 storage.status，核对 jobs 中同一 jobId 的 op、at 与 result（running、ok、failed）。保留最近 8 条管理任务，任务缺失时无法确认结果。时钟未稳定或已有任务时可返回 `clock_unstable`、`busy`。历史备份不包含模块配置和凭据。
+
+```js
+const disk = await read('storage.status')
+function backupArgs(checked, entry, action) {
+  if (!['restore', 'delete'].includes(action) || !checked.revision ||
+      !entry?.ref || !checked.backups.some(x => x.name === entry.name && x.ref === entry.ref))
+    throw Error('请重新核对备份')
+  return { revision: checked.revision, name: entry.name, ref: entry.ref, confirm: action }
+}
+// 用户确认后才将参数交给对应的 storage.restore 或 storage.delete。
+async function checkJob(jobId) {
+  const status = await read('storage.status')
+  return status.jobs?.find(job => job.jobId === jobId)?.result ?? 'unknown'
+}
+```
+
+`backup_changed` 表示引用已无法匹配，须重新列出并确认备份。若文件在入队后被替换，任务仍可能以 failed 结束。checkJob 中的 unknown 是客户端标记。遇到任务结果不明时保留原任务号，避免重新发起恢复或删除。
 
 `storage` 配置含 `days`（1–36500 天）、`limitMiB`（1–4096）、`backupHours`（0–8760，0 关闭定时备份）、`backupCount`（1–32）、`backupDir,backupMount`。备份目录留空跟随历史，否则应位于 `/mnt/`、`/tmp/`、`/etc/` 或 `/usr/lib/` 下并以 `/wrtflow` 结尾。外置卷应核实挂载点，嵌套目录可指定实际 `backupMount`。历史目录由 UCI `main.history` 维护。实际覆盖还受配额、内存和降采样影响。
 
 ### 外部集成
 
-[集成契约](contracts/integrations.md) 给出 MQTT 主题、Home Assistant 发现格式及 Nikki 统计边界。没有独立业务写方法。
+[集成契约](contracts/integrations.md) 给出 MQTT 主题、Home Assistant 发现格式及 Nikki 统计边界。清理模式由配置启用，人工核查有独立写方法。
 
-- `integrations.summary` 读取 `{}`，返回 `status,outputs,dropped,pending,cleaned,cleanupPartial,localRunning,nikki`。status 按输出记录最近一次 `{at,ok}`，outputs 按 webhook、influxEvents 给出 `queued,failed,dropped`。pending 是发现主题数。localRunning 为本机 procd 实例状态或 null，与控制器独立。
+- `integrations.summary` 读取 `{}`，返回 `revision,status,outputs,dropped,pending,cleaned,cleanupPartial,reviewRef,offlineReview,archived,archiveLimit,archiveBlocked,scopeKnown,scopeTopics,localRunning,nikki`。status 按输出记录最近一次 `{at,ok}`，outputs 按 webhook、influxEvents 给出 `queued,failed,dropped`。pending 是发现主题数。localRunning 为本机 procd 实例状态或 null，与控制器独立。
 - nikki 为空或含 `at,active,rows,partial,issue?,unknown?`。每行含 `kind,name,down,up,active,delay?`。仅汇总活跃连接存续期字节，路径、节点、嵌套组可能重叠。unknown 为真时连接总数未知。认证、HTTP、解析超限和数据异常分别可见 auth、http、limit、invalid，不能一概判作服务中断。
 - `integrations.metrics` 读取 `{}`，返回 Prometheus 文本字符串，关闭时返回 `disabled`。LuCI `/metrics` 解包为纯文本。流量指标为最近有效区间字节与速率 gauge。
 
@@ -257,11 +425,61 @@ name 使用服务端返回的标识，最长 100 字节，不能传文件路径�
 
 | 字段 | 取值与边界 |
 | --- | --- |
-| `prometheus,entities,metrics` | 布尔开关。entities 为 1–32 个不重复的 wan、接口或终端键，默认仅 wan。metrics 非空且不重复，可选 traffic、quality、devices、alerts、system、nikki，默认全选。选择同样作用于 MQTT 和 InfluxDB 指标 |
+| `prometheus,entities,metrics` | prometheus 为布尔开关。entities 为 1–32 个不重复的 wan、接口或终端键，默认仅 wan。metrics 非空且不重复，可选 traffic、quality、devices、alerts、system、nikki，默认全选。选择同样作用于 MQTT 和 InfluxDB 指标 |
 | `nikki,influx,webhook` | 各含 `enabled,url,token`。分别使用控制器根地址、含 org 与 bucket 的 InfluxDB v2 写入地址、Webhook 完整 POST 地址。分别使用 Bearer、Token、Bearer 认证。优先使用 HTTPS |
 | `mqtt` | `enabled,url,username,password,id,discovery,cleanup`。mqtt 或 mqtts 地址须含端口。id 默认 wrtflow，1–32 位字母数字、短横线或下划线，同一代理上应唯一 |
 
-事件输出独立于指标选择，仅含 `id,at,kind,level`。每个目的端独立排队 32 项，尽力投递，不重放。关闭 discovery 仍会发送普通指标。迁移或关闭 MQTT 前，保留原地址、ID 和启用状态，设置 `cleanup=true` 并保存。等待 cleaned 为真。若 cleanupPartial 为真，只能确认已知范围已清理，仍需核查原代理。随后取消 cleanup 并关闭或迁移。直接禁用会停止通信。
+事件输出独立于指标选择，仅含 `id,at,kind,level`。每个目的端独立排队 32 项，尽力投递，不重放。关闭 discovery 仍会发送普通指标。
+
+#### MQTT 清理与核查
+
+1. 先读取 `config.get` 的 integrations 配置和 `integrations.summary`，核对版本、代理及设备 ID。保持原地址、ID、用户名和密码，保留启用状态，单独设置 `mqtt.cleanup=true` 并用原版本保存。cleanup 要求 MQTT 启用。更改目标或认证信息必须先单独保存并重新核对，不能同时开始清理。
+2. 用保存后的版本核对 summary。`pending` 只计发现主题，不能用它判断是否清理完毕。`scopeKnown` 表示清单匹配当前范围，`scopeTopics` 是已记录的主题数。等待 `cleaned=true` 表示已完成已知范围清理。直接禁用不会连接旧代理执行清理。
+3. 若 `cleanupPartial=true`，历史范围仍待核查。非空 `reviewRef` 表示当前可以提交人工核查结果。管理员须先在原代理核对并处理遗留的保留消息，再执行 `integrations.confirmCleanup`（写），参数为 `{revision,ref,confirm:"verified"}`，ref 取本次 summary 的 reviewRef。成功返回 `{ok:true}`。确认仅更新核查状态，不向代理发送删除消息。引用过期或条件不满足返回 `invalid_arguments`。核查结束后取消 cleanup 并关闭或迁移。
+4. `archived` 是已归档的范围数，`archiveLimit` 为 16，不含当前范围。`archiveBlocked=true` 时已暂停连接。需要离线核查时，关闭 MQTT，保存准确的原地址和设备 ID，等待旧工作线程退出。仅当已匹配的待核查范围没有已记录主题且 `offlineReview=true` 时，才可按同样方式人工核查确认。确认归档项只释放该项。
+
+```js
+async function confirmReviewedScope(editor, checked) {
+  if (!editor.revision || editor.revision !== checked.revision ||
+      !checked.reviewRef || !(checked.cleaned || checked.offlineReview))
+    throw Error('请重新核对清理范围')
+  return manage('integrations.confirmCleanup', {
+    revision: editor.revision, ref: checked.reviewRef, confirm: 'verified'
+  })
+}
+```
+
+## 错误处理与复现
+
+| 情况 | 客户端处理 |
+| --- | --- |
+| `unsupported_version`、`unknown_method`、`invalid_arguments`、`forbidden` | 核对协议、读写入口、字段类型和授权。方法放错入口也可能返回 unknown_method 或 invalid_arguments |
+| `config_changed`、`config_conflict`、`device_changed`、`incident_changed`、`backup_changed` | 保留草稿和确认时的原对象，分别重读模块、计量配置、设备目录或备份清单。重新核对后才提交 |
+| `missing_secret` | 核对目标及掩码来源，需要时重新输入。不要把凭据、会话令牌或完整请求写入日志 |
+| `busy`、`timeout`、`unavailable`、`operation_failed`、断连 | 读取可退避重试。写入可能已执行，先核对状态、任务和历史，传输层不得自动重放 |
+| `config_write_failed`、`config_sync_uncertain` | 前者表示平台未发布新配置。后者表示新配置已生效但目录同步失败，重读并在重启后核对 |
+| `state_not_saved` | 业务操作在内存已生效，快照保存失败。重读对应状态并提示重启风险，设备操作还需刷新历史排行。不要重复发送通知、启动测速或重做合并 |
+| `response_limit`、`analytics_limit` | 分页、缩短区间或减少分析对象。不要接收半份报告 |
+| `speed_disabled`、`speed_busy`、`queue_full`、`clock_unstable` | 分别检查测速启用状态、冷却与运行状态、通知队列或系统校时。解除原因后重新确认操作 |
+
+下列只读请求可用前文的 read 复现参数和时间错误。请核对错误码，不输出完整响应。
+
+```js
+for (const [method, args, expected] of [
+  ['devices.list', { limit: 129 }, 'invalid_arguments'],
+  ['events.list', { wait: 4 }, 'invalid_arguments'],
+  ['history.dashboard', { from: 2, to: 1, target: 'wan' }, 'invalid_time']
+]) {
+  try {
+    await read(method, args)
+    throw Error('请求意外成功')
+  } catch (error) {
+    if (error.message !== expected) throw error
+  }
+}
+```
+
+在隔离测试数据上，用两个会话读取同一份设备档案。先用第一份版本保存新备注，再用第二份旧版本提交不同备注，应收到 `device_changed`。重读详情确认只保留第一次修改。若第二次保存前只有普通采样，档案版本应保持不变。配置测试可在两个会话打开 system 配置，先修改采样周期，再以旧版本保存，预期 `config_changed`。测试结束后使用最新版本恢复原配置。
 
 ## 客户端兼容建议
 
