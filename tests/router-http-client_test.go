@@ -3,8 +3,11 @@
 package main
 
 import (
+	"bufio"
+	"context"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"strings"
 	"testing"
@@ -28,6 +31,8 @@ func TestHTTPControl(t *testing.T) {
 		{"zero", "Application/JSON; charset=utf-8", good, true},
 		{"limit", media, full, true},
 		{"over", media, full + "!", false},
+		{"invalid parameter", media + "; badparam", good, false},
+		{"quoted charset", media + `; charset="UTF-8"`, good, true},
 		{"wrong type", media + "p", good, false},
 		{"version", media, strings.Replace(good, ":1", ":42", 1), false},
 		{"error", media, `{"error":"private","version":1,"data":{"last":0,"covered":0}}`, false},
@@ -70,6 +75,27 @@ func TestHTTPDeadlinesAndPrivacy(t *testing.T) {
 		})
 		if err := request(m, nil, 1234); err == nil || strings.Contains(err.Error(), "private") {
 			t.Errorf("%s transport failure exposed", m)
+		}
+	}
+}
+
+func TestStaticFraming(t *testing.T) {
+	original := client.Transport
+	defer func() { client.Transport = original }()
+	for _, length := range []string{"4", "5"} {
+		client.Transport = &http.Transport{DisableKeepAlives: true, DialContext: func(context.Context, string, string) (net.Conn, error) {
+			a, b := net.Pipe()
+			go func() {
+				defer b.Close()
+				if _, err := http.ReadRequest(bufio.NewReader(b)); err != nil {
+					return
+				}
+				io.WriteString(b, "HTTP/1.1 200 OK\r\nContent-Length: "+length+"\r\n\r\nj14\n")
+			}()
+			return a, nil
+		}}
+		if err := request("static", nil, 0); (err == nil) != (length == "4") {
+			t.Fatalf("unexpected result for length %s", length)
 		}
 	}
 }

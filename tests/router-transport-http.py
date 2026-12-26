@@ -66,13 +66,8 @@ def probe(g):
     queue_limits((g.port, peer.port))
 
     def static(client):
-        conn = http.client.HTTPConnection('127.0.0.1', client.port, timeout=5)
-        try:
-            conn.request('GET', '/j14-probe.txt')
-            response = conn.getresponse()
-            assert response.status == 200 and response.read(32) == b'j14\n'
-        finally:
-            conn.close()
+        code, _, body = t['life']['http_exchange'](client.port, 5, 4, 'GET', '/j14-probe.txt')
+        assert code == 200 and body == b'j14\n'
 
     def status(client):
         last = client.api('system.status')['last']

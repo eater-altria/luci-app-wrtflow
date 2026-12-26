@@ -1,9 +1,11 @@
-"""HTTP controls using in-memory responses only."""
+"""HTTP controls using mock responses and local socket pairs only."""
 import http.client
 import json
 from pathlib import Path
 import runpy
+import socket
 import threading
+import time
 import unittest
 from unittest.mock import Mock, patch
 
@@ -43,6 +45,59 @@ class HTTPControl(unittest.TestCase):
         self.g.token = 'fixture'
         self.assertEqual(self.g.api('config.set', {}, True), {})
         self.assertEqual(self.g.json('/session')['data'], {})
+
+    def test_media_parameters(self):
+        self.g.request = Mock()
+        for media in ('application/json', 'application/json; charset=UTF-8',
+                      'Application/JSON; charset="utf-8"'):
+            self.g.request.return_value = 200, {'content-type': media}, GOOD
+            self.assertEqual(self.g.api('system.status')['last'], 0)
+        for param in ('badparam', 'charset=', 'charset="utf-8', 'charset=utf-8 bad'):
+            self.g.request.return_value = 200, {'content-type': 'application/json; '+param}, GOOD
+            with self.subTest(param=param), self.assertRaises(RuntimeError):
+                self.g.api('system.status')
+
+    def test_static_framing(self):
+        for length, body in [(4, b'j14\n'), (5, b'j14\n'), (5, b'j14\nx')]:
+            client, peer = socket.socketpair()
+            connect = patch.object(http.client.HTTPConnection, 'connect', lambda conn: setattr(conn, 'sock', client))
+            with client, peer, connect:
+                peer.sendall(f'HTTP/1.1 200 OK\r\nContent-Length: {length}\r\n\r\n'.encode() + body)
+                peer.shutdown(socket.SHUT_WR)
+                exchange = http_test['t']['life']['http_exchange']
+                if length == 4:
+                    self.assertEqual(exchange(1, 5, 4, 'GET', '/')[2], body)
+                else:
+                    with self.assertRaises(RuntimeError):
+                        exchange(1, 5, 4, 'GET', '/')
+
+    def test_complete_deadline(self):
+        # Each gap is shorter than the timeout. Together they exceed it.
+        for method in ('GET', 'POST'):
+            client, peer = socket.socketpair()
+            connect = patch.object(http.client.HTTPConnection, 'connect', lambda conn: setattr(conn, 'sock', client))
+            with client, peer, connect:
+                client.settimeout(0.4)
+                def drip():
+                    try:
+                        peer.recv(4096)
+                        time.sleep(0.15)
+                        peer.sendall(b'HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 4\r\n\r\n')
+                        for part in (b'j', b'1', b'4', b'\n'):
+                            time.sleep(0.15)
+                            peer.sendall(part)
+                    except OSError:
+                        pass
+
+                writer = threading.Thread(target=drip)
+                writer.start()
+                start = time.monotonic()
+                try:
+                    with self.assertRaises(TimeoutError):
+                        http_test['t']['life']['http_exchange'](1, 0.4, 4, method, '/')
+                    self.assertLess(time.monotonic()-start, 0.7)
+                finally:
+                    writer.join(2)
 
     def test_limits_and_headers(self):
         with patch('http.client.HTTPConnection') as conn:
@@ -87,6 +142,9 @@ class HTTPControl(unittest.TestCase):
         class Conn:
             def __init__(self, host, port, timeout):
                 self.port, self.timeout = port, timeout
+
+            def connect(self):
+                self.sock = Mock()
 
             def request(self, verb, path, *args):
                 self.api = path.endswith('/api')

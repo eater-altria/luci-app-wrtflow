@@ -2,7 +2,7 @@
 
 ## 复现
 
-在 `6e25e5a` 的独立归档中加入 J28 改动。宿主回归使用 Python 3 和本机 Go 工具链。三个客机入口共用 `tests/router-lifecycle.py` 的镜像校验与启动方式。将已校验的 ImmortalWrt 25.12.2 armsr/armv8 generic 内核和 ext4 根镜像压缩包按原名放进本地 `.work/vm/`，备好 QEMU 和本机 Go 工具链。没有远程目标和下载选项。禁止使用 Python 优化模式。
+在 `1ec6294` 的独立归档中加入 J29 改动。宿主回归使用 Python 3 和本机 Go 工具链。三个客机入口共用 `tests/router-lifecycle.py` 的镜像校验与启动方式。将已校验的 ImmortalWrt 25.12.2 armsr/armv8 generic 内核和 ext4 根镜像压缩包按原名放进本地 `.work/vm/`，备好 QEMU 和本机 Go 工具链。没有远程目标和下载选项。禁止使用 Python 优化模式。
 
 ```sh
 export GOMAXPROCS=2 GOCACHE="$PWD/.work/go-cache"
@@ -37,9 +37,9 @@ python3 tests/router-transport-http.py --ram 256 --single-forward
 
 请分别记录三种结果。默认命令成功不足以判定严格单端口通过。macOS 上 QEMU 用户网络监听队列上限可能只有 1。可用时记录 `netstat -Lan -p tcp` 对应监听器的队列读数。队列容量仅作为诊断证据，无法单独证明某次请求丢失的原因。未运行严格模式或严格模式失败时，单端口问题仍未关闭。
 
-两端要求 HTTP 200、媒体类型 `application/json`、版本整数 1、无 error 字段，且 `last` 或 `covered` 为非负整数，允许零值。正文最多 4 MiB，额外读取一个字节检测超限。旧版 `/data` 保留无版本外层的响应结构。HTTP 失败诊断不回显响应正文、Cookie 或原始传输异常。
+两端要求 HTTP 200、媒体类型 `application/json`、版本整数 1、无 error 字段，且 `last` 或 `covered` 为非负整数，允许零值。接受 `application/json` 和带合法参数的类型，例如 `application/json; charset=UTF-8`。缺值参数如 `badparam` 会导致失败。JSON 正文最多 4 MiB，额外读取一个字节检测超限。旧版 `/data` 保留无版本外层的响应结构。HTTP 失败诊断不回显响应正文、Cookie 或原始传输异常。
 
-静态请求超时为 5 秒，LuCI 请求为 22 秒。客机外层命令允许 164 秒，包含登录 22 秒、四轮各 22 秒业务请求和 5 秒静态请求、四次各 1 秒等待，以及 30 秒控制台余量。每组两个请求并行执行。
+静态文件必须完整返回四字节 `j14\n`。若声明五字节却只发送四字节，即使收到的内容相符也判定失败。静态请求期限为 5 秒，LuCI 请求为 22 秒。两端均从发起连接计时，直到响应头和正文读完，分段到达不会重置期限。客机外层命令允许 164 秒，包含登录 22 秒、四轮各 22 秒业务请求和 5 秒静态请求、四次各 1 秒等待，以及 30 秒控制台余量。每组两个请求并行执行。
 
 ## J27 传输测试的冻结历史
 

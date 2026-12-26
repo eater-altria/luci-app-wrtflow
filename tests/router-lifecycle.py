@@ -17,6 +17,7 @@ import socket
 import subprocess
 import tarfile
 import tempfile
+import threading
 import time
 import urllib.parse
 
@@ -49,6 +50,75 @@ def firmware(download, arch='aarch64_generic'):
         path = CACHE / name
         if not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != digest:
             raise SystemExit('Missing or invalid ' + name + ', use --fetch for pinned images')
+
+
+def http_exchange(port, timeout, limit, method, path, *args):
+    """One deadline for connect, send, headers and the complete bounded body."""
+    deadline = time.monotonic() + timeout
+    conn = http.client.HTTPConnection('127.0.0.1', port, timeout=timeout)
+    timer = None
+
+    def interrupt():
+        # With Connection: close, getresponse detaches conn.sock while the
+        # response file still owns the socket. Keep it until the read ends.
+        try:
+            sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+
+    try:
+        conn.connect()
+        sock = conn.sock
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError
+        timer = threading.Timer(remaining, interrupt)
+        timer.start()
+        conn.request(method, path, *args)
+        resp = conn.getresponse()
+        try:
+            body = resp.read(limit + 1)
+            if time.monotonic() >= deadline:
+                raise TimeoutError
+            if len(body) > limit or resp.length not in (0, None):
+                raise RuntimeError('HTTP response size invalid')
+            headers = resp.getheaders()
+            if sum(k.lower() == 'content-type' for k, _ in headers) > 1:
+                raise RuntimeError('duplicate HTTP media type')
+            return resp.status, {k.lower(): v for k, v in headers}, body
+        finally:
+            resp.close()
+    except TimeoutError:
+        raise TimeoutError('HTTP request deadline exceeded') from None
+    except (OSError, http.client.HTTPException, ValueError):
+        raise OSError('HTTP transport failed') from None
+    finally:
+        if timer is not None:
+            timer.cancel()
+            timer.join()
+        conn.close()
+
+
+# HTTP token or quoted-string parameters, including charset="UTF-8".
+_TOKEN = r"[!#$%&'*+.^_`|~0-9a-zA-Z-]+"
+_QUOTED = r'"(?:[\t !#-\[\]-~\x80-\xff]|\\[\t -~\x80-\xff])*"'
+_PARAM = re.compile(rf'[ \t]*;[ \t]*({_TOKEN})[ \t]*=[ \t]*(?:{_TOKEN}|{_QUOTED})')
+
+
+def json_media_type(value):
+    value = value.strip(' \t')
+    media = value.partition(';')[0]
+    if media.strip(' \t').lower() != 'application/json':
+        return False
+    pos = len(media)
+    names = set()
+    while pos < len(value):
+        param = _PARAM.match(value, pos)
+        if not param or param[1].lower() in names:
+            return False
+        names.add(param[1].lower())
+        pos = param.end()
+    return True
 
 
 class Guest:
@@ -151,30 +221,15 @@ class Guest:
                 raise
 
     def request(self, suffix='', fields=None, auth=True):
-        conn = http.client.HTTPConnection('127.0.0.1', self.port, timeout=22)
-        try:
-            headers = {'Accept':'*/*'}
-            if self.cookie and auth:
-                headers['Cookie'] = self.cookie
-            data = None
-            if fields is not None:
-                headers['Content-Type'] = 'application/x-www-form-urlencoded'
-                data = urllib.parse.urlencode(fields)
-            conn.request('GET' if fields is None else 'POST', LUCI+suffix, data, headers)
-            resp = conn.getresponse()
-            limit = 4 << 20
-            body = resp.read(limit + 1)
-            if len(body) > limit or getattr(resp, 'length', None) not in (0, None):
-                raise RuntimeError('LuCI response size invalid')
-        except (OSError, http.client.HTTPException, ValueError):
-            raise OSError('LuCI HTTP transport failed') from None
-        else:
-            headers = resp.getheaders()
-            if sum(k.lower() == 'content-type' for k, _ in headers) > 1:
-                raise RuntimeError('duplicate HTTP media type')
-            return resp.status, dict((k.lower(),v) for k,v in headers), body
-        finally:
-            conn.close()
+        headers = {'Accept': '*/*'}
+        if self.cookie and auth:
+            headers['Cookie'] = self.cookie
+        data = None
+        if fields is not None:
+            headers['Content-Type'] = 'application/x-www-form-urlencoded'
+            data = urllib.parse.urlencode(fields)
+        return http_exchange(self.port, 22, 4 << 20, 'GET' if fields is None else 'POST',
+                             LUCI + suffix, data, headers)
 
     def login(self, user='root'):
         self.cookie = self.token = ''
@@ -282,8 +337,8 @@ class Guest:
 
     def json(self, suffix, fields=None):
         code, headers, body = self.request(suffix, fields)
-        media = headers.get('content-type', '').partition(';')[0].strip().lower()
-        if code != 200 or media != 'application/json' or len(body) > 4 << 20:
+        media = headers.get('content-type', '')
+        if code != 200 or not json_media_type(media) or len(body) > 4 << 20:
             raise RuntimeError(f'LuCI HTTP response invalid ({code})')
         try:
             doc = json.loads(body.decode('utf-8'))
