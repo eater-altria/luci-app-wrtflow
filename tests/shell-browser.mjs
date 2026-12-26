@@ -101,7 +101,11 @@ try {
   assert.match(await exported('svg'), /<svg xmlns=/)
   assert.ok(JSON.parse(await exported('json')).series.length)
   const go = (v) => p.click('#navigation [data-view=' + v + ']')
+  await p.route('**/session', (r) => r.fulfill({ json: { version: 1, error: 'unavailable' } }), {
+    times: 1
+  })
   await go('quality')
+  await p.click('#feature .banner button')
   await p.fill('#feature input', 'draft')
   await p.click('[data-range=hour]')
   await p.waitForFunction(() => document.querySelector('#feature output').textContent === '3600')
@@ -136,6 +140,11 @@ try {
   await p.reload()
   await p.waitForSelector('#dashboard[aria-busy=false]')
   assert.doesNotMatch(await p.innerText('body'), sensitive)
+  await p.route('**/session', (r) => r.fulfill({ contentType: 'text/html', body: 'legacy' }))
+  await p.reload()
+  await p.waitForSelector('#dashboard[aria-busy=false]')
+  assert.ok(await p.isVisible('#rows'))
+  assert.equal(await p.isVisible('#device-extension'), false)
   assert.deepEqual(errors, [])
   console.log('feature lifecycle, device filters, chart interaction and exports passed')
 } finally {

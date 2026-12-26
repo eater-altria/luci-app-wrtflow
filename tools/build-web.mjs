@@ -1,6 +1,7 @@
 import { readdir, readFile, writeFile, mkdir, cp, copyFile, rm } from 'node:fs/promises'
 import { createHash } from 'node:crypto'
 import { build, transform } from 'esbuild'
+import { views } from '../web/views.js'
 
 const root = 'build/root'
 const read = (path) => readFile(path, 'utf8')
@@ -40,7 +41,7 @@ const files = await readdir('web/features').catch((err) => {
   if (err.code === 'ENOENT') return []
   throw err
 })
-const modules = files.filter((file) => /^[a-z][a-z0-9_-]*\.js$/.test(file)).sort()
+const modules = views.map(([view]) => view + '.js').filter((file) => files.includes(file))
 const registry = modules
   .map((file) => `export {mount as ${file.slice(0, -3)}} from './features/${file}'`)
   .join('\n')

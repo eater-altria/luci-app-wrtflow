@@ -1,11 +1,10 @@
 import { columns, preferences, displayData, privateExport } from './display.js'
-import { setClock } from './lib.js'
 import { cards, overview } from './overview.js'
 import * as modules from 'wrtflow:features'
 import { connect, request as readAPI } from './api.js'
 import { views, resolveRoute } from './views.js'
 import { featureHost } from './host.js'
-import { $, icon, esc, datesFor, stamp, quickDates, csv, rowName, total } from './lib.js'
+import { $, setClock, icon, esc, datesFor, stamp, quickDates, csv, rowName, total } from './lib.js'
 import { chart, exportPlot } from './chart.js'
 import { nav, summary, distribution, table, devices, interfaces, help, title } from './panels.js'
 
@@ -55,12 +54,24 @@ function toast(text) {
   clearTimeout(toastTimer)
   toastTimer = setTimeout(() => ($('toast').hidden = true), 4000)
 }
-function featureError() {
+function featureError(err) {
+  if (s.external) failure = err?.message === 'session' ? 'session' : 'unavailable'
+  if (!s.external && err?.message === 'unavailable') {
+    $('device-extension').hidden = true
+    return
+  }
   const el = $(s.external ? 'feature' : 'device-extension')
   el.hidden = false
-  if (!el.childElementCount)
-    el.innerHTML = '<div class="banner">页面加载失败<button data-action="retry">重试</button></div>'
-  else toast('页面刷新失败，请稍后再试')
+  if (!el.childElementCount) {
+    const login = err?.message === 'session'
+    el.innerHTML =
+      '<div role="alert" class="banner">' +
+      (login ? '登录已过期' : '页面加载失败') +
+      '<button>' +
+      (login ? '重新登录' : '重试') +
+      '</button></div>'
+    el.querySelector('button').onclick = () => (login ? location.reload() : load())
+  } else toast('页面刷新失败，请稍后再试')
 }
 const host = featureHost($('feature'), connect, featureError)
 const extension = featureHost($('device-extension'), connect, featureError)
@@ -77,8 +88,12 @@ function ctx() {
     privacy: s.privacy,
     bits: s.bits,
     data,
-    go,
-    toast,
+    go: (...args) => {
+      if (page === s.page) go(...args)
+    },
+    toast: (text) => {
+      if (page === s.page) toast(text)
+    },
     updateDevices({ names, visible, pinned }) {
       if (page !== s.page || s.view !== 'devices') return
       if (names !== undefined) s.names = names instanceof Map ? names : new Map(Object.entries(names || {}))
@@ -109,10 +124,11 @@ function syncState() {
   $('last-update').textContent = statusLabel
   status.title = statusLabel
   btn.hidden = s.range === 'custom'
-  for (const b of document.querySelectorAll('[data-range]'))
+  btn.disabled = !s.external && container.hidden && !paused
+  for (const b of $('presets').querySelectorAll('[data-range]'))
     b.setAttribute('aria-pressed', b.dataset.range === s.range)
   $('calendar').setAttribute('aria-pressed', s.range === 'custom')
-  for (const b of document.querySelectorAll('[data-line]'))
+  for (const b of container.querySelectorAll('[data-line]'))
     b.setAttribute('aria-pressed', s.lines[b.dataset.line])
   document.querySelector('.export').disabled = !data || !!failure
 }
@@ -150,6 +166,7 @@ async function load(interactive = true) {
   const request = (controller = new AbortController())
   if (interactive) $('skeleton').hidden = false
   if (s.external) {
+    failure = false
     const context = ctx()
     $('period').textContent = stamp(context.from) + ' – ' + stamp(context.to)
     await host.update(modules[s.view], context)
@@ -194,6 +211,7 @@ async function load(interactive = true) {
     received = Date.now()
     failure = false
     container.hidden = false
+    $('skeleton').hidden = true
     $('error').hidden = true
     render()
     if (info) {
@@ -205,9 +223,13 @@ async function load(interactive = true) {
       renderChart(data, s)
     }
     clearTimeout(timeout)
-    if (s.view === 'devices') await extension.update(modules[s.view], ctx())
+    if (s.view === 'devices' && modules[s.view]) {
+      $('device-extension').hidden = false
+      await extension.update(modules[s.view], ctx())
+    }
   } catch (err) {
     if (request !== controller) return
+    request.abort()
     if (
       !Object.hasOwn(unavailable, err.message) &&
       err.name !== 'AbortError' &&
@@ -337,7 +359,7 @@ function exportDialog() {
     stamp(data.to, 'export') +
     '。流量按字节导出。' +
     (s.privacy ? '身份信息已隐藏。' : '')
-  for (const b of document.querySelectorAll('[data-save]')) {
+  for (const b of $('download').querySelectorAll('[data-save]')) {
     b.disabled =
       b.dataset.save === 'svg'
         ? !exportSvg
@@ -493,7 +515,8 @@ function refreshDisplay() {
     for (const id of ['events', 'download', 'about']) $(id).close()
   }
   render()
-  if (s.external || s.view === 'devices') load(false)
+  if (s.external) load(false)
+  else if (s.view === 'devices' && data && modules[s.view]) extension.update(modules[s.view], ctx())
 }
 $('settings-options').onchange = (e) => {
   const {

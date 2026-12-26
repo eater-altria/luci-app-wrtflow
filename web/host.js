@@ -13,17 +13,21 @@ export function featureHost(container, connect, report) {
     if (!mount) return
     if (active) {
       const page = active
-      Object.assign(page.ctx, context)
-      await page.ready
-      for (const fn of page.callbacks) {
-        if (active !== page) return
-        try {
-          await fn()
-        } catch (err) {
-          if (active === page) report(err)
+      // Serialize overlapping range changes and skip superseded queued work.
+      page.pending = context
+      page.ready = page.ready.then(async () => {
+        if (active !== page || page.pending !== context) return
+        Object.assign(page.ctx, context)
+        for (const fn of [...page.callbacks]) {
+          if (active !== page || page.pending !== context) return
+          try {
+            await fn()
+          } catch (err) {
+            if (active === page && page.pending === context) report(err)
+          }
         }
-      }
-      return
+      })
+      return page.ready
     }
     const root = document.createElement('div')
     const page = (active = {

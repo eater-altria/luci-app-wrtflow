@@ -110,3 +110,27 @@ test('12 hour display does not change machine-readable dates', () => {
   assert.equal(stamp(at, 'export'), '2026-02-03 15:30:00')
   setClock(false)
 })
+
+test('overlapping refresh callbacks finish in order and skip superseded ranges', async (t) => {
+  globalThis.document = { createElement: () => ({ remove() {} }) }
+  t.after(() => delete globalThis.document)
+  const host = featureHost({ replaceChildren() {} }, async () => ({}), assert.fail)
+  const calls = []
+  let release
+  const mount = (_, ctx) => {
+    ctx.refresh(async () => {
+      calls.push(ctx.now)
+      if (ctx.now === 1) await new Promise((resolve) => (release = resolve))
+      calls.push(-ctx.now)
+    })
+  }
+  await host.update(mount, { now: 0 })
+  const first = host.update(mount, { now: 1 })
+  await Promise.resolve()
+  const second = host.update(mount, { now: 2 })
+  const third = host.update(mount, { now: 3 })
+  release()
+  await Promise.all([first, second, third])
+  assert.deepEqual(calls, [1, -1, 3, -3])
+  host.dispose()
+})
