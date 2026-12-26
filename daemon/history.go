@@ -631,7 +631,7 @@ func (h *History) queryContext(ctx context.Context, q Query, status Status, now 
 	for k, e := range h.entities {
 		if k != "wan" {
 			rows[k] = &Row{Entity: e}
-			if idx != nil && idx.first[k] >= q.To && k != q.Target {
+			if idx != nil && idx.first[k] >= q.To {
 				if undiscovered == nil {
 					undiscovered = make(map[string]bool)
 				}
@@ -671,6 +671,7 @@ func (h *History) queryContext(ctx context.Context, q Query, status Status, now 
 		physical string
 		row      *Row
 		selected bool
+		first    int64
 	}
 	var small [64]column
 	columns := small[:]
@@ -681,7 +682,7 @@ func (h *History) queryContext(ctx context.Context, q Query, status Status, now 
 			return
 		}
 		visible := clients && f.Clients
-		observed := false
+		evidence := f.End
 		a, z := max(q.From, f.Start), min(q.To, f.End)
 		for r.Series[point][1] <= a {
 			point++
@@ -720,17 +721,30 @@ func (h *History) queryContext(ctx context.Context, q Query, status Status, now 
 						key = owner
 					}
 				}
-				*c = column{v.Key, rows[key], (key == q.Target && !allDevices) || (allDevices && strings.HasPrefix(key, "d:"))}
-				// A raw counter can precede an end-of-frame discovery.
-				if len(undiscovered) != 0 {
-					delete(undiscovered, key)
+				*c = column{v.Key, rows[key], (key == q.Target && !allDevices) || (allDevices && strings.HasPrefix(key, "d:")), 0}
+				if idx != nil && strings.HasPrefix(v.Key, "d:") {
+					c.first = idx.physical[v.Key].First
 				}
+			}
+			start := counterStart(f, c.first)
+			x := max(a, start)
+			if x >= z {
+				continue
+			}
+			if len(undiscovered) != 0 {
+				key := v.Key
+				if owner := idx.owner[key]; owner != "" {
+					key = owner
+				}
+
+				// A raw counter can precede an end-of-frame discovery.
+				delete(undiscovered, key)
 			}
 			// Clip per entity first, including integer rounding, so that the
 			// device breakdown, graph and CSV always agree exactly.
 			clipped := v.Bytes
-			if a != f.Start || z != f.End {
-				clipped = v.part(a-f.Start, z-f.Start, f.End-f.Start)
+			if x != start || z != f.End {
+				clipped = v.part(x-start, z-start, f.End-start)
 			}
 			if row := c.row; row != nil {
 				row.add(clipped)
@@ -740,7 +754,7 @@ func (h *History) queryContext(ctx context.Context, q Query, status Status, now 
 				}
 			}
 			if c.selected {
-				observed = true
+				evidence = min(evidence, start)
 				selected.add(clipped)
 				if recent {
 					selectedRecent.add(v.Bytes)
@@ -750,10 +764,13 @@ func (h *History) queryContext(ctx context.Context, q Query, status Status, now 
 				// a boundary, slice the original integers independently for
 				// every member, never a rounded or merged subtotal.
 				if split {
-					for i, at := point, a; at < z; i++ {
+					for i, at := point, x; at < z; i++ {
 						p := &r.Series[i]
+						if p[1] <= at {
+							continue
+						}
 						end := min(z, p[1])
-						part := v.part(at-f.Start, end-f.Start, f.End-f.Start)
+						part := v.part(at-start, end-start, f.End-start)
 						p[2] += int64(part.Down)
 						p[3] += int64(part.Up)
 						at = end
@@ -766,8 +783,8 @@ func (h *History) queryContext(ctx context.Context, q Query, status Status, now 
 		}
 		// Only infer an idle device after discovery. A measured member
 		// counter is direct evidence even if discovery came at frame end.
-		if !observed && idx != nil && !allDevices {
-			a = max(a, idx.first[q.Target])
+		if idx != nil && !allDevices {
+			a = max(a, min(evidence, idx.first[q.Target]))
 			if a >= z {
 				return
 			}
@@ -782,8 +799,10 @@ func (h *History) queryContext(ctx context.Context, q Query, status Status, now 
 		r.Covered += z - a
 		r.Total.add(selected)
 		if p := &r.Series[point]; p[1] >= z {
-			p[2] += int64(selected.Down)
-			p[3] += int64(selected.Up)
+			if !split {
+				p[2] += int64(selected.Down)
+				p[3] += int64(selected.Up)
+			}
 			p[4] += z - a
 			return
 		}

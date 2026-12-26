@@ -11,8 +11,9 @@ import (
 // their current ownership at query time, including a primary MAC which has
 // never carried any traffic. A bookmarked member still resolves to the group.
 type dashboardIndex struct {
-	owner map[string]string
-	first map[string]int64
+	owner    map[string]string
+	first    map[string]int64
+	physical map[string]Entity
 }
 
 // Historical identities can outlive the device directory. Resolve only
@@ -69,7 +70,7 @@ func (r *Runtime) dashboard(ctx context.Context, q Query) (Result, error) {
 	}
 	h := *history
 	clients := r.Devices()
-	idx := dashboardIndex{owner: map[string]string{}, first: map[string]int64{}}
+	idx := dashboardIndex{owner: map[string]string{}, first: map[string]int64{}, physical: history.entities}
 	h.entities = maps.Clone(h.entities)
 	for _, d := range clients {
 		key := d.Key
@@ -98,4 +99,13 @@ func (r *Runtime) dashboard(ctx context.Context, q Query) (Result, error) {
 		h.entities[key] = e
 	}
 	return h.queryContext(ctx, q, st, r.now().Unix(), &idx)
+}
+
+// Only a physical First strictly inside the frame narrows its byte domain.
+// Legacy observations, including discovery at frame end, keep the full frame.
+func counterStart(f Frame, first int64) int64 {
+	if first > f.Start && first < f.End {
+		return first
+	}
+	return f.Start
 }

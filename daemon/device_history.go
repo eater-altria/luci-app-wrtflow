@@ -172,8 +172,12 @@ func (b *deviceBook) read(ctx context.Context, r *Runtime, op string, raw json.R
 		}
 		lo, hi := max(a.From, f.Start), min(a.To, f.End)
 		n := f.End - f.Start
-		var sum, part Bytes
-		present := false
+		var sum, part, peakBytes Bytes
+		peakStart := f.End
+		coveredStart := f.End
+		if v.First > 0 {
+			coveredStart = max(f.Start, min(v.First, f.End))
+		}
 		for _, val := range f.Values {
 			if !strings.HasPrefix(val.Key, "d:") {
 				continue
@@ -182,19 +186,23 @@ func (b *deviceBook) read(ctx context.Context, r *Runtime, op string, raw json.R
 			if key == "" {
 				key = val.Key
 			}
+			start := counterStart(f, h.entities[val.Key].First)
+			x := max(lo, start)
 			if key == v.Key {
-				present = true
+				coveredStart = min(coveredStart, start)
 				sum.add(val.Bytes)
 			}
-			if hi > lo {
-				p := val.part(lo-f.Start, hi-f.Start, n)
+			if hi > x {
+				p := val.part(x-start, hi-start, f.End-start)
 				totals[key] += float64(p.Down) + float64(p.Up)
 				if key == v.Key {
 					part.add(p)
-					for x := lo; x < hi; {
+					peakBytes.add(val.Bytes)
+					peakStart = min(peakStart, start)
+					for x < hi {
 						i := (x - a.From) / step
 						z := min(hi, a.From+(i+1)*step)
-						bins[i].add(val.part(x-f.Start, z-f.Start, n))
+						bins[i].add(val.part(x-start, z-start, f.End-start))
 						x = z
 					}
 				}
@@ -202,17 +210,10 @@ func (b *deviceBook) read(ctx context.Context, r *Runtime, op string, raw json.R
 		}
 		// A member counter is direct evidence, even in the frame ending
 		// at discovery. Only infer idle time during the known lifetime.
-		coveredStart := f.Start
-		if !present {
-			if v.First == 0 {
-				return
-			}
-			coveredStart = max(coveredStart, v.First)
-			if coveredStart >= f.End {
-				return
-			}
-			lo = max(lo, coveredStart)
+		if coveredStart >= f.End {
+			return
 		}
+		lo = max(lo, coveredStart)
 		if f.End == h.last() && now >= f.End && now-f.End <= 15 && n <= 15 &&
 			latest.Valid && latest.Clients && latest.Start == f.Start && latest.End == f.End &&
 			latest.Seconds > 0 && !math.IsInf(latest.Seconds, 0) {
@@ -228,7 +229,10 @@ func (b *deviceBook) read(ctx context.Context, r *Runtime, op string, raw json.R
 				}
 				for _, val := range f.Values {
 					if owners[val.Key] == v.Key {
-						periods[k].add(val.part(x-f.Start, z-f.Start, n))
+						at := counterStart(f, h.entities[val.Key].First)
+						if at < z {
+							periods[k].add(val.part(max(x, at)-at, z-at, f.End-at))
+						}
 					}
 				}
 			}
@@ -239,7 +243,10 @@ func (b *deviceBook) read(ctx context.Context, r *Runtime, op string, raw json.R
 		sel.add(part)
 		sel.Seconds += hi - lo
 		// Use the original duration, avoiding integer rounding at query edges.
-		down, up := float64(sum.Down)/float64(n), float64(sum.Up)/float64(n)
+		if peakStart < f.End {
+			n = f.End - peakStart
+		}
+		down, up := float64(peakBytes.Down)/float64(n), float64(peakBytes.Up)/float64(n)
 		sel.FrameDown = deviceFrameMax(sel.FrameDown, down, lo, n)
 		sel.FrameUp = deviceFrameMax(sel.FrameUp, up, lo, n)
 		rate := down + up

@@ -99,34 +99,39 @@ type analyticsSummary struct {
 	Util       map[string]float64 `json:"utilPct"`
 }
 type analyticsRow struct {
-	Key                string           `json:"key"`
-	Name               string           `json:"name"`
-	Amount             *analyticsTriple `json:"bytes"`
-	Covered            int64            `json:"covered"`
-	Live               *analyticsTriple `json:"live"`
-	Share              *float64         `json:"sharePct"`
-	sum, recent        Bytes
-	group              *analyticsRow
-	first, evidenceEnd int64
+	Key                               string           `json:"key"`
+	Name                              string           `json:"name"`
+	Amount                            *analyticsTriple `json:"bytes"`
+	Covered                           int64            `json:"covered"`
+	Live                              *analyticsTriple `json:"live"`
+	Share                             *float64         `json:"sharePct"`
+	sum, recent                       Bytes
+	group                             *analyticsRow
+	first, evidenceEnd, evidenceStart int64
 }
 
 // Before discovery only explicit counters establish coverage. Several
 // members of a logical device or group can occur in the same frame.
 func (row *analyticsRow) direct(a, z int64) {
 	if row.evidenceEnd != z {
-		row.Covered += max(int64(0), min(row.first, z)-a)
 		row.evidenceEnd = z
+		row.evidenceStart = min(row.first, z)
+	}
+	if a < row.evidenceStart {
+		row.Covered += row.evidenceStart - a
+		row.evidenceStart = a
 	}
 }
 
 type analyticsLine struct {
-	Measured *analyticsMeasured `json:"measured"`
-	Peak     *analyticsTriple   `json:"peak"`
-	Merged   bool               `json:"merged,omitempty"`
-	frame    Bytes
-	Key      string      `json:"key"`
-	Name     string      `json:"name"`
-	Points   [][5]uint64 `json:"points"`
+	Measured   *analyticsMeasured `json:"measured"`
+	Peak       *analyticsTriple   `json:"peak"`
+	Merged     bool               `json:"merged,omitempty"`
+	frame      Bytes
+	frameStart int64
+	Key        string      `json:"key"`
+	Name       string      `json:"name"`
+	Points     [][5]uint64 `json:"points"`
 }
 type analyticsReport struct {
 	Current    analyticsSummary          `json:"current"`
@@ -415,8 +420,12 @@ func analyticsRead(ctx context.Context, r *Runtime, op string, raw json.RawMessa
 							p.Step = max(p.Step, span)
 						}
 					case f.Clients && strings.HasPrefix(v.Key, "d:"):
+						start := counterStart(f, h.entities[v.Key].First)
+						if start >= q.To {
+							continue
+						}
 						if !observed[v.Key] {
-							firstCounter[v.Key] = f.Start
+							firstCounter[v.Key] = start
 						}
 						observed[v.Key] = true
 					}
@@ -490,7 +499,7 @@ func analyticsRead(ctx context.Context, r *Runtime, op string, raw json.RawMessa
 		}
 		counter := firstCounter[d.Key]
 		seen := h.entities[d.Key].discovery()
-		include := observed[d.Key] || overlaps(d.First, d.Last)
+		include := observed[d.Key]
 		for _, k := range d.Members {
 			if observed[k] && owners[k] == nil && strings.HasPrefix(k, "d:") {
 				include = true
@@ -507,7 +516,8 @@ func analyticsRead(ctx context.Context, r *Runtime, op string, raw json.RawMessa
 		// own frame, even if the catalog timestamps discovery at the end.
 		if d.First > 0 && counter == 0 {
 			last := d.Last
-			if last == 0 {
+			// A known physical device can be idle after its last sighting.
+			if last == 0 || include {
 				last = q.To
 			}
 			include = overlaps(d.First, last)
@@ -636,12 +646,20 @@ func analyticsRead(ctx context.Context, r *Runtime, op string, raw json.RawMessa
 					continue
 				}
 				k := v.Key
-				b := v.part(a-f.Start, z-f.Start, d)
+				start := f.Start
+				if f.Clients && owners[k] != nil {
+					start = counterStart(f, h.entities[k].First)
+				}
+				lo := max(a, start)
+				if lo >= z {
+					continue
+				}
+				b := v.part(lo-start, z-start, f.End-start)
 				if row := owners[k]; row != nil && f.Clients {
 					row.sum.add(b)
 					row.group.sum.add(b)
-					row.direct(a, z)
-					row.group.direct(a, z)
+					row.direct(lo, z)
+					row.group.direct(lo, z)
 					k = row.Key
 				} else if row := links[k]; row != nil {
 					row.sum.add(b)
@@ -651,13 +669,14 @@ func analyticsRead(ctx context.Context, r *Runtime, op string, raw json.RawMessa
 				}
 				if line := lines[k]; line != nil {
 					line.frame.add(v.Bytes)
+					line.frameStart = earlierEvidence(line.frameStart, start)
 					if line.Peak == nil {
 						line.Peak = new(analyticsTriple)
 					}
-					for x := a; x < z; {
+					for x := lo; x < z; {
 						pt := &line.Points[(x-q.From)/p.Step]
 						y := min(z, int64(pt[1]))
-						part := v.part(x-f.Start, y-f.Start, d)
+						part := v.part(x-start, y-start, f.End-start)
 						pt[2] += part.Down
 						pt[3] += part.Up
 						if !strings.HasPrefix(k, "d:") {
@@ -674,9 +693,14 @@ func analyticsRead(ctx context.Context, r *Runtime, op string, raw json.RawMessa
 						line.Peak = new(analyticsTriple)
 					}
 					if line.Peak != nil {
-						line.Peak.include(line.frame, d)
+						duration := d
+						if line.frameStart > f.Start {
+							duration = f.End - line.frameStart
+						}
+						line.Peak.include(line.frame, duration)
 					}
 					line.frame = Bytes{}
+					line.frameStart = 0
 				}
 			}
 			if f.Clients && a < z {
@@ -685,9 +709,9 @@ func analyticsRead(ctx context.Context, r *Runtime, op string, raw json.RawMessa
 					if row == nil {
 						continue
 					}
-					start := a
-					if row.evidenceEnd != z {
-						start = max(start, row.first)
+					start := max(a, row.first)
+					if row.evidenceEnd == z {
+						start = max(a, row.evidenceStart)
 					}
 					for x := start; x < z; {
 						pt := &line.Points[(x-q.From)/p.Step]

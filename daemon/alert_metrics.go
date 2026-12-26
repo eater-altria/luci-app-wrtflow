@@ -164,16 +164,37 @@ func (e *alertEval) aggregate(rules []alertRule) {
 	}
 }
 func (e *alertEval) aggregateWindow(targets map[string]bool, start, end int64) {
-	byKey := map[string][]*alertBin{}
-	bins := map[string]*alertBin{}
-	for target := range targets {
-		v := new(alertBin)
-		bins[target] = v
-		for k := range e.meters[target].keys {
-			byKey[k] = append(byKey[k], v)
-		}
+	// A physical counter can extend the catalog lifetime within this
+	// frame. Aggregate all matching members before counting its coverage.
+	type windowBin struct {
+		alertBin
+		first, coveredFrom int64
 	}
-	var coverage int64
+	byKey := map[string][]*windowBin{}
+	bins := map[string]*windowBin{}
+	var clients []*windowBin
+	for target := range targets {
+		bin := new(windowBin)
+		bins[target] = bin
+		m := e.meters[target]
+		for key := range m.keys {
+			byKey[key] = append(byKey[key], bin)
+		}
+		if m.wan || len(m.keys) == 0 || e.h == nil {
+			continue
+		}
+		for _, device := range e.devices {
+			if !device.Archived && m.keys[device.Key] {
+				bin.first = earlierEvidence(bin.first, device.First)
+			}
+		}
+		if bin.first == 0 {
+			for key := range m.keys {
+				bin.first = earlierEvidence(bin.first, e.h.entities[key].First)
+			}
+		}
+		clients = append(clients, bin)
+	}
 	if e.h != nil && len(byKey) > 0 {
 		for _, tier := range e.h.orderedTiers() {
 			for i := len(tier) - 1; i >= 0; i-- {
@@ -189,30 +210,43 @@ func (e *alertEval) aggregateWindow(targets map[string]bool, start, end int64) {
 					continue
 				}
 				if f.Clients {
-					coverage += hi - lo
+					for _, c := range clients {
+						c.coveredFrom = max(lo, c.first)
+					}
 				}
 				for _, v := range f.Values {
 					dest := byKey[v.Key]
 					if len(dest) == 0 || !f.Clients && v.Key != "wan" {
 						continue
 					}
-					b := v.Bytes.part(lo-f.Start, hi-f.Start, f.End-f.Start)
+					at := f.Start
+					if v.Key != "wan" {
+						at = counterStart(f, e.h.entities[v.Key].First)
+					}
+					x := max(lo, at)
+					if x >= hi {
+						continue
+					}
+					b := v.Bytes.part(x-at, hi-at, f.End-at)
 					for _, bin := range dest {
 						bin.b.add(b)
 						if v.Key == "wan" {
 							bin.seconds += hi - lo
+						} else if x < bin.coveredFrom {
+							bin.coveredFrom = x
 						}
+					}
+				}
+				if f.Clients {
+					for _, c := range clients {
+						c.seconds += max(int64(0), hi-c.coveredFrom)
 					}
 				}
 			}
 		}
 	}
 	for target, bin := range bins {
-		m := e.meters[target]
-		if !m.wan && len(m.keys) > 0 {
-			bin.seconds = coverage
-		}
-		e.cache[alertSpan{target, start, end}] = *bin
+		e.cache[alertSpan{target, start, end}] = bin.alertBin
 	}
 }
 func (e *alertEval) bin(key string, start, end int64) alertBin {
