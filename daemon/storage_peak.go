@@ -19,9 +19,9 @@ func (p *peakRate) take(q peakRate) {
 		p.Up, p.UpAt = q.Up, q.UpAt
 	}
 }
-func sampleRates(f Frame) []peakRate {
+func sampleRates(f Frame, duration float64) []peakRate {
 	out := make([]peakRate, len(f.Values)+1)
-	duration := float64(f.End - f.Start)
+
 	rate := func(b Bytes) peakRate {
 		return peakRate{float64(b.Down) / duration, float64(b.Up) / duration, f.Start, f.Start}
 	}
