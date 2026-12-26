@@ -206,9 +206,6 @@ func intCollection(reader io.Reader, key string, limit int, visit func(string, j
 			return invalid()
 		}
 		object := key == "proxies"
-		if !object && start == nil {
-			continue
-		}
 		if object && start != json.Delim('{') || !object && start != json.Delim('[') {
 			return "invalid"
 		}
@@ -296,15 +293,17 @@ func intInspect(ctx context.Context, h intEndpoint) *intView {
 	byKey := map[string]*intRow{}
 	issue = intExchange(ctx, h, "/connections", nil, false, func(reader io.Reader) string {
 		return intCollection(reader, "connections", 4096, func(_ string, raw json.RawMessage) {
-			v.Active++
 			var a struct {
 				Download, Upload *uint64
 				Chains           json.RawMessage
 			}
-			if json.Unmarshal(raw, &a) != nil || a.Download == nil || a.Upload == nil {
-				v.Partial = true
+			if !uniqueJSON(raw) || json.Unmarshal(raw, &a) != nil || a.Download == nil || a.Upload == nil {
+				v.Partial, v.Unknown, v.Issue = true, true, "invalid"
 				return
 			}
+			// Keep confirmed rows even when the complete connection count is unknown.
+			// Missing routing metadata only affects classification.
+			v.Active++
 			var chain []string
 			if !intArray(a.Chains, 16, func(d *json.Decoder) bool {
 				var name string

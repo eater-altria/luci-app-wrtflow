@@ -26,6 +26,7 @@ func fixtureReview() (intConfig, *Runtime, []intPoint) {
 		c.Entities = append(c.Entities, k)
 		r.latest.Values = append(r.latest.Values, Value{k, Bytes{10, 20}})
 	}
+	r.SetDevices([]DeviceInfo{{Key: c.Entities[0], State: "online"}})
 	r.SetSignals("quality", map[string]float64{"rtt": 1, "jitter": 1, "lossPct": 1, "wanDown": 1, "dnsDown": 1, "ipv6Down": 1, "redials": 1})
 	r.SetSignals("system", map[string]float64{"storagePct": 1, "storeFailed": 1, "collectorFailed": 1})
 	r.SetSignals("nikki", map[string]float64{"down": 0, "active": 1})

@@ -165,3 +165,37 @@ test('review identity, offline archive recovery and privacy at 320px', async (t)
   })
   assert.equal(await review.count(), 0)
 })
+
+for (const scheme of ['light', 'dark']) {
+  test('Nikki separates confirmed rows from unknown totals in ' + scheme, async (t) => {
+    const page = await fixture(t, scheme)
+    await page.evaluate(async () => {
+      controller.abort()
+      ctx.signal = new AbortController().signal
+      ctx.privacy = true
+      ctx.config = async () => ({ nikki: { enabled: true } })
+      window.extra = {
+        nikki: { unknown: true, partial: true, issue: 'invalid', active: 0, rows: [] }
+      }
+      await feature.mount(document.querySelector('#root'), ctx)
+    })
+    const status = page.locator('.wi-line').filter({ hasText: '活跃连接' })
+    assert.equal(await status.count(), 1)
+    assert.match(await status.innerText(), /未知/)
+    assert.doesNotMatch(await page.locator('main').innerText(), /当前没有活跃连接/)
+    await page.evaluate(async () => {
+      extra.nikki.active = 1
+      extra.nikki.rows = [{ kind: 'node', name: 'sensitive-example', active: 1, down: 9, up: 3 }]
+      await refresh()
+    })
+    assert.match(await status.innerText(), /未知/)
+    assert.match(await page.locator('main').innerText(), /已确认的连接\s*1/)
+    assert.doesNotMatch(await page.locator('main').innerHTML(), /sensitive-example/)
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth))
+    await page.evaluate(async () => {
+      extra.nikki = { active: 0, rows: [] }
+      await refresh()
+    })
+    assert.match(await page.locator('main').innerText(), /当前没有活跃连接/)
+  })
+}

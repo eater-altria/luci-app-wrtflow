@@ -460,7 +460,12 @@ func intReadPoints(ctx context.Context, r *Runtime, c intConfig, includeMissing 
 			}
 		}
 	}
-	if has("devices") && sample.Valid && sample.Clients {
+	// Sample publication and catalog publication can straddle a clock step.
+	// Check both pieces of evidence from the same snapshot as system.summary.
+	now := r.now().Unix()
+	onlineKnown := sample.Valid && sample.Clients && len(snapshot.devices) > 0 &&
+		now >= sample.End && now >= snapshot.devicesAt
+	if has("devices") && onlineKnown {
 		n := 0
 		for _, d := range snapshot.devices {
 			if err := ctx.Err(); err != nil {
@@ -472,7 +477,7 @@ func intReadPoints(ctx context.Context, r *Runtime, c intConfig, includeMissing 
 		}
 		add("online_devices", "", strconv.Itoa(n), "", false)
 	}
-	if includeMissing && has("devices") && (!sample.Valid || !sample.Clients) {
+	if includeMissing && has("devices") && !onlineKnown {
 		add("online_devices", "", "", "", false)
 	}
 	if has("system") && r.status != nil {

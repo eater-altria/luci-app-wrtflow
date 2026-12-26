@@ -6,9 +6,10 @@ import (
 )
 
 type intMetricSnapshot struct {
-	sample  Sample
-	devices []DeviceInfo
-	signals map[string]map[string]float64
+	sample    Sample
+	devices   []DeviceInfo
+	devicesAt int64
+	signals   map[string]map[string]float64
 }
 
 // Published samples and device slices are immutable. SetSignals replaces
@@ -21,5 +22,8 @@ func (r *Runtime) metricSnapshot(ctx context.Context) (intMetricSnapshot, error)
 	if err := ctx.Err(); err != nil {
 		return intMetricSnapshot{}, err
 	}
-	return intMetricSnapshot{sample: r.latest, devices: r.devices, signals: maps.Clone(r.signals)}, nil
+	return intMetricSnapshot{
+		sample: r.latest, devices: r.devices, devicesAt: r.devicesAt,
+		signals: maps.Clone(r.signals),
+	}, nil
 }

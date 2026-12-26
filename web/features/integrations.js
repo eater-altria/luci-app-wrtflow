@@ -172,7 +172,8 @@ function summary(data, c, privacy) {
       ['unreachable', '无法读取代理列表']
     ])
     if (issue.has(v.issue)) body += '<p>' + issue.get(v.issue) + '</p>'
-    body += line(v.unknown ? '已读取的连接' : '活跃连接', v.unknown && !v.active ? '未知' : count(v.active))
+    body += line('活跃连接', v.unknown ? '未知' : count(v.active))
+    if (v.unknown && v.active > 0) body += line('已确认的连接', count(v.active))
     if (v.partial) body += '<p>部分数据缺失或已截断。</p>'
     const labels = new Map([
       ['direct', '直连'],
