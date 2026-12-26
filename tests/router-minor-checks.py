@@ -1,5 +1,8 @@
 """Offline controls for the minor upgrade. No guest or firmware required."""
 from pathlib import Path
+from types import SimpleNamespace
+import tarfile
+import tempfile
 import runpy
 import unittest
 from unittest.mock import Mock, patch
@@ -26,7 +29,7 @@ class Minor(unittest.TestCase):
         g.install.return_value = 10
         g.json.return_value = dict(first=10, last=20, covered=10, total={'down': 1, 'up': 0})
         g.effective.return_value = '/usr/lib/wrtflow/.wrtflow-v2/wrtflow'
-        g.shell.return_value = 'h-original'
+        g.expected = {minor['V1']: 'a'*64}
         g.running.side_effect = [11, 12, 13]
         windows = []
 
@@ -39,7 +42,7 @@ class Minor(unittest.TestCase):
             if method == 'devices.list':
                 return {'devices': [{'key': 'd:'+minor['MAC'], 'profile': minor['PROFILE']}]}
             if method == 'system.status':
-                return dict(last=30+10*len(windows), profile='lite')
+                return dict(last=30+10*len(windows), profile='lite', interval=2, saveMinutes=10)
             if method == 'traffic.diagnostics':
                 wan = dict(seconds=10, down=2+len(windows), up=0)
                 data = dict(difference=dict(seconds=10), meters={'wan': wan})
@@ -49,7 +52,15 @@ class Minor(unittest.TestCase):
 
         g.api.side_effect = api
         g.query.side_effect = query
-        g.shell.side_effect = lambda cmd: str(20+10*len(windows)) if cmd == 'date +%s' else 'h-original'
+        def shell(cmd):
+            if 'sha256sum /tmp/old.apk' in cmd:
+                return 'a'*64 + '  /tmp/old.apk'
+            if cmd.endswith('uci export wrtflow | sha256sum'):
+                return 'b'*64 + '  -'
+            self.assertNotIn('.apk-new', cmd)
+            return str(20+10*len(windows)) if cmd == 'date +%s' else 'h-original'
+
+        g.shell.side_effect = shell
         swap = Mock(side_effect=[11, 12, 13])
         with patch.dict(minor['exercise'].__globals__, replace=swap):
             minor['exercise'](g)
@@ -59,21 +70,119 @@ class Minor(unittest.TestCase):
                          [(20, 30), (10, 20), (30, 40), (10, 20), (20, 30),
                           (40, 50), (10, 20), (20, 30), (30, 40)])
         g.uninstall.assert_not_called()
+        self.assertEqual(sum(call.args[0].endswith('uci export wrtflow | sha256sum')
+                             for call in g.shell.call_args_list), 4)
+
+    def test_effective_options(self):
+        good = dict(profile='lite', interval=2, saveMinutes=10)
+        minor['verify_system'](good)
+        for key, value in [('interval', 5), ('saveMinutes', 15), ('profile', 'standard'),
+                           ('interval', 2.0), ('saveMinutes', None)]:
+            with self.subTest(key=key, value=value), self.assertRaises(AssertionError):
+                minor['verify_system']({**good, key: value})
+
+    def test_live_bytes(self):
+        for current in (False, True):
+            for down, up in [(0, 0), (40, 5), (39, 6), (6, 40), (40.0, 6)]:
+                g = Mock()
+                g.shell.return_value = '10'
+                wan = dict(down=40, up=6, seconds=10)
+                report = dict(meters={'wan': wan}, difference=dict(seconds=10))
+                if current:
+                    report['commonWAN'] = wan
+                g.api.side_effect = [dict(last=20), report]
+                g.query.return_value = dict(covered=10, total=dict(down=down, up=up))
+                with self.subTest(current=current, down=down, up=up), self.assertRaises(AssertionError):
+                    minor['sample'](g, current)
+
+    def test_no_traffic(self):
+        g = Mock()
+        g.shell.return_value = '10'
+        zero = dict(down=0, up=0, seconds=10)
+        report = dict(meters={'wan': zero}, difference=dict(seconds=10), commonWAN=zero)
+        g.api.side_effect = [dict(last=20), report]*45
+        g.query.return_value = dict(covered=10, total=dict(down=0, up=0))
+        with patch('time.sleep'), self.assertRaisesRegex(AssertionError, 'nonzero'):
+            minor['sample'](g, True)
+
+    def test_idle_then_measured(self):
+        g = Mock()
+        g.shell.return_value = '10'
+        replies = []
+        queries = []
+        for end, up in [(20, 0), (22, 6)]:
+            wan = dict(down=0, up=up, seconds=10)
+            replies.extend([dict(last=end), dict(meters={'wan': wan}, difference=dict(seconds=10),
+                                                 commonWAN=wan)])
+            queries.append(dict(covered=10, total=dict(down=0, up=up)))
+        g.api.side_effect = replies
+        g.query.side_effect = queries
+        with patch('time.sleep'):
+            saved = minor['sample'](g, True)
+        self.assertEqual(saved, dict(first=12, last=22, covered=10, total=dict(down=0, up=6)))
+        self.assertEqual(g.shell.call_count, 2)
+        self.assertIn('ping -I eth1', g.shell.call_args.args[0])
+
+    def test_digests_and_media(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            for folder in ('dist', 'build', '.work/checks'):
+                (root / folder).mkdir(parents=True)
+            args = SimpleNamespace(arch='x86_64', previous=root/'r1.apk', legacy=root/'old.apk',
+                                   current=root/'new.apk')
+            inputs = minor['inputs']
+            names = [f'dist/luci-app-wrtflow-2.0.0-r2.{a}.apk' for a in inputs['RELEASE']]
+            names.append('build/wrtflow')
+            for name in names:
+                (root/name).write_bytes(name.encode())
+            manifest = root/'.work/checks/current.sha256'
+            manifest.write_text(''.join(f"{inputs['digest'](root/n)}  {n}\n" for n in names))
+            args.current.write_bytes((root/names[1]).read_bytes())
+            args.previous.write_bytes(b'r1')
+            args.legacy.write_bytes(b'legacy')
+            args.legacy.with_suffix('.apk.sha256').write_text(inputs['digest'](args.legacy)+'  old.apk\n')
+            with patch.dict(inputs, ROOT=root, package_identity=lambda *_: True), patch.dict(
+                    minor['R1_SHA'], {args.arch: inputs['digest'](args.previous)}):
+                expected = minor['packages'](args)
+                for path in (args.previous, args.current, args.legacy, manifest, root/'build/wrtflow'):
+                    saved = path.read_bytes()
+                    path.write_bytes(saved+b'!')
+                    with self.subTest(changed=path.name), self.assertRaises(SystemExit):
+                        minor['packages'](args)
+                    path.write_bytes(saved)
+            media = root/'inputs.tar'
+            for corrupt in (None, *expected):
+                with tarfile.open(media, 'w') as out:
+                    for version, name in minor['MEDIA'].items():
+                        out.add(manifest if version == corrupt else root/name, arcname=name)
+                if corrupt is None:
+                    minor['verify_media'](media, expected)
+                else:
+                    with self.assertRaises(SystemExit):
+                        minor['verify_media'](media, expected)
+            for version in expected:
+                g = Mock(expected=expected)
+                g.shell.return_value = '0'*64 + '  /tmp/' + minor['MEDIA'][version]
+                with self.assertRaises(AssertionError):
+                    minor['verify_guest'](g, version)
 
     def test_replacement(self):
         for version in ('2.0.0-r1', '2.0.0-r2'):
             for arch in ('aarch64_generic', 'x86_64'):
                 g = Mock(arch=arch)
                 g.running.side_effect = [11, 12]
-                g.shell.side_effect = ['', f'luci-app-wrtflow-{version} {arch}', '']
+                g.expected = {version: 'a'*64}
+                g.shell.side_effect = ['a'*64 + '  /tmp/' + minor['MEDIA'][version],
+                                       '', f'luci-app-wrtflow-{version} {arch}', '']
                 self.assertEqual(minor['replace'](g, version, 11), 12)
-                self.assertIn('--no-network', g.shell.call_args_list[0].args[0])
+                self.assertIn('--no-network', g.shell.call_args_list[1].args[0])
                 g.shell.assert_called_with('test ! -e /proc/11')
         for package, pid in [('2.0.0-r1 x86_64', 12), ('2.0.0-r2 aarch64_generic', 12),
                              ('2.0.0-r2 x86_64', 11)]:
             g = Mock(arch='x86_64')
             g.running.side_effect = [11, pid]
-            g.shell.side_effect = ['', 'luci-app-wrtflow-' + package, '']
+            g.expected = {minor['R2']: 'a'*64}
+            g.shell.side_effect = ['a'*64 + '  /tmp/new.apk', '', 'luci-app-wrtflow-' + package, '']
             with self.assertRaises(AssertionError):
                 minor['replace'](g, '2.0.0-r2', 11)
 

@@ -14,19 +14,64 @@ MAC = '02:34:00:00:00:01'
 PROFILE = {'name': 'J34', 'note': 'r1 retained', 'pinned': True}
 
 
+R1_SHA = {
+    'aarch64_generic': 'd01d3f6c0f84737ed1c8ed67066a607f159db7a4a78719e434f548a7ee80f8d5',
+    'x86_64': '61cd58528ac86f2abe5c18bdb12bace6b700e5c7938a9b2a853f860c51ee67b2',
+}
+MEDIA = {V1: 'old.apk', R1: 'r1.apk', R2: 'new.apk'}
+SYSTEM = {'profile': 'lite', 'interval': 2, 'saveMinutes': 10}
+
+
 def packages(args):
+    root = inputs['ROOT']
+    manifest = root / '.work/checks/current.sha256'
+    names = [f'dist/luci-app-wrtflow-{R2}.{a}.apk' for a in inputs['RELEASE']] + ['build/wrtflow']
+    if not manifest.is_file() or inputs['CURRENT'] != R2:
+        raise SystemExit('Missing r2 release verification, run sh tools/verify.sh package')
+    verified = {name: inputs['digest'](root / name) for name in names}
+    if manifest.read_text().splitlines() != [f'{v}  {k}' for k, v in verified.items()]:
+        raise SystemExit('Current APKs or ARM64 daemon differ from verified build')
+    expected = {V1: inputs['RELEASE'][args.arch], R1: R1_SHA[args.arch],
+                R2: verified[f'dist/luci-app-wrtflow-{R2}.{args.arch}.apk']}
     for version, path in [(V1, args.legacy), (R1, args.previous), (R2, args.current)]:
         data = inputs['read_input'](path)
         if not inputs['package_identity'](data, args.arch, version):
             raise SystemExit(f'Expected luci-app-wrtflow {version} {args.arch}: {path}')
-        print(version, args.arch, hashlib.sha256(data).hexdigest(), flush=True)
+        actual = hashlib.sha256(data).hexdigest()
+        if version == V1 and actual != expected[V1]:
+            sidecar = path.with_suffix('.apk.sha256')
+            if sidecar.is_file() and sidecar.read_text().splitlines() == [f'{actual}  {path.name}']:
+                expected[V1] = actual
+        if actual != expected[version]:
+            raise SystemExit(f'Unverified {version} APK for {args.arch}')
+        print(version, args.arch, actual, flush=True)
+    return expected
+
+
+def verify_media(path, expected):
+    with tarfile.open(path, 'r:') as tar:
+        if sorted(tar.getnames()) != sorted(MEDIA.values()):
+            raise SystemExit('Unexpected APK media contents')
+        for version, name in MEDIA.items():
+            member = tar.getmember(name)
+            if not member.isfile() or not 0 < member.size <= 32 << 20:
+                raise SystemExit(f'Invalid media member {name}')
+            with tar.extractfile(member) as f:
+                if hashlib.sha256(f.read()).hexdigest() != expected[version]:
+                    raise SystemExit(f'Media digest mismatch for {name}')
+
+
+def verify_guest(g, version):
+    path = '/tmp/' + MEDIA[version]
+    assert g.shell(f'test -f {path} && test ! -L {path} && sha256sum {path}').split() == [
+        g.expected[version], path], f'Guest APK changed: {version}'
 
 
 def replace(g, version, pid):
     # Do not use Guest.install() for v2: its current version follows the main tree.
     assert g.running() == pid, 'service changed before APK replacement'
-    name = {R1: 'r1', R2: 'new'}[version]
-    g.shell(f'apk --no-network add --allow-untrusted /tmp/{name}.apk')
+    verify_guest(g, version)
+    g.shell(f'apk --no-network add --allow-untrusted /tmp/{MEDIA[version]}')
     installed = g.shell('apk list -I luci-app-wrtflow 2>/dev/null')
     assert installed.split()[:2] == ['luci-app-wrtflow-' + version, g.arch], installed
     g.new = True
@@ -37,7 +82,16 @@ def replace(g, version, pid):
     return new
 
 
+def volume(row):
+    values = (row.get('down'), row.get('up'))
+    assert all(type(v) is int and v >= 0 for v in values), 'invalid byte counters'
+    return values
+
+
 def diagnostics(data, current):
+    wan = data['meters']['wan']
+    assert wan['seconds'] == data['difference']['seconds'] == 10
+    volume(wan)
     if not current:
         assert 'commonWAN' not in data, 'expected r1 diagnostics'
         return
@@ -50,8 +104,21 @@ def diagnostics(data, current):
     assert all(common[k] == data['meters']['wan'][k] for k in ('down', 'up', 'seconds')), common
 
 
+def stimulate(g):
+    # Only inside Guest's restricted second slirp network. ARP for an unused
+    # on-link address supplies TX even when there is no echo responder.
+    g.shell("ip -4 addr show dev eth1 | grep -Fq 'inet 10.0.2.15/24 ' || exit 1; "
+            "ping -I eth1 -c 1 -W 1 10.0.2.254 >/dev/null 2>&1 || test $? = 1")
+
+
+def verify_system(status):
+    for key, value in SYSTEM.items():
+        assert type(status.get(key)) is type(value) and status[key] == value, f'wrong effective {key}'
+
+
 def sample(g, current):
     start = int(g.shell('date +%s'))
+    probes = 0
     for _ in range(45):
         end = g.api('system.status')['last']
         if end >= start + 10:
@@ -60,24 +127,45 @@ def sample(g, current):
                 diagnostics(data, current)
                 result = g.query(end-10, end)
                 assert result['covered'] == 10
-                return dict(first=end-10, last=end, covered=10, total=result['total'])
+                totals = volume(result['total'])
+                assert totals == volume(data['meters']['wan']), 'WAN/history byte mismatch'
+                if any(totals):
+                    return dict(first=end-10, last=end, covered=10, total=result['total'])
+                if probes < 3:
+                    stimulate(g)
+                    probes += 1
         time.sleep(1)
-    raise AssertionError('no fresh ten seconds of joint coverage')
+    raise AssertionError('no nonzero fresh ten seconds of joint coverage')
 
 
 def profile(g):
     return next((d for d in g.api('devices.list')['devices'] if d['key'] == 'd:' + MAC), None)
 
 
+def active_uci(g):
+    # A locally edited /etc/config/wrtflow may coexist with wrtflow.apk-new.
+    # Only the exported active package is authoritative.
+    digest = g.shell('uci export wrtflow >/dev/null && uci export wrtflow | sha256sum')
+    assert digest and digest.split()[0] != hashlib.sha256(b'').hexdigest(), 'empty UCI export'
+    return digest
+
+
 def exercise(g):
     g.boot()
+    verify_guest(g, V1)
     pid = g.install('old')
     g.uci_fixture()
+    uci = active_uci(g)
     g.login()
+    probes = 0
     for _ in range(30):
         old = g.json('/data?target=wan&from=-1800&to=0')
         if old.get('covered', 0) > 0 and old['first'] < old['last']:
-            break
+            if any(volume(old['total'])):
+                break
+            if probes < 3:
+                stimulate(g)
+                probes += 1
         time.sleep(1)
     else:
         raise AssertionError('empty legacy history')
@@ -90,7 +178,6 @@ def exercise(g):
         g.authorize()
         if index == 0:
             original = life['v1_hashes'](g)
-            uci = g.shell('uci export wrtflow | sha256sum')
             for _ in range(45):
                 device = profile(g)
                 if device:
@@ -99,14 +186,13 @@ def exercise(g):
             assert device, 'lease not discovered'
             g.api('devices.update', {'keys': [device['key']], 'profile': PROFILE}, True)
             g.shell(f"sed -i '/ {MAC} /d' /tmp/dhcp.leases")
-            g.api('config.set', {'module': 'system', 'config': {'profile': 'lite', 'interval': 2,
-                                                               'saveMinutes': 10}}, True)
+            g.api('config.set', {'module': 'system', 'config': SYSTEM.copy()}, True)
         assert g.effective() == '/usr/lib/wrtflow/.wrtflow-v2/wrtflow'
         fresh = sample(g, version == R2)
-        assert g.api('system.status')['profile'] == 'lite'
+        verify_system(g.api('system.status'))
         device = profile(g)
         assert device and PROFILE.items() <= device['profile'].items(), 'profile lost'
-        assert g.shell('uci export wrtflow | sha256sum') == uci, 'UCI changed'
+        assert active_uci(g) == uci, 'UCI changed'
         assert life['v1_hashes'](g) == original
         for window in windows:
             life['verify_range'](g, window)
@@ -126,12 +212,14 @@ def main():
     parser.add_argument('--legacy', type=Path, help='1.1.0-r3 APK, defaults to .work/legacy')
     args = parser.parse_args()
     args.legacy = args.legacy or life['ROOT'] / f'.work/legacy/luci-app-wrtflow-{V1}.{args.arch}.apk'
-    packages(args)
+    expected = packages(args)
     life['firmware'](False, args.arch)
     with tempfile.TemporaryDirectory(dir=life['CACHE']) as work:
         g = life['Guest'](Path(work), args.ram, args.current, args.legacy, args.arch)
         with tarfile.open(g.tmp / 'inputs.tar', 'a') as tar:
             tar.add(args.previous, arcname='r1.apk', recursive=False)
+        verify_media(g.tmp / 'inputs.tar', expected)
+        g.expected = expected
         try:
             exercise(g)
         finally:
