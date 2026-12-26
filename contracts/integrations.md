@@ -30,7 +30,7 @@ MQTT 按代理地址和设备 ID 的摘要隔离主题清单。清单带格式�
 
 首次启动读取空 MQTT 设置，随后明确配置专用的代理和设备 ID，视为首次部署。启动时已有 MQTT 地址却缺失对应清单时，普通发布不会解除历史范围不确定的提示。没有代理身份的旧清单独立保存，不据此在新代理删除主题。取消发现只清除已记录的发现配置。启用 cleanup 会清除当前范围内已记录和显式选择的主题，因此只应对本机独占的代理与 ID 使用。发现删除消息不计作发布确认，连接中断后可重新发现。
 
-summary 的 cleanupPartial 为 true 表示历史范围仍待核查。已完成已知主题清理且历史范围不确定时，或满足下述离线核查条件时，返回非空 reviewRef。管理员在代理上检查旧 ID、旧地址及历史保留消息并手工处理遗留项后，可调用写方法 integrations.confirmCleanup，传入 {ref,confirm:"verified"}，ref 须为最新 reviewRef。成功返回 {ok:true}，仅确认本次核查，不授权向旧代理发送消息。过期引用或未完成清理时返回 invalid_arguments。保存失败时按平台写入错误处理，重读状态。其他代理的核查状态独立保留。
+summary 的 cleanupPartial 为 true 表示历史范围仍待核查。已完成已知主题清理且历史范围不确定时，或满足下述离线核查条件时，返回非空 reviewRef。管理员在代理上检查旧 ID、旧地址及历史保留消息并手工处理遗留项后，可调用写方法 integrations.confirmCleanup，传入 {revision,ref,confirm:"verified"}，revision 须为当前配置版本，ref 须为最新 reviewRef。成功返回 {ok:true}，仅确认本次核查，不授权向旧代理发送消息。过期引用或未完成清理时返回 invalid_arguments。保存失败时按平台写入错误处理，重读状态。其他代理的核查状态独立保留。
 
 ### 多会话与归档容量
 

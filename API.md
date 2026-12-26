@@ -241,13 +241,13 @@ stream.addEventListener('reset', async () => {
 [流量计量](contracts/traffic.md) 的两种读取都要求绝对时间 `{from,to}`，起点正，最多 93 天，结束不晚于当前时间加一天。
 
 - `traffic.services` 返回 `{services}`。每项含 `key,name,ip,proto,port,external,down,up,seconds,hairpinDown,hairpinUp,hairpinSeconds`。分别依据 seconds 和 hairpinSeconds 判断 WAN 入站与 LAN 回流覆盖。
-- `traffic.diagnostics` 返回 `defaultLAN,telemetry,hardwareOffload,meters,history,difference,commonWAN,issues`。telemetry 含 `wans,lans,softwareOffload,ipv6,rules,partial` 和可选 issues。meters 按计量键给出 `{down,up,seconds}`。difference 和最多 96 桶 history 仅在共同覆盖期计算 WAN 减终端减本机的有符号差值，不能据此断定流量归属。difference 与 history 元素均为 `{from,to,seconds,down,up}`。issues 为诊断项数组，局部异常不代表所有计量均缺测。
+- `traffic.diagnostics` 返回 `{defaultLAN,telemetry,hardwareOffload,meters,history,difference,commonWAN,issues,pppoe?}`。telemetry 含 `wans,lans,softwareOffload,ipv6,rules,partial` 和可选 issues。meters 按计量键给出 `{down,up,seconds}`。difference 和最多 96 桶 history 仅在共同覆盖期计算 WAN 减终端减本机的有符号差值，不能据此断定流量归属。difference 与 history 元素均为 `{from,to,seconds,down,up}`。issues 为诊断项数组，局部异常不代表所有计量均缺测。
 
 `commonWAN` 为 `{down,up,seconds}`，只累计 WAN、终端和本机同时有读数的区间。方向差异率为该方向的有符号差额除以同方向的 commonWAN 字节数，再乘 100。合计用两个方向的差额之和除以对应字节之和。字段缺失、共同覆盖为零、秒数与 difference 不符或分母为零时显示未知。没有独立未归属计数时，不能用差额填充。当前 WAN IPv6 地址、所选时段终端 IPv6 计量和主动连通性各自独立。
 
 #### PPPoE 双层对照与计量选择
 
-r3 的 `telemetry.wans[]` 中，`name` 是逻辑网络名，`device` 仍是三层接口。仅当协议为 pppoe 且 netifd 的 device 和 l3_device 均合法并且不同，才用 `carrier` 标出承载接口。可选 `counterDevice` 是通过检查的实际计量接口，缺失时不能据此断定选择了哪一层。
+r3 的 `telemetry.wans[]` 中，`name` 是逻辑网络名，`device` 仍是三层接口。仅当协议为 pppoe 且 netifd 的 device 和 l3_device 均合法并且不同，才用 `carrier` 标出承载接口。可选 `counterDevice` 表示当前选定的计量接口。实际增量和历史覆盖还要检查时间范围和有效秒数。
 
 `traffic.diagnostics.pppoe` 是可选数组。旧响应缺少它时不做双层对照。每项对应当前选中的逻辑外网。
 
@@ -259,7 +259,7 @@ r3 的 `telemetry.wans[]` 中，`name` 是逻辑网络名，`device` 仍是三�
 
 对照按当前映射查历史，不能证明整个时段的拓扑或会话未变。任一方向的两层字节绝对差同时达到 128 KiB 和该方向较大读数的 15% 时，返回一条 `pppoe_gap` 提示。封装、共享承载和流量卸载均可能造成差异，不能据此确定原因或归因到代理。双层对照不改变原有 difference 的计算。
 
-查询时若某层的历史实体角色为 LAN，接口列的上下行方向已经转换，返回 `pppoe_direction`。受影响的对照行两侧覆盖都为 0，表示无法比较。其他线路独立判断。接口重建当轮可能仍有 `carrier` 映射，`counterDevice` 暂时缺省，`source` 为 `unavailable`。明确的下层索引失配时，直到恢复一致才允许建立新的计量基线。
+查询时若某层的历史实体角色为 LAN，接口列的上下行方向已经转换，返回 `pppoe_direction`。受影响的对照行两侧覆盖都为 0，表示无法比较。其他线路独立判断。显式绑定承载后，接口重建当轮可能仍有 `carrier` 映射，`counterDevice` 暂时缺省，`source` 为 `unavailable`。默认逻辑计量即使没有有效增量，也可能返回 `counterDevice` 和 `source=logical`。明确的下层索引失配时，直到恢复一致才允许建立新的计量基线。
 
 #### 计量配置
 
@@ -267,7 +267,7 @@ r3 的 `telemetry.wans[]` 中，`name` 是逻辑网络名，`device` 仍是三�
 
 `pppoeCarriers` 是可选映射，默认为空，保存后空映射省略。键必须是 `wans` 中显式选择的逻辑网络名，值是该网络独占的承载接口名。最多 8 项，承载接口名须匹配 `^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,14}$`，不能用 lo 或重复选择同一承载。仅在确认独占关系后提交映射。例如，若已选择逻辑网络 `dsl`，且确认其独占承载为 `eth2.30`，可在完整配置中设置 `"pppoeCarriers":{"dsl":"eth2.30"}`。恢复默认时仅将 `pppoeCarriers` 设为 `{}`，保留其余计量配置并递增配置版本。
 
-默认按逻辑接口计量。显式改选承载后重新建立基线，只影响后续 WAN 汇总，不回算旧历史。每条路径只选一层，接口列在 WAN 汇总中最多计一次。网络变化、接口重建、绑定不符、非 PPPoE、共用承载或上下层重叠导致选择失效时，受影响的在线 WAN 汇总留空并提示 `pppoe_conflict`，不会自动换层。已确认离线的线路仍按原多 WAN 规则处理。
+默认按逻辑接口计量，发现上下层重叠时可排除底层并提示 `wan_overlap`。显式改选承载后重新建立基线，只影响后续 WAN 汇总，不回算旧历史。每条路径只选一层，接口列在 WAN 汇总中最多计一次。网络变化、接口重建、绑定不符、非 PPPoE、共用承载或上下层重叠导致任一在线线路的显式绑定失效时，整个 WAN 汇总在该区间留空并提示 `pppoe_conflict`，不会自动换层。各有效接口的原始列仍独立保存。已确认离线的线路仍按原多 WAN 规则处理。
 
 选择计量层不改变质量探测、服务、本机收发和终端过滤的三层边界。旧中继规则只匹配解析出的 LAN 接口，配置规则本身不能证明有流量。透明代理、路由器反代和中继可能观测到同一业务的不同连接，不能把终端和本机相加作为 WAN 总量。
 

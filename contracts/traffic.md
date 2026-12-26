@@ -15,15 +15,15 @@ counterLimits 按实际接口名设置已知计数器位宽与单方向物理速
 只读方法均接收 Unix 秒 {from,to}，左闭右开，最长 93 天。未知操作返回 unknown_method，参数错误返回 invalid_arguments。
 
 - traffic.services 返回 {services:[{key,name,ip,proto,port,external,down,up,seconds,hairpinDown,hairpinUp,hairpinSeconds}]}。仅返回有历史记录的服务，seconds 为 WAN 入站覆盖，hairpinSeconds 为 LAN 回流覆盖。零覆盖时忽略对应字节。s: 键按协议、后端地址与两端端口生成，回流使用独立的 hairpin: 键。历史名称取外网与回流两条路径中 Seen 时间最新的有效标签。时间相同时优先使用外网标签，名称选择不改变各路径的覆盖秒数和字节数。
-- traffic.diagnostics 返回 {defaultLAN,telemetry,hardwareOffload,meters,history,difference,issues}，defaultLAN 为启动指定的内网逻辑名称。meters 按 wan、lan、router、ipv4、ipv6、devices 等键提供 {down,up,seconds}，无覆盖则省略。hardwareOffload 为最近采样的硬件卸载开关。difference 按共同覆盖时段汇总差值和秒数，零覆盖时忽略字节。history 最多 96 桶，每桶含 from、to、seconds，仅同时覆盖 WAN、终端和本机时计算有符号 down、up 差值，公式为 WAN 减终端减本机。差值包含封装、代理、卸载和统计边界差异，不能当作未归属流量。无独立来源时省略 unattributed。issues 含 level、code、message、advice，描述当前影响和处理建议。
+- traffic.diagnostics 返回 {defaultLAN,telemetry,hardwareOffload,meters,history,difference,commonWAN,issues,pppoe?}，defaultLAN 为启动指定的内网逻辑名称。meters 按 wan、lan、router、ipv4、ipv6、devices 等键提供 {down,up,seconds}，无覆盖则省略。hardwareOffload 为最近采样的硬件卸载开关。difference 按共同覆盖时段汇总差值和秒数，零覆盖时忽略字节。history 最多 96 桶，每桶含 from、to、seconds，仅同时覆盖 WAN、终端和本机时计算有符号 down、up 差值，公式为 WAN 减终端减本机。差值包含封装、代理、卸载和统计边界差异，不能当作未归属流量。无独立来源时省略 unattributed。issues 含 level、code、message、advice，描述当前影响和处理建议。
 
-WAN 状态未知、接口缺失或拓扑冲突时保留网卡原始记录，暂停 WAN 汇总与共同对账。已确认离线的 WAN 不影响其他在线 WAN。排除 LAN 接口仍保留其已知网段作为本地对端。终端外网统计还排除选定 WAN 已知的本机单播地址，仅按 IPv4 /32、IPv6 /128 匹配。独立回流服务继续计量。入口与出口可见的封装层级可能不同，例如某些内核出口每包多计 14 字节以太网头，差值不做固定扣减。LAN 汇总和终端计量分别检查 64 个本地前缀的上限，终端计量额外支持 192 个排除对端前缀，超限时整项留空。
+默认逻辑计量遇到上下层重叠时可排除底层并提示 `wan_overlap`。WAN 状态未知、接口缺失或任一在线线路的显式承载绑定失效时，保留有效网卡的原始记录，暂停该区间整体 WAN 汇总与共同对账。显式承载绑定冲突会提示 `pppoe_conflict`。已确认离线的 WAN 不影响其他在线 WAN。排除 LAN 接口仍保留其已知网段作为本地对端。终端外网统计还排除选定 WAN 已知的本机单播地址，仅按 IPv4 /32、IPv6 /128 匹配。独立回流服务继续计量。入口与出口可见的封装层级可能不同，例如某些内核出口每包多计 14 字节以太网头，差值不做固定扣减。LAN 汇总和终端计量分别检查 64 个本地前缀的上限，终端计量额外支持 192 个排除对端前缀，超限时整项留空。
 
 全部历史通过公共 Frame 和 Entity 持久化。LAN 入口与出口按 MAC 和 IP 计量并排除已配置的本地对端。老 relay 仍按精确网关和后端端口匹配，会包含路由器主动连接。独立服务计量在 inet forward 依据 DNAT 状态、连接方向和原始目的端口统计，不覆盖本机代理重新建连。公网按逐包路径分类，请求看入口，回复看出口。非对称路由可能使回复漏计或落入另一分类，无法证明连接原始入口或远端地址可公网路由。硬件加速和软件流卸载均可能绕过 forward。路由器本机按 WAN input/output 独立统计。配置变化、计数器重建、集合满载或不可用时保留缺口，不补零。各视角不能相加。
 
 ## 页面交互
 
-`traffic.diagnostics.commonWAN` 给出与差额完全相同区间内的 WAN 上下行和秒数。仅在分母非零且共同覆盖存在时计算差异率。PPPoE 对照的两列按各自共同覆盖计算，与三方对账的共同覆盖相互独立。承载角色为 LAN 时标记方向不明，双层对照不可用。显式绑定承载、接口重建、共用检测及历史兼容见[主契约](../CONTRACTS.md#r3-的-pppoe-对照和计量选择)。旧 relay 在多个 LAN 内只选最长匹配前缀，等长采用配置顺序，双向规则绑定同一接口。当前状态快照未给出的规则和计数按空列表及零处理。
+`traffic.diagnostics.commonWAN` 给出与差额完全相同区间内的 WAN 上下行和秒数。仅在分母非零且共同覆盖存在时计算差异率。PPPoE 对照的两列按各自共同覆盖计算，与三方对账的共同覆盖相互独立。会话或承载任一历史实体角色为 LAN 时提示 `pppoe_direction`，该线路双层共同覆盖为零，其他线路独立判断。显式绑定承载、接口重建、共用检测及历史兼容见[主契约](../CONTRACTS.md#r3-的-pppoe-对照和计量选择)。旧 relay 在多个 LAN 内只选最长匹配前缀，等长采用配置顺序，双向规则绑定同一接口。当前状态快照未给出的规则和计数按空列表及零处理。
 
 诊断页按接口返回的原始区间显示上下行差值，单位为字节及其十进制倍数。正值在零轴上方，负值在下方。无共同覆盖的区间断线，部分覆盖只展示实测字节和时长，不推算缺失部分。鼠标、触摸、方向键和 Home、End 均可点读。明细按时间倒序，每页 6 条。服务页按 TCP 和 UDP 分组，分别展示外网入站与内网回流的覆盖及流量。两页可相互跳转，不向路由传递服务地址。
 
