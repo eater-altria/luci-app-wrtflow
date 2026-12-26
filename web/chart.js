@@ -9,17 +9,22 @@ function extent(maximum) {
 }
 export function plotModel(series, metric, bits, lines) {
   const rate = metric === 'speed'
-  const values = series.map(([a, z, d, u, n]) => ({
-    a,
-    z,
-    n,
-    d: n ? d / (rate ? n : 1) : 0,
-    u: n ? u / (rate ? n : 1) : 0
-  }))
+  const values = series.map(([a, z, d, u, n]) => {
+    const covered = n > 0 && Number.isFinite(d) && Number.isFinite(u) ? n : 0
+    return {
+      a,
+      z,
+      n: covered,
+      d: covered ? d / (rate ? covered : 1) : 0,
+      u: covered ? u / (rate ? covered : 1) : 0
+    }
+  })
   const max = values.reduce((m, p) => Math.max(m, lines.down ? p.d : 0, lines.up ? p.u : 0), 0)
   const factor = rate && bits ? 8 : 1
-  const i = Math.min(6, Math.max(0, Math.floor(Math.log10(max * factor || 1) / 3)))
-  const scale = 1000 ** i / factor
+  const base = rate && bits ? 1000 : units[1] === 'KiB' ? 1024 : 1000
+  let i = 0
+  while (i < units.length - 1 && max * factor >= base ** (i + 1)) i++
+  const scale = base ** i / factor
   const peak = extent(max / scale)
   const unit = (rate && bits ? bitrateUnits : units)[i] + (rate ? '/s' : '')
   return { values, peak, unit, scale, rate, max }
@@ -101,6 +106,149 @@ const emptyMessage = (data) =>
           ? '外网接口未连接。可在网络接口中查看其他网卡。'
           : '此时段没有采样记录，请换一个时段。'
 
+// Both charts select complete sampling bins. A vertical touch still scrolls the page.
+function gestures(area, { points, index, focus, hide, pin, pinned, select, zoom, reset, activate }) {
+  const controller = new AbortController()
+  const listen = (node, type, fn) => node.addEventListener(type, fn, { signal: controller.signal })
+  let drag, timer, anchor, click
+  const svg = () => area.querySelector('svg') || area
+  const clearBand = () => svg().querySelector('.chart-band')?.remove()
+  function cancel() {
+    clearTimeout(timer)
+    drag = null
+    anchor = null
+    clearBand()
+  }
+  function band(a, b) {
+    const first = points()[Math.min(a, b)],
+      last = points()[Math.max(a, b)]
+    if (!first || !last) return
+    let rect = svg().querySelector('.chart-band')
+    if (!rect) {
+      rect = document.createElementNS('http://www.w3.org/2000/svg', 'rect')
+      rect.setAttribute('class', 'chart-band')
+      rect.setAttribute('height', '100%')
+      svg().append(rect)
+    }
+    rect.setAttribute('x', first.x)
+    rect.setAttribute('width', last.x - first.x)
+  }
+  function nearest(e) {
+    const x = e.clientX - area.getBoundingClientRect().left
+    const bins = points()
+    let i = 0
+    for (let j = 1; j < bins.length; j++) if (Math.abs(bins[j].x - x) < Math.abs(bins[i].x - x)) i = j
+    return i
+  }
+  listen(area, 'pointerdown', (e) => {
+    if (!points().length || e.button !== 0 || (!e.isPrimary && e.isTrusted)) return
+    clearTimeout(click)
+    cancel()
+    hide()
+    const i = nearest(e)
+    drag = {
+      id: e.pointerId,
+      x: e.clientX,
+      y: e.clientY,
+      i,
+      line: e.target.closest('g[data-index]')?.dataset.index
+    }
+    if (e.isTrusted) area.setPointerCapture(e.pointerId)
+    focus(i)
+    if (e.pointerType === 'touch')
+      timer = setTimeout(() => {
+        drag = null
+        pin()
+      }, 500)
+  })
+  listen(area, 'pointermove', (e) => {
+    if (!points().length || pinned() || anchor != null) return
+    if (drag && drag.id !== e.pointerId) return
+    const i = nearest(e)
+    if (drag) {
+      const dx = Math.abs(e.clientX - drag.x),
+        dy = Math.abs(e.clientY - drag.y)
+      if (Math.max(dx, dy) > 8) clearTimeout(timer)
+      if (dx > 10 && dx > dy) drag.selecting = true
+      if (drag.selecting) band(drag.i, i)
+    }
+    if (i !== index()) focus(i)
+  })
+  listen(area, 'pointerup', (e) => {
+    if (!drag || drag.id !== e.pointerId) return
+    const { i, selecting, line } = drag
+    cancel()
+    if (selecting && points().length) select(i, nearest(e))
+    else if (activate && line != null && e.pointerType !== 'touch') {
+      // Defer a curve click so double click can reset without changing route.
+      clearTimeout(click)
+      click = setTimeout(() => activate(+line), 350)
+    }
+  })
+  listen(area, 'dblclick', () => {
+    clearTimeout(click)
+    cancel()
+    reset()
+  })
+  listen(area, 'pointerleave', (e) => {
+    if (!drag && e.pointerType !== 'touch' && anchor == null && !pinned()) hide()
+  })
+  for (const event of ['pointercancel', 'blur'])
+    listen(area, event, () => {
+      cancel()
+      hide()
+    })
+  listen(area, 'focus', () => {
+    if (index() < 0) focus(points().length - 1)
+  })
+  listen(document, 'pointerdown', (e) => {
+    if (!area.contains(e.target)) {
+      clearTimeout(click)
+      cancel()
+      hide()
+    }
+  })
+  listen(area, 'keydown', (e) => {
+    if (!points().length || e.ctrlKey || e.metaKey || e.altKey) return
+    const k = index() < 0 ? points().length - 1 : index()
+    const idx = {
+      ArrowLeft: k - 1,
+      ArrowDown: k - 1,
+      ArrowRight: k + 1,
+      ArrowUp: k + 1,
+      Home: 0,
+      End: points().length - 1
+    }[e.key]
+    if (idx !== undefined) {
+      if (e.shiftKey) anchor ??= k
+      else cancel()
+      focus(idx)
+      if (pinned()) pin()
+      if (anchor != null) band(anchor, index())
+    } else if (e.key === 'Enter' && anchor != null) {
+      const start = anchor
+      cancel()
+      select(start, k)
+    } else if (['+', '=', '-', '0', 'Escape'].includes(e.key)) {
+      cancel()
+      if (e.key === 'Escape') hide()
+      else if (e.key === '0') reset()
+      else zoom(e.key === '-' ? 2 : 0.5)
+    } else return
+    e.preventDefault()
+  })
+  return {
+    cancel,
+    dispose() {
+      cancel()
+      clearTimeout(click)
+      controller.abort()
+    }
+  }
+}
+
+const instructions = '方向键查看，拖动或按住 Shift 配合方向键再按回车框选，双击或按 0 重置，长按锁定'
+
 export function chart() {
   let data,
     options,
@@ -109,19 +257,12 @@ export function chart() {
     w,
     mode
   let windowRange,
-    hold,
-    contact,
     pinnedAt,
     peakIndex = 0
   const area = $('plot-area'),
     cursor = $('cursor'),
     tip = $('tooltip')
-  function cancelHold() {
-    clearTimeout(hold)
-    contact = null
-  }
   function hide() {
-    cancelHold()
     pinnedAt = undefined
     current = -1
     cursor.hidden = tip.hidden = true
@@ -178,6 +319,7 @@ export function chart() {
       windowRange = null
       return draw()
     }
+    input.cancel()
     const empty = !data.covered || !series.length
     $('zoom-out').disabled = $('reset-zoom').disabled = !windowRange
     $('zoom-in').disabled = series.length < 3
@@ -211,6 +353,7 @@ export function chart() {
     let body =
       '<defs>' +
       ['download', 'upload']
+        .filter((_, i) => (i ? options.lines.up : options.lines.down))
         .map(
           (kind) =>
             '<linearGradient id="fill-' +
@@ -262,6 +405,7 @@ export function chart() {
           '</text>'
       lastLabel = label
     }
+    body += gaps(values, tx, values[0].a, values.at(-1).z, top, base)
     if (options.lines.down) body += seriesPath(points, 'd', base, 'download')
     if (options.lines.up) body += seriesPath(points, 'u', base, 'upload')
     for (const event of options.events || []) {
@@ -302,13 +446,15 @@ export function chart() {
     const maxDown = Math.max(...values.map((p) => p.d)),
       maxUp = Math.max(...values.map((p) => p.u))
     $('chart-summary').textContent =
-      '横轴为时间，纵轴为' +
+      instructions +
+      '。横轴为时间，纵轴为' +
       (mode.rate ? '平均速率' : '分时流量') +
       '。最高下载 ' +
       format(maxDown, mode.rate, options.bits) +
       '，最高上传 ' +
       format(maxUp, mode.rate, options.bits) +
       '。'
+    if (peakIndex < 0) $('chart-summary').textContent = '此区间无采样。' + instructions
     // Keep the selected time, not its shifting index in the live series.
     if (pinnedAt !== undefined) {
       current = points.findIndex((p) => p.a <= pinnedAt && pinnedAt < p.z)
@@ -320,13 +466,11 @@ export function chart() {
       area.removeAttribute('aria-valuetext')
     }
   }
-  function follow(e) {
-    if (!points.length) return
-    const x = e.clientX - area.getBoundingClientRect().left
-    let idx = 0
-    for (let i = 1; i < points.length; i++)
-      if (Math.abs(points[i].x - x) < Math.abs(points[idx].x - x)) idx = i
-    focus(idx)
+  function select(a, b) {
+    if (a === b || !points[a] || !points[b]) return
+    windowRange = [points[Math.min(a, b)].a, points[Math.max(a, b)].z]
+    hide()
+    draw()
   }
   function zoom(factor) {
     if (!points.length) return
@@ -341,65 +485,32 @@ export function chart() {
   }
   $('zoom-in').onclick = () => zoom(0.5)
   $('zoom-out').onclick = () => zoom(2)
-  $('reset-zoom').onclick = area.ondblclick = () => {
+  const reset = ($('reset-zoom').onclick = () => {
     windowRange = null
     hide()
     draw()
-  }
+  })
   $('peak').onclick = () => {
     if (peakIndex >= 0) {
       area.focus()
       focus(peakIndex)
     }
   }
-  area.addEventListener('pointerdown', (e) => {
-    hide()
-    follow(e)
-    if (e.pointerType === 'touch') {
-      contact = { x: e.clientX, y: e.clientY }
-      hold = setTimeout(() => {
-        contact = null
-        pinnedAt = points[current]?.a
-      }, 500)
-    }
-  })
-  area.addEventListener('pointerup', cancelHold)
-  area.addEventListener('pointermove', (e) => {
-    if (contact && Math.hypot(e.clientX - contact.x, e.clientY - contact.y) > 8) cancelHold()
-    if (pinnedAt === undefined) follow(e)
-  })
-  area.addEventListener('pointerleave', (e) => {
-    if (e.pointerType !== 'touch') hide()
-  })
-  area.addEventListener('pointercancel', hide)
-  area.addEventListener('blur', hide)
-  area.addEventListener('focus', () => {
-    if (current < 0) focus(points.length - 1)
-  })
-  area.addEventListener('keydown', (e) => {
-    if (!points.length) return
-    const k = current < 0 ? points.length - 1 : current
-    const idx = {
-      ArrowLeft: k - 1,
-      ArrowDown: k - 1,
-      ArrowRight: k + 1,
-      ArrowUp: k + 1,
-      Home: 0,
-      End: points.length - 1
-    }[e.key]
-    if (idx !== undefined) {
-      e.preventDefault()
-      focus(idx)
-      if (pinnedAt !== undefined) pinnedAt = points[current].a
-    }
-    if (e.key === 'Escape') hide()
-  })
-  document.addEventListener('pointerdown', (e) => {
-    if (!area.contains(e.target)) hide()
+  const input = gestures(area, {
+    points: () => points,
+    index: () => current,
+    focus,
+    hide,
+    pin: () => (pinnedAt = points[current]?.a),
+    pinned: () => pinnedAt != null,
+    select,
+    zoom,
+    reset
   })
   new ResizeObserver(draw).observe(area)
   return (next, opts) => {
     if (!next) {
+      input.cancel()
       hide()
       data = mode = options = windowRange = null
       points = []
@@ -428,99 +539,322 @@ function marker(x, top, base, event) {
   return `<path class="event-marker" stroke="var(--warning)" stroke-dasharray="3 3" d="M${pt(x, top)}V${base}"><title>${esc(event.message || event.kind)}</title></path>`
 }
 
-export function multiChart(root, { lines, events = [], bits = false, metric = 'speed', onSelect }) {
-  const box = document.createElement('div')
-  box.className = 'multi-chart'
-  root.replaceChildren(box)
-  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg')
-  const legend = document.createElement('div')
-  const readout = document.createElement('div')
-  box.append(svg, readout, legend)
-  svg.setAttribute('aria-label', '各对象双向合计趋势')
-  svg.setAttribute('role', 'img')
+// Empty intervals interrupt the line. Coalesce adjacent missing bins into a
+// single path per series instead of creating one DOM node per missing sample.
+function gaps(values, x, from, to, top, base, tone = 'var(--muted)') {
+  let path = '',
+    end = from
+  const add = (a, z) => {
+    if (z > a) path += 'M' + pt(x(a), top) + 'H' + round(x(z)) + 'V' + base + 'H' + round(x(a)) + 'Z'
+  }
+  for (const p of values) {
+    if (!p.n) continue
+    add(end, p.a)
+    end = p.z
+  }
+  add(end, to)
+  return path
+    ? `<path class="mc-gap" d="${path}" fill="${tone}" fill-opacity=".12" stroke="${tone}" stroke-dasharray="3 4" stroke-width=".8" pointer-events="none"><title>无采样</title></path>`
+    : ''
+}
+
+// Analytics replaces the chart on every report. Keep only interaction state,
+// never samples or display text, across redraws of the same container.
+const chartState = new WeakMap()
+export function multiChart(
+  root,
+  { lines, events = [], bits = false, metric = 'speed', onSelect, privacy = false, canExport }
+) {
   const rate = metric === 'speed'
-  let from = Infinity,
-    to = -Infinity,
-    max = null
+  const title = '双向合计' + (rate ? '速率' : '流量') + '趋势'
+  const state = chartState.get(root)
+  const pointsByStart = new Map()
   const series = lines.map(({ key, name, color, points }, i) => {
     const tone =
       typeof color === 'string' && /^(#[a-f0-9]{3,8}|var\(--[a-z0-9-]+\)|[a-z]+)$/i.test(color)
         ? color
         : `var(--slice-${i % 5})`
-    const button = document.createElement('button')
-    button.type = 'button'
-    button.textContent = name
-    button.style.setProperty('--tone', tone)
-    button.disabled = !onSelect
-    button.onclick = () => onSelect?.(key)
-    legend.append(button)
     const values = points.map(([a, z, d, u, n]) => {
-      from = Math.min(from, a)
-      to = Math.max(to, z)
-      const value = n > 0 && Number.isFinite(d) && Number.isFinite(u) ? (d + u) / (rate ? n : 1) : null
-      if (value != null) max = Math.max(max, value)
-      return { a, z, value }
+      pointsByStart.set(a, z)
+      const ok = n > 0 && Number.isFinite(d) && Number.isFinite(u)
+      return { a, z, n: ok ? n : 0, value: ok ? (d + u) / (rate ? n : 1) : null }
     })
-    return { key, name, tone, values }
+    return { key, name: privacy ? '对象 ' + (i + 1) : name, tone, values, i, visible: true }
   })
+  const timeline = []
+  for (const [a, z] of [...pointsByStart].sort(([a], [b]) => a - b)) {
+    const prior = timeline.at(-1)
+    if (prior && prior.z < a) timeline.push({ a: prior.z, z: a })
+    timeline.push({ a, z })
+  }
+  const start = timeline[0]?.a,
+    end = timeline.at(-1)?.z
+  const resume =
+    state &&
+    state.privacy === privacy &&
+    state.start <= start &&
+    state.end >= start &&
+    end >= state.end &&
+    end - start === state.end - state.start
+  if (resume) for (const line of series) line.visible = !state.hidden.has(line.key)
+  if (series.length && !series.some((l) => l.visible)) series[0].visible = true
+  let windowRange = resume ? state.windowRange : null,
+    pinnedAt = resume ? state.pinnedAt : null
+  let current = -1,
+    bins = [],
+    peak,
+    active = [],
+    currentEvents = [],
+    width
+  const wrap = document.createElement('div')
+  wrap.className = 'mc-wrap'
+  wrap.innerHTML = `<div class="multi-chart">
+ <div class="mc-area" tabindex="0" role="slider" aria-valuemin="0" aria-valuemax="0" aria-valuenow="0" aria-label="${title}，${instructions}"><svg aria-hidden="true"></svg></div>
+ <p class="mc-readout"></p><div class="mc-legend"></div></div>
+ <div class="mc-tools"><button type="button" data-chart="peak"></button>
+ <button type="button" data-chart="zoom">放大</button><button type="button" data-chart="out">缩小</button>
+ <button type="button" data-chart="reset">重置</button><button type="button" data-chart="svg">导出 SVG</button></div>`
+  root.replaceChildren(wrap)
+  const area = wrap.querySelector('.mc-area'),
+    svg = area.querySelector('svg')
+  const legend = wrap.querySelector('.mc-legend'),
+    readout = wrap.querySelector('.mc-readout')
+  const controls = Object.fromEntries(
+    [...wrap.querySelectorAll('[data-chart]')].map((b) => [b.dataset.chart, b])
+  )
+  const amount = (n) => format(n, rate, bits)
+  const time = (t) => stamp(t, bins.at(-1)?.z - bins[0]?.a > 86400 ? 'full' : 'hms')
+  // Mirror the host's pending/invalid report gate, including callers using the original API.
+  const reportButton = root.closest('.an-results')?.querySelector('[data-export="json"]')
+  const allowed = () =>
+    !privacy &&
+    (!reportButton || (!reportButton.hidden && !reportButton.disabled)) &&
+    (!canExport || canExport())
+  function syncExport() {
+    controls.svg.hidden = privacy || !!reportButton?.hidden
+    controls.svg.disabled = !peak || !allowed()
+  }
+  const access = new MutationObserver(syncExport)
+  if (reportButton)
+    access.observe(reportButton, { attributes: true, attributeFilter: ['disabled', 'hidden'] })
+  for (const line of series) {
+    const row = document.createElement('div')
+    row.className = 'mc-series'
+    const label = document.createElement('label')
+    const toggle = document.createElement('input')
+    toggle.type = 'checkbox'
+    toggle.checked = line.visible
+    toggle.setAttribute('aria-label', '显示曲线 ' + line.name)
+    label.style.setProperty('--tone', line.tone)
+    label.append(toggle, document.createElement('i'), document.createTextNode(line.name))
+    row.append(label)
+    line.toggle = toggle
+    toggle.onchange = () => {
+      line.visible = toggle.checked
+      draw()
+    }
+    if (onSelect && !String(line.key).startsWith('g:')) {
+      const detail = document.createElement('button')
+      detail.type = 'button'
+      detail.textContent = '详情'
+      detail.setAttribute('aria-label', line.name + ' 详情')
+      detail.onclick = () => onSelect(line.key)
+      row.append(detail)
+    }
+    legend.append(row)
+  }
+  function hide() {
+    current = -1
+    pinnedAt = null
+    area.removeAttribute('aria-valuetext')
+    area.setAttribute('aria-valuenow', Math.max(0, bins.length - 1))
+    svg.querySelector('.mc-guide')?.remove()
+    readout.textContent = peak ? '拖动框选，双击重置，长按锁定。虚线区域为无采样区间。' : '暂无记录'
+  }
+  function focus(i) {
+    if (!bins.length) return
+    current = Math.max(0, Math.min(bins.length - 1, i))
+    const { a, z, x } = bins[current]
+    const labels = [time(a) + ' – ' + time(z)]
+    for (const line of active) {
+      const p = line.visibleValues.find((p) => p.a <= a && p.z > a)
+      labels.push(line.name + ' ' + (p?.value == null ? '无采样' : amount(p.value)))
+    }
+    for (const event of currentEvents)
+      if (event.at >= a && event.at < z) labels.push(event.message || event.kind)
+    readout.textContent = labels.join(' · ')
+    area.setAttribute('aria-valuenow', current)
+    area.setAttribute('aria-valuetext', readout.textContent)
+    let guide = svg.querySelector('.mc-guide')
+    if (!guide) {
+      guide = document.createElementNS(svg.namespaceURI, 'path')
+      guide.setAttribute('class', 'mc-guide')
+      guide.setAttribute('stroke', 'var(--ink)')
+      guide.setAttribute('pointer-events', 'none')
+      svg.append(guide)
+    }
+    guide.setAttribute('d', 'M' + x + ' 28V190')
+  }
   function draw() {
-    const width = box.clientWidth
+    width = area.clientWidth
     if (!width) return
+    input.cancel()
+    active = series.filter((l) => l.visible)
+    for (const l of series) l.toggle.disabled = l.visible && active.length === 1
+    bins = windowRange ? timeline.filter((b) => b.a < windowRange[1] && b.z > windowRange[0]) : timeline
+    if (!bins.length && windowRange) {
+      windowRange = null
+      return draw()
+    }
+    const from = bins[0]?.a,
+      to = bins.at(-1)?.z
+    const x = (t) => 8 + ((width - 16) * (t - from)) / (to - from)
+    for (const b of bins) b.x = round(x((b.a + b.z) / 2))
+    peak = null
+    for (const l of active) {
+      l.visibleValues = l.values.filter((p) => p.a < to && p.z > from)
+      l.peak = null
+      for (const p of l.visibleValues) if (p.n && (!l.peak || p.value > l.peak.value)) l.peak = p
+      if (l.peak && (!peak || l.peak.value > peak.value)) peak = l.peak
+    }
+    controls.zoom.disabled = bins.length < 3
+    controls.out.disabled = controls.reset.disabled = !windowRange
+    controls.peak.disabled = !peak
+    controls.peak.textContent = peak ? '区间峰值 ' + amount(peak.value) : '无采样'
+    syncExport()
+    area.setAttribute('aria-valuemax', Math.max(0, bins.length - 1))
+    area.tabIndex = bins.length ? 0 : -1
     svg.setAttribute('viewBox', `0 0 ${width} 220`)
-    if (!(to > from) || max === null) {
-      readout.textContent = '暂无记录'
+    currentEvents = privacy ? [] : (events || []).filter((e) => e.at >= from && e.at < to)
+    if (!peak) {
+      svg.replaceChildren()
+      hide()
       return
     }
-    const x = (t) => 8 + ((width - 16) * (t - from)) / (to - from)
-    const y = (v) => 190 - (154 * v) / (max || 1)
-    const time = (t) => stamp(t, to - from > 86400 ? 'full' : 'hms')
-    let body = `<text x="8" y="16">${format(max, rate, bits)}</text><path stroke="var(--line)" d="M8 190H${width - 8}"/><text x="8" y="212">${time(from)}</text><text x="${width - 8}" y="212" text-anchor="end">${time(to)}</text>`
-    for (const e of events || []) if (e.at >= from && e.at < to) body += marker(x(e.at), 28, 190, e)
-    series.forEach(({ tone, values, name }, i) => {
+    const y = (v) => round(190 - (154 * v) / (peak.value || 1))
+    let body = `<text x="8" y="16">${amount(peak.value)}</text><path stroke="var(--line)" d="M8 190H${width - 8}"/><text x="8" y="212">${time(from)}</text><text x="${width - 8}" y="212" text-anchor="end">${time(to)}</text>`
+    for (const event of currentEvents) body += marker(x(event.at), 28, 190, event)
+    for (const l of active) {
       let path = '',
-        end,
-        connected = false
-      for (const { a, z, value } of values) {
-        if (value == null) {
-          connected = false
+        last
+      for (const p of l.visibleValues) {
+        if (!p.n) {
+          last = null
           continue
         }
-        const pos = pt(x((a + z) / 2), y(value))
-        path += (connected && end === a ? 'L' : 'M') + pos + 'h0'
-        connected = true
-        end = z
+        path += (last === p.a ? 'L' : 'M') + pt(x((p.a + p.z) / 2), y(p.value)) + 'h0'
+        last = p.z
       }
-      body += `<g data-index="${i}"><title>${esc(name)}</title><path d="${path}" fill="none" stroke="${tone}" stroke-width="3" stroke-linecap="round"/><path d="${path}" fill="none" stroke="transparent" stroke-width="14" stroke-linecap="round"/></g>`
-    })
-    svg.innerHTML = body
-    svg.onclick = (e) => {
-      const group = e.target.closest('g[data-index]')
-      if (group) onSelect?.(series[group.dataset.index].key)
+      body += gaps(l.visibleValues, x, from, to, 28, 190, l.tone)
+      if (!l.peak) continue
+      const p = l.peak
+      body += `<g data-index="${l.i}"><title>${esc(l.name)}</title>
+     <path d="${path}" fill="none" stroke="${l.tone}" stroke-width="3" stroke-linecap="round"/>
+     <path d="${path}" fill="none" stroke="transparent" stroke-width="14" stroke-linecap="round"/>
+     <circle class="mc-peak" cx="${round(x((p.a + p.z) / 2))}" cy="${y(p.value)}" r="4" fill="var(--bg-cell)" stroke="${l.tone}" stroke-width="2"><title>${esc(l.name)} · 区间峰值 ${amount(p.value)} · ${time(p.a)}</title></circle></g>`
     }
-    svg.onpointermove = svg.onpointerdown = (e) => {
-      const t = from + ((e.clientX - svg.getBoundingClientRect().left - 8) / (width - 16)) * (to - from)
-      const labels = series.map(({ name, values }) => {
-        const p = values.find((p) => p.a <= t && t < p.z)
-        return name + ' ' + (p?.value == null ? '—' : format(p.value, rate, bits))
-      })
-      for (const event of events || [])
-        if (Math.abs(x(t) - x(event.at)) < 8) labels.push(event.message || event.kind)
-      readout.textContent = [time(t), ...labels].join(' · ')
+    svg.innerHTML = body
+    if (pinnedAt != null) current = bins.findIndex((b) => b.a <= pinnedAt && b.z > pinnedAt)
+    if (current >= 0) focus(current)
+    else hide()
+  }
+  function setRange(range) {
+    windowRange = range
+    hide()
+    draw()
+  }
+  function select(a, b) {
+    if (a !== b) setRange([bins[Math.min(a, b)].a, bins[Math.max(a, b)].z])
+  }
+  function zoom(factor) {
+    if (!bins.length) return
+    const count = Math.max(2, Math.ceil(bins.length * factor))
+    const center = timeline.indexOf(bins[current < 0 ? Math.floor(bins.length / 2) : current])
+    const first = Math.max(0, Math.min(timeline.length - count, center - Math.floor(count / 2)))
+    setRange(count >= timeline.length ? null : [timeline[first].a, timeline[first + count - 1].z])
+  }
+  const reset = () => setRange(null)
+  const input = gestures(area, {
+    points: () => bins,
+    index: () => current,
+    focus,
+    hide,
+    pin: () => (pinnedAt = bins[current]?.a),
+    pinned: () => pinnedAt != null,
+    select,
+    zoom,
+    reset,
+    activate: (i) => onSelect?.(series[i].key)
+  })
+  controls.zoom.onclick = () => zoom(0.5)
+  controls.out.onclick = () => zoom(2)
+  controls.reset.onclick = reset
+  controls.peak.onclick = () => {
+    if (!peak) return
+    area.focus()
+    focus(bins.findIndex((b) => b.a === peak.a))
+  }
+  controls.svg.onclick = () => {
+    if (!wrap.isConnected || !root.contains(wrap) || !allowed() || !peak) return
+    const content = serialize(
+      svg,
+      title,
+      active.map((l) => [l.name, getComputedStyle(l.toggle.parentNode.querySelector('i')).backgroundColor])
+    )
+    const link = document.createElement('a')
+    const url = URL.createObjectURL(new Blob([content], { type: 'image/svg+xml' }))
+    link.download = 'traffic.svg'
+    link.href = url
+    link.click()
+    setTimeout(() => URL.revokeObjectURL(url), 1000)
+  }
+  const observer = new ResizeObserver(() => {
+    if (width !== area.clientWidth) draw()
+  })
+  observer.observe(area)
+  draw()
+  if (resume && state.focus) {
+    const { key, action, at } = state.focus
+    const row = series.find((l) => l.key === key)?.toggle.closest('.mc-series')
+    const target = key != null ? row?.querySelector(action) : action ? controls[action] : area
+    target?.focus({ preventScroll: true })
+    if (target === area && at != null) {
+      const i = bins.findIndex((b) => b.a <= at && at < b.z)
+      if (i >= 0) focus(i)
     }
   }
-  const observer = new ResizeObserver(draw)
-  observer.observe(box)
-  draw()
   return () => {
+    const el = document.activeElement
+    const line = series.find((l) => l.toggle.closest('.mc-series').contains(el))
+    const focused = wrap.contains(el)
+    chartState.set(root, {
+      start,
+      end,
+      privacy,
+      windowRange,
+      pinnedAt,
+      hidden: new Set(series.filter((l) => !l.visible).map((l) => l.key)),
+      focus: focused
+        ? { key: line?.key, action: line ? el.localName : el.dataset.chart, at: bins[current]?.a }
+        : null
+    })
+    access.disconnect()
     observer.disconnect()
-    box.remove()
+    input.dispose()
+    wrap.remove()
   }
 }
-
 // Inline presentation properties so the file can be opened outside the dashboard.
 export function exportPlot() {
   const svg = $('plot-area').querySelector('svg')
   if (!svg) return null
+  const labels = [...document.querySelectorAll('.legend [aria-pressed=true]')].map((b) => [
+    b.textContent.trim(),
+    getComputedStyle(b.querySelector('.key') || b).borderTopColor
+  ])
+  return serialize(svg, '流量趋势 · ' + $('unit').textContent, labels)
+}
+function serialize(svg, title, labels) {
   const copy = svg.cloneNode(true)
   const elements = svg.querySelectorAll('*')
   copy.querySelectorAll('*').forEach((el, i) => {
@@ -528,6 +862,8 @@ export function exportPlot() {
     for (const key of [
       'fill',
       'stroke',
+      'fill-opacity',
+      'stroke-opacity',
       'stroke-width',
       'stroke-dasharray',
       'stroke-linecap',
@@ -539,24 +875,43 @@ export function exportPlot() {
       el.style.setProperty(key, style.getPropertyValue(key))
     }
   })
+  copy.querySelectorAll('.mc-guide,.chart-band').forEach((node) => node.remove())
   const width = svg.clientWidth,
     height = svg.clientHeight
-  copy.setAttribute('height', height + 30)
-  copy.setAttribute('viewBox', `0 -30 ${width} ${height + 30}`)
+  const fullWidth = Math.max(320, width, ...labels.map(([name]) => 48 + Array.from(name).length * 14))
+  const extra = 40 + 20 * labels.length
+  const description = document.createElementNS(svg.namespaceURI, 'title')
+  description.textContent = title
+  copy.prepend(description)
+  copy.removeAttribute('aria-hidden')
+  copy.setAttribute('width', fullWidth)
+  copy.setAttribute('height', height + extra)
+  copy.setAttribute('viewBox', `0 ${-extra} ${fullWidth} ${height + extra}`)
   const bg = document.createElementNS(svg.namespaceURI, 'rect')
-  bg.setAttribute('width', width)
-  bg.setAttribute('height', height + 30)
-  bg.setAttribute('y', -30)
+  bg.setAttribute('width', fullWidth)
+  bg.setAttribute('height', height + extra)
+  bg.setAttribute('y', -extra)
   bg.setAttribute('fill', getComputedStyle(document.documentElement).getPropertyValue('--bg-cell'))
   copy.prepend(bg)
-  const caption = document.createElementNS(svg.namespaceURI, 'text')
-  caption.setAttribute('y', -10)
-  caption.setAttribute('fill', getComputedStyle(document.body).color)
-  caption.setAttribute('font-size', 12)
-  caption.textContent =
-    $('unit').textContent +
-    ' · ' +
-    Array.from(document.querySelectorAll('.legend [aria-pressed=true]'), (b) => b.textContent).join(' / ')
-  copy.append(caption)
+  const caption = (text, x, y) => {
+    const node = document.createElementNS(svg.namespaceURI, 'text')
+    node.setAttribute('x', x)
+    node.setAttribute('y', y)
+    node.setAttribute('fill', getComputedStyle(document.body).color)
+    node.setAttribute('font-size', 13)
+    node.textContent = text
+    copy.append(node)
+  }
+  caption(title, 10, 22 - extra)
+  labels.forEach(([name, color], i) => {
+    const y = 42 - extra + i * 20
+    const mark = document.createElementNS(svg.namespaceURI, 'circle')
+    mark.setAttribute('cx', 16)
+    mark.setAttribute('cy', y - 4)
+    mark.setAttribute('r', 5)
+    mark.setAttribute('fill', color)
+    copy.append(mark)
+    caption(name, 30, y)
+  })
   return new XMLSerializer().serializeToString(copy)
 }

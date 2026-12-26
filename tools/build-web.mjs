@@ -77,7 +77,7 @@ const js = (
   })
 ).outputFiles[0].text.trim()
 const css = (
-  await transform([await read('web/style.css'), ...styles].join('\n'), {
+  await transform([await read('web/style.css'), ...styles, await read('web/chart-interactions.css')].join('\n'), {
     loader: 'css',
     minify: true,
     target: ['safari16', 'chrome105', 'firefox110']

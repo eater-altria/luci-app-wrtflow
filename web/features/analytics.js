@@ -562,6 +562,9 @@ export function mount(root, ctx) {
     cleanup = multiChart(area, {
       lines,
       events: ctx.privacy ? [] : report.events,
+      privacy: ctx.privacy,
+      canExport: () =>
+        !pending && !disposed && !ctx.signal.aborted && !ctx.privacy && currentHistory(),
       bits: ctx.bits,
       metric: el('.an-mode').value,
       onSelect: select
