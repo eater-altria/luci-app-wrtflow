@@ -18,29 +18,102 @@ import (
 
 var intTopic = regexp.MustCompile("^[a-zA-Z0-9_-]{1,32}/(binary_sensor|sensor)/[a-f0-9]{24}$")
 
+type intManifest struct {
+	Topics  []string `json:"topics"`
+	Pending int      `json:"pending"`
+	Partial bool     `json:"partial,omitempty"`
+}
+type intSnapshot struct {
+	intManifest
+	Version  int                    `json:"version"`
+	Scope    string                 `json:"scope"`
+	Revision uint64                 `json:"revision"`
+	Archived map[string]intManifest `json:"archived,omitempty"`
+}
+
+var intScopePattern = regexp.MustCompile("^[0-9a-f]{64}$")
+
+func intScope(c intBroker) string {
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(strings.TrimSuffix(c.URL, "/")+"\x00"+c.ID)))
+}
+func (m intManifest) valid() bool {
+	if len(m.Topics) > 320 || m.Pending < 0 || m.Pending > len(m.Topics) {
+		return false
+	}
+	for i, k := range m.Topics {
+		if slices.Contains(m.Topics[:i], k) || !intTopic.MatchString(k) {
+			return false
+		}
+	}
+	return true
+}
+func (s *intService) stateLocked() intSnapshot {
+	return intSnapshot{intManifest: intManifest{s.topics, s.pending, s.partial}, Version: 1, Scope: s.scope, Revision: s.revision, Archived: s.archived}
+}
 func (s *intService) snapshot() any {
 	s.Lock()
 	defer s.Unlock()
-	return map[string]any{"pending": s.pending, "topics": slices.Clone(s.topics)}
+	v := s.stateLocked()
+	v.Topics = slices.Clone(v.Topics)
+	v.Archived = map[string]intManifest{}
+	for k, m := range s.archived {
+		m.Topics = slices.Clone(m.Topics)
+		v.Archived[k] = m
+	}
+	return v
+}
+func (s *intService) setLocked(v intSnapshot) {
+	s.topics, s.pending, s.partial = v.Topics, v.Pending, v.Partial
+	s.scope, s.revision, s.archived = v.Scope, v.Revision, v.Archived
 }
 func (s *intService) restore(b json.RawMessage) error {
-	var v struct {
-		Pending int      `json:"pending"`
-		Topics  []string `json:"topics"`
-	}
-	if decodeArgs(b, &v) != nil || len(v.Topics) > 320 || v.Pending < 0 || v.Pending > len(v.Topics) {
+	var v intSnapshot
+	if len(b) > 1<<20 || decodeArgs(b, &v) != nil || !v.intManifest.valid() || v.Version < 0 || v.Version > 1 || len(v.Archived) > 16 || v.Scope != "" && !intScopePattern.MatchString(v.Scope) {
 		return errInvalid
 	}
-	for i, k := range v.Topics {
-		if slices.Contains(v.Topics[:i], k) || !intTopic.MatchString(k) {
+	for k, m := range v.Archived {
+		if !intScopePattern.MatchString(k) || k == v.Scope || !m.valid() {
 			return errInvalid
 		}
 	}
+	if v.Scope == "" && len(v.Topics) > 0 {
+		v.Partial = true
+	}
 	s.Lock()
-	s.pending = v.Pending
-	s.topics = v.Topics
+	s.setLocked(v)
 	s.Unlock()
 	return nil
+}
+
+// Only the MQTT worker changes manifests. The platform invokes Snapshot
+// synchronously during Checkpoint, so no module lock may span this call.
+func (s *intService) commitManifest(before intSnapshot, scope string, next intManifest) bool {
+	if before.Scope == scope && before.Pending == next.Pending && before.Partial == next.Partial && slices.Equal(before.Topics, next.Topics) {
+		return true
+	}
+	archived := map[string]intManifest{}
+	for k, m := range before.Archived {
+		if k != scope {
+			archived[k] = m
+		}
+	}
+	if before.Scope != "" && before.Scope != scope && len(before.Topics) > 0 {
+		if len(archived) >= 16 {
+			return false
+		}
+		archived[before.Scope] = before.intManifest
+	}
+	s.Lock()
+	s.setLocked(intSnapshot{next, 1, scope, before.Revision + 1, archived})
+	save := s.checkpoint
+	s.Unlock()
+	if save != nil && save() != nil {
+		s.Lock()
+		s.setLocked(before)
+		s.Unlock()
+		return false
+	}
+	return true
 }
 
 type intSession struct {
@@ -207,9 +280,16 @@ func (s *intService) batch(m *intSession, c intBroker, points []intPoint, first 
 	prefix := "wrtflow/" + c.ID + "/"
 	base := prefix + "availability"
 	s.Lock()
-	old := slices.Clone(s.topics)
-	hadDiscovery := s.pending > 0
+	before := s.stateLocked()
 	s.Unlock()
+	scope := intScope(c)
+	current := before.intManifest
+	if before.Scope != "" && before.Scope != scope {
+		current = before.Archived[scope]
+	}
+	old := slices.Clone(current.Topics)
+	hadDiscovery := current.Pending > 0
+	partial := current.Partial || c.Cleanup && len(old) == 0 && (before.Scope != scope || before.Revision == 0)
 	next := make([]string, 0, len(points))
 	for _, p := range points {
 		next = append(next, intTopicKey(c.ID, p))
@@ -229,9 +309,7 @@ func (s *intService) batch(m *intSession, c intBroker, points []intPoint, first 
 	}
 	for _, k := range old {
 		if !strings.HasPrefix(k, c.ID+"/") {
-			if c.Cleanup {
-				return false
-			}
+			partial = true
 			continue
 		}
 		config, state := intPaths(k)
@@ -247,22 +325,18 @@ func (s *intService) batch(m *intSession, c intBroker, points []intPoint, first 
 	if !m.send(remove, deadline) {
 		return false
 	}
+	manifest := intManifest{Topics: next, Partial: partial}
+	if c.Discovery {
+		manifest.Pending = len(next)
+	}
+	// All removals have been acknowledged. Persist the full set of possible
+	// new retained topics before publishing even one of them.
+	if !s.commitManifest(before, scope, manifest) {
+		return false
+	}
 	if c.Cleanup {
-		s.Lock()
-		s.topics = nil
-		s.pending = 0
-		s.Unlock()
 		return true
 	}
-	// Remember the entire potential publication set before the first write,
-	// so a lost PUBACK cannot leave an untracked retained topic.
-	s.Lock()
-	s.topics = next
-	s.pending = 0
-	if c.Discovery {
-		s.pending = len(next)
-	}
-	s.Unlock()
 	metrics := make([]map[string]any, 0, len(points))
 	for i, k := range next {
 		config, state := intPaths(k)
@@ -303,6 +377,9 @@ func (s *intService) batch(m *intSession, c intBroker, points []intPoint, first 
 	return true
 }
 func (s *intService) publish(ctx context.Context, r *Runtime, c intConfig) {
+	s.Lock()
+	s.checkpoint = func() error { return r.Checkpoint("integrations") }
+	s.Unlock()
 	var m *intSession
 	var stop func() bool
 	confirmed := map[string]bool{}

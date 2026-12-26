@@ -129,17 +129,22 @@ type intAttempt struct {
 }
 type intService struct {
 	sync.Mutex
-	cfg     intConfig
-	wake    chan struct{}
-	stop    context.CancelFunc
-	outputs map[string]*intOutput
-	cleaned bool
-	dropped uint64
-	status  map[string]intAttempt
-	local   *bool
-	view    *intView
-	topics  []string
-	pending int
+	cfg        intConfig
+	wake       chan struct{}
+	stop       context.CancelFunc
+	outputs    map[string]*intOutput
+	cleaned    bool
+	partial    bool
+	scope      string
+	revision   uint64
+	archived   map[string]intManifest
+	checkpoint func() error
+	dropped    uint64
+	status     map[string]intAttempt
+	local      *bool
+	view       *intView
+	topics     []string
+	pending    int
 }
 
 func init() {
@@ -149,6 +154,10 @@ func init() {
 			s.Lock()
 			defer s.Unlock()
 			next := v.(intConfig)
+			var boundary uint64
+			if events := r.Events(); len(events) > 0 {
+				boundary = events[len(events)-1].ID
+			}
 			for name, out := range s.outputs {
 				h := next.Webhook
 				if name == "influxEvents" {
@@ -163,6 +172,7 @@ func init() {
 						out.cancel()
 					}
 					out.endpoint = h
+					out.boundary = boundary
 					delete(s.status, name)
 				}
 			}
@@ -202,7 +212,7 @@ func init() {
 				if !out.endpoint.Enabled {
 					continue
 				}
-				if len(out.queue) >= 32 {
+				if e.ID != 0 && e.ID <= out.boundary || len(out.queue) >= 32 {
 					s.dropped++
 					out.dropped++
 					continue
@@ -229,7 +239,7 @@ func init() {
 				for k, o := range s.outputs {
 					outputs[k] = map[string]any{"queued": len(o.queue), "failed": o.failed, "dropped": o.dropped}
 				}
-				return map[string]any{"outputs": outputs, "cleaned": s.cleaned, "localRunning": s.local, "status": st, "nikki": s.view, "dropped": s.dropped, "pending": s.pending}, nil
+				return map[string]any{"outputs": outputs, "cleaned": s.cleaned, "cleanupPartial": s.partial, "localRunning": s.local, "status": st, "nikki": s.view, "dropped": s.dropped, "pending": s.pending}, nil
 			}
 			s.Unlock()
 			if op != "metrics" {
@@ -312,29 +322,31 @@ func intPointList(r *Runtime, c intConfig, includeMissing bool) []intPoint {
 	if has("traffic") {
 		valid := sample.Valid && sample.Seconds > 0 && !math.IsInf(sample.Seconds, 0)
 		owners := map[string]string{}
+		vals := map[string]Bytes{}
 		for _, k := range c.Entities {
-			if sample.Clients || !strings.HasPrefix(k, "d:") {
-				owners[k] = k
-			}
+			owners[k] = k
 		}
-		if sample.Clients {
-			for _, d := range r.Devices() {
-				if !slices.Contains(c.Entities, d.Key) {
+		// The selected identity is independent of the availability of a sample.
+		for _, d := range r.Devices() {
+			if sample.Clients && strings.HasPrefix(d.Key, "d:") && slices.Contains(c.Entities, d.Key) {
+				vals[d.Key] = Bytes{}
+			}
+			for _, member := range d.Members {
+				if member == d.Key || !strings.HasPrefix(member, "d:") || !intKey.MatchString(member) {
 					continue
 				}
-				for _, member := range d.Members {
-					// A self-reference must never undo a merge assigned by another row.
-					if member != d.Key && strings.HasPrefix(member, "d:") && intKey.MatchString(member) {
-						owners[member] = d.Key
-					}
+				if sample.Clients && slices.Contains(c.Entities, member) {
+					vals[member] = Bytes{}
+				}
+				if slices.Contains(c.Entities, d.Key) {
+					owners[member] = d.Key
 				}
 			}
 		}
-		vals := map[string]Bytes{}
 		seen := map[string]bool{}
 		for _, v := range sample.Values {
 			k, ok := owners[v.Key]
-			if !ok || seen[v.Key] {
+			if !ok || seen[v.Key] || !sample.Clients && strings.HasPrefix(v.Key, "d:") {
 				continue
 			}
 			seen[v.Key] = true
@@ -345,6 +357,9 @@ func intPointList(r *Runtime, c intConfig, includeMissing bool) []intPoint {
 		for _, d := range []string{"download", "upload"} {
 			for _, rate := range []bool{false, true} {
 				for _, k := range c.Entities {
+					if owners[k] != k {
+						continue
+					}
 					b, ok := vals[k]
 					if !ok || !valid {
 						if includeMissing {
