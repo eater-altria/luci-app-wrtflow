@@ -39,7 +39,7 @@ def build(tmp):
     print('Offline source snapshot SHA256', digest.hexdigest(), flush=True)
     env = dict(os.environ, CGO_ENABLED='0', GOOS='linux', GOARCH='arm64',
                GOMAXPROCS='2', GOPROXY='off', GOSUMDB='off', GOTOOLCHAIN='local',
-               GOWORK='off', GOFLAGS='', GOENV='off', GOCACHE=str(ROOT / '.work/j19-gocache'))
+               GOWORK='off', GOFLAGS='', GOENV='off', GOCACHE=str(ROOT / '.work/j21-gocache'))
     with tarfile.open(tmp / 'inputs.tar', 'w', format=tarfile.USTAR_FORMAT) as disk:
         for name, target in [('wrtflow', './daemon'), ('probe-test', './tests/router-quality.go')]:
             subprocess.run(['go', 'build', '-mod=readonly', '-buildvcs=false', '-trimpath',
@@ -68,7 +68,7 @@ def run(tmp, args):
                '-cpu', 'host' if fast else 'cortex-a72', '-smp', '2', '-m', '256',
                '-nodefaults', '-nic', 'none', '-display', 'none', '-monitor', 'none',
                '-serial', 'stdio', '-no-reboot', '-kernel', str(args.vm_dir / (prefix + 'kernel.bin')),
-               '-append', 'console=ttyAMA0 root=/dev/vda rootwait rw wrtflow_j19=isolated',
+               '-append', 'console=ttyAMA0 root=/dev/vda rootwait rw wrtflow_j21=isolated',
                '-drive', 'if=virtio,format=raw,file=root.img',
                '-drive', 'if=virtio,format=raw,readonly=on,file=inputs.tar']
     guest.qemu = subprocess.Popen(command, cwd=tmp, stdin=subprocess.PIPE,
@@ -91,7 +91,7 @@ def run(tmp, args):
         result = guest.shell('/tmp/probe-test' + (' --speed' if args.speed else '') +
                              ' || { tail /tmp/daemon.log; exit 1; }', timeout=150)
         print(result, flush=True)
-        if 'J19 PASS' not in result:
+        if 'J21 PASS' not in result.splitlines():
             raise RuntimeError('Guest checks failed')
         guest.shell('kill -TERM $(cat /tmp/daemon.pid)')
     finally:
