@@ -114,7 +114,7 @@ ImmortalWrt 25.12.2，ARM64，内核 6.12.103，256 MiB 隔离客机。运行真
 
 ## 复现与原始数据
 
-按[验收矩阵](TEST_MATRIX.md)准备依赖，运行 `sh tools/verify.sh bench`。见[后端指标定义](contracts/scale.md)与[浏览器计时](contracts/browser-benchmark.md)。标准结果为[后端 JSONL](reports/2.0.0-r3/scale.jsonl)及[显式 52 MiB 的浏览器分组摘要](reports/2.0.0-r3/browser-standard52-summary.json)。基准入口默认不会为浏览器预览进程设置软目标。完成 `bench` 后执行 `GOMAXPROCS=2 GOMEMLIMIT=52MiB BENCH_ROUNDS=12 node tools/browser-benchmark.mjs` 复现实测表中的 Standard 浏览器组。额外保留[未显式设置软目标的初测](reports/2.0.0-r3/browser-summary.json)，该组另有 240 次导航和 1,920 次重绘，未纳入对照表。[固件及验证摘要](reports/2.0.0-r3/verification.json)包含程序指纹及拨号窗口。
+按[验收矩阵](TEST_MATRIX.md)准备依赖，运行 `sh tools/verify.sh bench`。见[后端指标定义](contracts/scale.md)与[浏览器计时](contracts/browser-benchmark.md)。标准结果为[后端 JSONL](reports/2.0.0-r3/scale.jsonl)及[显式 52 MiB 的浏览器分组摘要](reports/2.0.0-r3/browser-standard52-summary.json)。基准入口默认不会为浏览器预览进程设置软目标。完成 `bench` 后执行 `GOMAXPROCS=2 GOMEMLIMIT=52MiB BENCH_ROUNDS=12 node tools/browser-benchmark.mjs` 复现实测表中的 Standard 浏览器组。额外保留[未显式设置软目标的初测](reports/2.0.0-r3/browser-summary.json)，该组另有 240 次导航和 1,920 次重绘，未纳入对照表。三份摘要中 `environment.GOMEMLIMIT` 按实际启动命令补录，`memoryLimitSource` 为 `invocation`，初测的 `null` 表示未显式设置。该字段没有从 Go 进程内部采集。[固件及验证摘要](reports/2.0.0-r3/verification.json)包含程序指纹及拨号窗口。
 
 Advanced 是独立的对照实验。使用相同源码的临时副本，只调整测试夹具使用的档位、历史预算和软内存目标。采样实现、网页、测试断言保持不变。结果见[后端对照](reports/2.0.0-r3/scale-advanced.jsonl)及[浏览器对照](reports/2.0.0-r3/browser-advanced-summary.json)。在干净仓库根目录、准备好 npm 离线缓存后可执行以下命令。
 

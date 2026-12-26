@@ -9,7 +9,9 @@
     "gomaxprocs": "2",
     "playwright": "1.66.1",
     "htmlSha256": "8114efb956417b7633d458706469c17018fd3c2e2af31c015a0dc8c4ae2c3f55",
-    "chrome": "159.0.8154.113"
+    "chrome": "159.0.8154.113",
+    "GOMEMLIMIT": null,
+    "memoryLimitSource": "invocation"
   },
   "settings": {
     "rounds": 12,
