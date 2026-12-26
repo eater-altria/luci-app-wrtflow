@@ -2,29 +2,18 @@
 # Use an isolated checkout. No SSH, firmware download or external service.
 set -eu
 cd "$(dirname "$0")/.."
-export GOTOOLCHAIN=local GOPROXY=off GOWORK=off PYTHONDONTWRITEBYTECODE=1
+export GOTOOLCHAIN=local GOPROXY=off GOWORK=off GOENV=off GOFLAGS='' PYTHONDONTWRITEBYTECODE=1
 export GOMAXPROCS="${GOMAXPROCS:-4}"
 mkdir -p .work/checks
 
 backend() {
     go vet -tags wrtflow_integration ./...
+    go test -race -count=1 -tags wrtflow_integration -list '^Test' ./daemon >.work/checks/go.list
     if ! go test -json -race -tags wrtflow_integration -timeout 360s -count=1 ./... >.work/checks/go.jsonl; then
         grep -E '"Action":"fail"|--- FAIL:|WARNING: DATA RACE' .work/checks/go.jsonl >&2 || :
         exit 1
     fi
-    python3 - <<'PY'
-import collections, json
-stats = collections.Counter()
-with open('.work/checks/go.jsonl') as stream:
-    for row in map(json.loads, stream):
-        if row.get('Test') and row['Action'] in ('pass', 'skip', 'fail'):
-            stats['sub' if '/' in row['Test'] else 'top', row['Action']] += 1
-            if row['Action']=='skip':
-                print("Skipped in default build:", row['Test'])
-if stats['top','pass'] == 0:
-    raise SystemExit('No Go test results')
-print('Go race tests', dict(stats))
-PY
+    python3 tools/go_results.py
     python3 tools/test-storage-limits.py
     go run -race tests/router-quality.go --self-test
     python3 tests/router-network-checks.py
@@ -67,6 +56,7 @@ routers() {
 
 benchmarks() {
     go test ./daemon -run '^$' -bench '^Benchmark90DayQuery$' -benchmem -count=3
+    go test ./daemon -run '^$' -bench '^Benchmark(F07Idle|F07Active|StorageQuarterHourCheckpoints)$' -benchmem -benchtime=10x
     WRTFLOW_SCALE=1 sh tools/scale-benchmark.sh >.work/checks/scale.jsonl
     cat .work/checks/scale.jsonl
     npm run build

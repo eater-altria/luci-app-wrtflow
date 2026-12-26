@@ -2,8 +2,10 @@
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import json
+import os
 import re
 import subprocess
+from go_results import BOUNDARY, DAMAGE, verify
 
 root = Path(__file__).resolve().parents[1]
 source = root / 'daemon/storage_dir.go'
@@ -17,5 +19,14 @@ with TemporaryDirectory() as temp:
     code.write_text(text)
     overlay = Path(temp) / 'overlay.json'
     overlay.write_text(json.dumps({'Replace': {str(source): str(code)}}))
-    subprocess.run(['go', 'test', '-race', '-count=1', '-v', f'-overlay={overlay}',
-                    '-run', '^Test(F07Limit|BackupLimit|F17)', './daemon'], cwd=root, check=True)
+    run = subprocess.run(['go', 'test', '-race', '-count=1', '-json', f'-overlay={overlay}',
+                          '-run', '^Test(F07Limit|BackupLimit|F17|F18)', './daemon'],
+                         cwd=root, env=dict(os.environ, GOENV='off', GOFLAGS='', GOWORK='off',
+                                            GOTOOLCHAIN='local', GOPROXY='off'),
+                         stdout=subprocess.PIPE, text=True, timeout=180)
+    rows = run.stdout.splitlines()
+    for row in map(json.loads, rows):
+        if row.get('Output'):
+            print(row['Output'], end='')
+    run.check_returncode()
+    verify(rows, BOUNDARY | DAMAGE)
