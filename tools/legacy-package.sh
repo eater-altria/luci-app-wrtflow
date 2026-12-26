@@ -102,4 +102,5 @@ diff -r build/root check
 GUEST
 PACKAGE_TEST=0 python3 "$root/tools/package-vm.py" "$file" luci-app-wrtflow 1.1.0-r3 "$arch" ''
 mv -f "$file" "$out/$file"
-shasum -a 256 "$out/$file"
+(cd "$out" && shasum -a 256 "$file" >"$tmp/verified" && mv "$tmp/verified" "$file.sha256")
+cat "$out/$file.sha256"

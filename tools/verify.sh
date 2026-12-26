@@ -35,13 +35,18 @@ browser() {
 packages() {
     sh tests/package.sh
     ARCH=aarch64_generic sh tools/build.sh
+    shasum -a 256 dist/luci-app-wrtflow-2.0.0-r1.aarch64_generic.apk \
+        dist/luci-app-wrtflow-2.0.0-r1.x86_64.apk build/wrtflow >.work/checks/current.sha256
 }
 
 routers() {
     # All guest commands require pre-verified local images and local packages.
     test "$(cat build/arch)" = aarch64_generic
+    previous="${PREVIOUS_DIR:-.work/legacy}"
+    python3 tools/router-inputs.py --previous-dir "$previous"
     python3 tests/router-lifecycle.py --ram 256
-    python3 tests/router-lifecycle.py --ram 256 --upgrade --reboot
+    python3 tests/router-lifecycle.py --ram 256 --upgrade --reboot \
+        --previous "$previous/luci-app-wrtflow-1.1.0-r3.aarch64_generic.apk"
     python3 tests/router-transport.py --ram 256
     python3 tests/router-transport-sessions.py --ram 256
     python3 tests/router-transport-http.py --ram 256
@@ -51,7 +56,8 @@ routers() {
     python3 tests/router-quality.py --vm-dir .work/vm
     python3 tests/router-quality.py --vm-dir .work/vm --speed
     python3 tests/router-lifecycle.py --arch x86_64 --ram 256
-    python3 tests/router-lifecycle.py --arch x86_64 --ram 256 --upgrade --reboot
+    python3 tests/router-lifecycle.py --arch x86_64 --ram 256 --upgrade --reboot \
+        --previous "$previous/luci-app-wrtflow-1.1.0-r3.x86_64.apk"
 }
 
 benchmarks() {
@@ -68,8 +74,9 @@ case "${1:-host}" in
     browser) browser ;;
     host) backend; browser ;;
     package) packages ;;
+    legacy) ARCH=aarch64_generic sh tools/legacy-package.sh; ARCH=x86_64 sh tools/legacy-package.sh ;;
     router) routers ;;
     bench) benchmarks ;;
     all) backend; browser; packages; routers; benchmarks ;;
-    *) echo "Usage: $0 [host|backend|browser|package|router|bench|all]" >&2; exit 2 ;;
+    *) echo "Usage: $0 [host|backend|browser|package|legacy|router|bench|all]" >&2; exit 2 ;;
 esac
