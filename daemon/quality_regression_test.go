@@ -118,7 +118,11 @@ func TestQualityExpiry(t *testing.T) {
 	q := &qualityState{}
 	s := Sample{Valid: true, Telemetry: Telemetry{WANs: []WANState{{Known: true, Name: "wan"}}}}
 	s.End = 100
+	r.now = func() time.Time { return time.Unix(s.End, 0) }
 	q.sample(r, s)
+	if r.Signals()["quality.wanDown"] != 1 {
+		t.Fatal("expected current WAN signal before expiry")
+	}
 	r.now = func() time.Time { return time.Unix(401, 0) }
 	q.tick(context.Background(), r)
 	if _, ok := r.Signals()["quality.wanDown"]; ok {

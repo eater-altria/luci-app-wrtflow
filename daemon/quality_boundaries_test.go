@@ -18,6 +18,8 @@ func TestQualityPartial(t *testing.T) {
 		s := Sample{Valid: true, Telemetry: Telemetry{Partial: true, WANs: []WANState{{Name: name, Known: true, IPv4: "192.168.1.10", IPv6: "fd00::1"}}}}
 		for i, up := range []bool{true, false, false, true, true} {
 			s.End = 100 + int64(i)*5
+			r.now = func() time.Time { return time.Unix(s.End, 0) }
+
 			s.Telemetry.WANs[0].Up = up
 			m.Sample(r, s)
 			if i == 0 && len(r.Events()) != 0 {

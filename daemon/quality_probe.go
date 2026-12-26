@@ -264,12 +264,6 @@ func qualityMeasure(ctx context.Context, t qualityTarget, p *qualityProbe) bool 
 	return false
 }
 func (q *qualityState) analysis(now int64) (map[string]float64, []string) {
-	return q.analysisAt(now, now)
-}
-
-// Sample endpoints describe WAN history. A probe may finish while the
-// collector is still working, so its freshness uses the runtime clock.
-func (q *qualityState) analysisAt(now, live int64) (map[string]float64, []string) {
 	m := map[string]float64{}
 	issues := []string{}
 	if now >= q.at && now-q.at <= 300 && q.wan != "" {
@@ -290,7 +284,7 @@ func (q *qualityState) analysisAt(now, live int64) (map[string]float64, []string
 	failed, good := []string{}, 0
 	classes := map[string][]string{}
 	for _, p := range q.probes {
-		if live < p.At || live-p.At > int64(q.cfg.Interval*2) {
+		if now < p.At || now-p.At > int64(q.cfg.Interval*2) {
 			continue
 		}
 		m["lossPct"] += p.LossPct
@@ -457,7 +451,9 @@ func (q *qualityState) tick(ctx context.Context, r *Runtime) {
 		}
 	}
 	q.probes = ps
-	q.publish(r, r.now().Unix())
+	signals, issues := q.analysis(r.now().Unix())
+	q.archiveRound(now, previous, issues)
+	r.SetSignals("quality", signals)
 }
 
 // Send a single A question to the configured endpoint. A system resolver

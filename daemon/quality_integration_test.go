@@ -94,3 +94,38 @@ func TestQualityProbeAlertOrder(t *testing.T) {
 		t.Fatal(points)
 	}
 }
+
+func TestQualityDelayedAlertExpiry(t *testing.T) {
+	for _, tc := range []struct {
+		metric string
+		age    int64
+	}{{"quality.redials", 1}, {"quality.wanDown", 1195}} {
+		t.Run(tc.metric, func(t *testing.T) {
+			app, _ := isolatedService(t)
+			r := app.r
+			now := t0 + 3600
+			r.now = func() time.Time { return time.Unix(now, 0) }
+			a := r.modules["alerts"]
+			raw, _ := json.Marshal(alertConfig{Rules: []alertRule{{ID: "late", Name: "late", Target: "wan", Level: "critical", Count: 1, Enabled: true, Conditions: []alertCondition{{Metric: tc.metric, Threshold: 1}}}}})
+			v, err := a.Validate(raw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			a.Apply(r, v)
+			snap, _ := json.Marshal(qualityHistory{Redials: []qualityRedial{{At: t0, Count: 1}}})
+			if err := r.modules["quality"].Restore(snap); err != nil {
+				t.Fatal(err)
+			}
+			frame := serviceFrame(now - tc.age - 5)
+			frame.Telemetry.WANs[0].Up = false
+			app.server.publish(r, frame, 5, true)
+			signals := r.Signals()
+			if n, ok := signals["alerts.active"]; !ok || n != 0 {
+				t.Fatal(signals)
+			}
+			if n, ok := signals[tc.metric]; n != 0 || ok != (tc.age <= 300) {
+				t.Fatal(signals)
+			}
+		})
+	}
+}

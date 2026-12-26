@@ -106,6 +106,7 @@ type qualityRedial struct {
 	Count int   `json:"count"`
 }
 type qualityHistory struct {
+	Points    []qualityPoint  `json:"points,omitempty"`
 	Redials   []qualityRedial `json:"redials"`
 	LastSpeed int64           `json:"lastSpeed,omitempty"`
 	Spans     []qualitySpan   `json:"spans"`
@@ -171,12 +172,12 @@ func newQuality() Module {
 	}, Read: q.read, Write: q.write, Run: q.run, Sample: q.sample, Snapshot: func() any {
 		q.Lock()
 		defer q.Unlock()
-		return qualityHistory{Redials: append([]qualityRedial{}, q.Redials...), LastSpeed: q.lastSpeed, Spans: slices.Clone(q.Spans), Changes: slices.Clone(q.Changes), Speeds: slices.Clone(q.Speeds)}
+		return qualityHistory{Points: slices.Clone(q.Points), Redials: append([]qualityRedial{}, q.Redials...), LastSpeed: q.lastSpeed, Spans: slices.Clone(q.Spans), Changes: slices.Clone(q.Changes), Speeds: slices.Clone(q.Speeds)}
 	}, Restore: q.restore}
 }
 func (q *qualityState) restore(raw json.RawMessage) error {
 	var h qualityHistory
-	if len(raw) > 1<<20 || decodeArgs(raw, &h) != nil || len(h.Redials) > 3600 || len(h.Spans) > 4096 || len(h.Changes) > 512 || len(h.Speeds) > 64 {
+	if len(raw) > 1<<20 || decodeArgs(raw, &h) != nil || !validQualityPoints(h.Points) || len(h.Redials) > 3600 || len(h.Spans) > 4096 || len(h.Changes) > 512 || len(h.Speeds) > 64 {
 		return errInvalid
 	}
 	var end int64
@@ -218,7 +219,11 @@ func (q *qualityState) restore(raw json.RawMessage) error {
 		return errInvalid
 	}
 	last := h.LastSpeed
-	for _, s := range h.Speeds {
+	for i, s := range h.Speeds {
+		if s.DownBytes < qualityMinDownload {
+			h.Speeds[i].Down = nil
+			h.Speeds[i].OK = false
+		}
 		if s.At <= 0 || s.DownBytes < 0 || s.UpBytes < 0 || s.DownBytes > qualityLimit || s.UpBytes > qualityLimit {
 			return errInvalid
 		}
@@ -259,6 +264,10 @@ func (q *qualityState) sample(r *Runtime, s Sample) {
 	if now <= 0 {
 		now = live
 	}
+	if q.at == 0 || now < q.at {
+		q.Changes = slices.DeleteFunc(q.Changes, func(v qualityChange) bool { return v.At > now })
+	}
+	q.trimPoints(live)
 	if now < q.at || q.at == 0 && len(q.Spans) > 0 && q.Spans[len(q.Spans)-1].End > now {
 		// Keep only coverage preceding the new baseline. Never bridge the clock jump.
 		for len(q.Spans) > 0 && q.Spans[len(q.Spans)-1].Start >= now {
@@ -267,7 +276,6 @@ func (q *qualityState) sample(r *Runtime, s Sample) {
 		if n := len(q.Spans); n > 0 {
 			q.Spans[n-1].End = min(q.Spans[n-1].End, now)
 		}
-		q.Changes = slices.DeleteFunc(q.Changes, func(v qualityChange) bool { return v.At > now })
 		q.prev = nil
 		q.at = 0
 		q.wan = ""
@@ -283,6 +291,7 @@ func (q *qualityState) sample(r *Runtime, s Sample) {
 	}
 	continuous := s.Valid && q.at > 0 && now > q.at && now-q.at <= 300
 	if now <= q.at {
+		q.publish(r, live)
 		return
 	}
 	if continuous && q.wan != "" {
@@ -369,8 +378,7 @@ func (q *qualityState) sample(r *Runtime, s Sample) {
 	} else if !unknown {
 		q.wan = "down"
 	}
-	m, _ := q.analysisAt(now, live)
-	r.SetSignals("quality", m)
+	q.publish(r, live)
 }
 
 type qualityDay struct {
@@ -383,7 +391,7 @@ type qualityDay struct {
 }
 
 func qualityFloat(v float64) *float64 { return &v }
-func (q *qualityState) read(_ context.Context, r *Runtime, op string, raw json.RawMessage) (any, error) {
+func (q *qualityState) read(ctx context.Context, r *Runtime, op string, raw json.RawMessage) (any, error) {
 	if op != "summary" {
 		return nil, errMethod
 	}
@@ -406,7 +414,6 @@ func (q *qualityState) read(_ context.Context, r *Runtime, op string, raw json.R
 		return nil, errInvalid
 	}
 	q.Lock()
-	defer q.Unlock()
 	days := []qualityDay{}
 	changes := []qualityChange{}
 	speeds := []qualitySpeed{}
@@ -420,7 +427,27 @@ func (q *qualityState) read(_ context.Context, r *Runtime, op string, raw json.R
 			speeds = append(speeds, s)
 		}
 	}
+	now := r.now().Unix()
+	_, issues := q.analysis(now)
+	wan := q.wan
+	if now < q.at || now-q.at > 300 {
+		wan = ""
+	}
+	probes := []qualityProbe{}
+	for _, p := range q.probes {
+		if now >= p.At && now-p.At <= 2*int64(q.cfg.Interval) {
+			probes = append(probes, p)
+		}
+	}
+	spans := slices.Clone(q.Spans)
+	points := slices.Clone(q.Points)
+	lastSpeed, running := q.lastSpeed, q.running
+	q.Unlock()
+
 	for start := a.From; start < a.To; {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		t := time.Unix(start, 0).In(loc)
 		y, m, d := t.Date()
 		// Missing local midnight may normalize backwards. Search for the
@@ -439,7 +466,7 @@ func (q *qualityState) read(_ context.Context, r *Runtime, op string, raw json.R
 			return nil, errInvalid
 		}
 		day := qualityDay{Date: t.Format("2006-01-02")}
-		for _, s := range q.Spans {
+		for _, s := range spans {
 			if s.Start >= end {
 				break
 			}
@@ -462,19 +489,8 @@ func (q *qualityState) read(_ context.Context, r *Runtime, op string, raw json.R
 		days = append(days, day)
 		start = end
 	}
-	now := r.now().Unix()
-	_, issues := q.analysis(now)
-	wan := q.wan
-	if now < q.at || now-q.at > 300 {
-		wan = ""
-	}
-	probes := []qualityProbe{}
-	for _, p := range q.probes {
-		if now >= p.At && now-p.At <= 2*int64(q.cfg.Interval) {
-			probes = append(probes, p)
-		}
-	}
-	return map[string]any{"days": days, "changes": changes, "speeds": speeds, "running": q.running, "wan": wan, "probes": probes, "issues": issues}, nil
+	bins, events, oldest := qualityArchive(points, a.From, a.To)
+	return map[string]any{"probeHistory": bins, "probeEvents": events, "probeOldest": oldest, "lastSpeed": lastSpeed, "days": days, "changes": changes, "speeds": speeds, "running": running, "wan": wan, "probes": probes, "issues": issues}, nil
 }
 func (q *qualityState) write(ctx context.Context, r *Runtime, op string, raw json.RawMessage) (any, error) {
 	if op != "speed" {
