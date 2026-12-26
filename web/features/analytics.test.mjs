@@ -203,3 +203,151 @@ test('analytics refresh, privacy and missing overlays with the real host', async
     assert.deepEqual(await page.evaluate(() => calls.at(-1).keys), ['i:wan'])
   })
 })
+
+test('heatmaps keep civil weeks, keyboard navigation and the report range', async (t) => {
+  const page = await analyticsPage(t)
+  await page.addStyleTag({ path: fileURLToPath(new URL('../style.css', import.meta.url)) })
+  await page.addStyleTag({ path: fileURLToPath(new URL('analytics.css', import.meta.url)) })
+  await page.evaluate(() => {
+    const to = Date.UTC(2024, 2, 20) / 1000
+    window.reads = []
+    window.routes = []
+    const read = async (method, args) => {
+      reads.push({ method, ...args })
+      if (window.failure) throw Error()
+      if (window.delay) await new Promise((resolve) => (window.resume = resolve))
+      const current = { from: args.from, to: args.to, windows: 2, covered: 1800, resolution: 60 }
+      const keys = ['wan', ...args.keys]
+      const heat = Array.from({ length: 168 }, (_, i) => ({ covered: i ? 60 : 0, down: i, up: i }))
+      return {
+        current,
+        previous: args.compare && { ...current, ...args.compare },
+        billing: current,
+        heat,
+        step: 60,
+        events: [],
+        groups: [],
+        calendar: {
+          '2024-02-29': { covered: 86400, down: 900, up: 100 },
+          '2024-03-19': { covered: 1800, down: 0, up: 0 }
+        },
+        devices: [{ key: 'd:a', name: 'Desk' }],
+        interfaces: [{ key: 'i:x', name: 'Link' }],
+        lines: keys.map((key) => ({
+          key,
+          name: key,
+          points: [
+            [args.from, args.from + 60, 60, 120, 60],
+            [args.from + 60, args.from + 120, 0, 0, 0]
+          ]
+        }))
+      }
+    }
+    window.closePage = app.mount(document.querySelector('main'), {
+      read,
+      refresh: (fn) => (window.refresh = fn),
+      go: (...route) => routes.push(route),
+      from: to - 1800,
+      to,
+      now: to,
+      signal: new AbortController().signal
+    })
+  })
+  await page.waitForSelector('[data-cell]')
+  await t.test('single day and insufficient samples', async () => {
+    assert.ok((await page.locator('[data-cell]').first().boundingBox()).width <= 48)
+    assert.match(await page.innerText('.an-summary'), /还需 18 个/)
+  })
+  await t.test('leap date, missing vs idle and keyboard', async () => {
+    await page.click('[data-span="30"]')
+    await page.waitForSelector('[data-date="2024-02-29"]')
+    assert.equal(await page.locator('[data-date]').count(), 30)
+    const leap = page.locator('[data-date="2024-02-29"]')
+    assert.match(await leap.getAttribute('aria-label'), /周四.*1 KB/)
+    assert.match(await page.getAttribute('[data-date="2024-03-19"]', 'aria-label'), /0 B/)
+    assert.match(await page.getAttribute('[data-date="2024-03-01"]', 'aria-label'), /无采样/)
+    await leap.focus()
+    await page.keyboard.press('ArrowRight')
+    assert.equal(await page.getAttribute(':focus', 'data-date'), '2024-03-07')
+    await page.keyboard.press('ArrowDown')
+    assert.equal(await page.getAttribute(':focus', 'data-date'), '2024-03-08')
+    await page.keyboard.press('Enter')
+    assert.match(await page.innerText('.an-calendar output'), /2024-03-08/)
+    await page.click('[data-span="year"]')
+    await page.waitForFunction(() => document.querySelectorAll('[data-date]').length === 366)
+    assert.equal(await page.locator('[data-date][tabindex="0"]').count(), 1)
+    assert.equal(await page.locator('[data-hour]').count(), 168)
+    assert.equal(await page.evaluate(() => reads.at(-1).to - reads.at(-1).from), 366 * 86400)
+    await page.selectOption('.an-calendar select', { label: '2024-12' })
+    assert.equal(await page.getAttribute(':focus', 'data-date'), '2024-12-01')
+    await page.locator('[data-hour="0"]').press('ArrowDown')
+    assert.equal(await page.getAttribute(':focus', 'data-hour'), '24')
+    await page.selectOption('.an-year', '2023')
+    await page.waitForFunction(() => document.querySelectorAll('[data-date]').length === 365)
+    await page.evaluate(() => (window.failure = true))
+    await page.click('[data-span="30"]')
+    await page.waitForSelector('[data-heat-retry]')
+    assert.ok(await page.isVisible('.an-summary'))
+    await page.evaluate(() => (window.failure = false))
+    await page.click('[data-heat-retry]')
+    await page.waitForSelector('[data-date="2024-02-29"]')
+    await page.click('[data-span="current"]')
+    assert.equal(await page.locator('[data-date]').count(), 1)
+  })
+  await t.test('late annual response cannot replace the current heatmap', async () => {
+    await page.evaluate(() => (window.delay = true))
+    await page.click('[data-span="year"]')
+    await page.click('[data-span="current"]')
+    await page.evaluate(() => {
+      window.delay = false
+      window.resume()
+    })
+    assert.equal(await page.locator('[data-date]').count(), 1)
+    assert.equal(await page.getAttribute('[data-span="current"]', 'aria-pressed'), 'true')
+    await page.locator('[data-hour="42"]').focus()
+    await page.evaluate(() => window.refresh())
+    assert.equal(await page.getAttribute(':focus', 'data-hour'), '42')
+  })
+  await t.test('line legend and keyboard point inspection', async () => {
+    await page.click('[data-line]')
+    await page.locator('.multi-chart button').last().press('Enter')
+    assert.deepEqual(await page.evaluate(() => routes.at(-1)), ['devices', 'd:a'])
+    await page.selectOption('.an-tab', 'interfaces')
+    await page.click('[data-line]')
+    await page.locator('.multi-chart button').last().press('Enter')
+    assert.deepEqual(await page.evaluate(() => routes.at(-1)), ['interfaces', 'i:x'])
+    await page.selectOption('.an-mode', 'traffic')
+    await page.locator('.an-scrub').press('Home')
+    assert.match(await page.innerText('.an-point'), /180 B/)
+    await page.locator('.an-scrub').press('End')
+    assert.match(await page.innerText('.an-point'), /无采样/)
+    assert.equal(await page.evaluate(() => reads[0].from === reads.at(-1).from), true)
+  })
+  await t.test('responsive viewport and focus', async () => {
+    await page.addScriptTag({ path: fileURLToPath(import.meta.resolve('axe-core/axe.min.js')) })
+    await page.emulateMedia({ reducedMotion: 'reduce' })
+    await page.click('[data-span="year"]')
+    await page.waitForSelector('[data-date="2023-12-31"]')
+    for (const width of [320, 375, 768, 1280, 1920])
+      for (const colorScheme of ['light', 'dark']) {
+        await page.setViewportSize({ width, height: 900 })
+        await page.emulateMedia({ colorScheme })
+        assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), width)
+        await page.locator('[data-date]').first().press('End')
+        assert.equal(await page.getAttribute(':focus', 'data-date'), '2023-12-31')
+        await page.keyboard.press('Home')
+        if (width === 320 || width === 1920) {
+          const issues = await page.evaluate(async () =>
+            (await axe.run('.an')).violations.map((v) => [
+              v.id,
+              v.nodes[0].target,
+              v.nodes[0].failureSummary
+            ])
+          )
+          assert.deepEqual(issues, [])
+        }
+        const size = await page.locator('[data-cell]').first().boundingBox()
+        if (width <= 768) assert.ok(size.width >= 44 && size.height >= 44)
+      }
+  })
+})
