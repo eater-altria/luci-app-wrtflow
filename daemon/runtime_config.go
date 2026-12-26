@@ -115,7 +115,7 @@ func readPrivate(path string, limit int64) ([]byte, error) {
 
 func secretKey(k string) bool {
 	switch strings.ToLower(k) {
-	case "url", "token", "secret", "password", "apikey", "authorization", "credential", "passphrase", "proxyurl", "webhookurl", "accesskey":
+	case "url", "token", "secret", "username", "password", "apikey", "authorization", "credential", "passphrase", "proxyurl", "webhookurl", "accesskey":
 		return true
 	}
 	return false
@@ -150,7 +150,7 @@ func previousEntry(items []any, item any) any {
 // encoding/json normally accepts case aliases when decoding a struct. Reject
 // aliases before matching a masked credential to a receiver or channel.
 func canonicalPrivateKey(name string) bool {
-	for _, k := range []string{"url", "id", "kind", "token", "secret", "password", "apiKey", "authorization", "credential", "passphrase", "proxyUrl", "webhookUrl", "accessKey"} {
+	for _, k := range []string{"url", "id", "kind", "token", "secret", "username", "password", "apiKey", "authorization", "credential", "passphrase", "proxyUrl", "webhookUrl", "accessKey"} {
 		if strings.EqualFold(k, name) {
 			return k == name
 		}

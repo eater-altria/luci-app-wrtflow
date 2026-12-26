@@ -28,23 +28,26 @@ function mqttFields(m = {}) {
     'MQTT 与 Home Assistant',
     check('mqtt', '启用 MQTT', m.enabled) +
       `<div class="wi-guide">
-      <strong>首次设置</strong>
-      <p>勾选“启用 MQTT”，填写 MQTT 服务器（Broker）的地址和端口。接入 Home Assistant（HA）时，在 HA 的 MQTT 集成中连接同一台 Broker。不要填 HA 的网页端口 8123。</p>
-      <code>mqtts://证书域名:8883</code><p>推荐 TLS 加密。用证书匹配的域名替换示例。</p>
-      <code>mqtt://局域网主机:1883</code><p>明文传输账号、密码和指标，仅限可信局域网。主机可填 IP 或主机名。</p>
+      <code>mqtts://证书域名:8883</code>（TLS）<br>
+      <code>mqtt://局域网主机:1883</code>（明文）
+      <p>HA 请用同一 Broker，勿填网页端口 8123。</p>
+      <details><summary>首次设置与连接安全</summary>
+      <p>勾选“启用 MQTT”。推荐 TLS，域名须匹配证书。明文会暴露账号、密码和指标，仅限可信局域网，主机可填 IP 或主机名。</p>
+      <p>接入 Home Assistant（HA）时，先配置 HA 的 MQTT 集成。请勿使用 HA 管理员密码或把账号写入地址。</p>
+      </details>
     </div>
     <label>Broker 地址<input name="mqttURL" type="password" autocomplete="new-password" spellcheck="false" autocapitalize="none" maxlength="2048" aria-describedby="wi-transport"></label>
     <p id="wi-transport" data-transport></p>
-    <p>请为 WRTFlow 创建独立的 MQTT 账号。不要使用 HA 管理员密码，也不要把账号写入地址。</p>
+    <p>请使用独立的 MQTT 账号。</p>
     <div class="wi-pair">` +
       field('username', 'MQTT 用户名', '', true, 128) +
       field('password', 'MQTT 密码', '', true, 512) +
-      '</div><p>已保存的地址、用户名和密码均隐藏。保留原值可沿用，清空可删除。更换地址时请重新填写密码。</p>' +
+      '</div><p>保留掩码可沿用。换地址须重填或清空用户名和密码。</p>' +
       field('id', '设备 ID（本机独占）', m.id ?? 'wrtflow', false, 32) +
       '<p>同一 Broker 上不能重复。用 1–32 位英文字母、数字、短横线或下划线。</p>' +
       check('discovery', 'Home Assistant 自动发现', m.discovery) +
-      `<p>接入 HA 时请勾选自动发现。HA 的发现前缀需使用默认值 <code>homeassistant</code>。保存后在 MQTT 集成的设备列表中查找 <strong>WRTFlow 设备 ID</strong>，例如 WRTFlow wrtflow。</p>
-    <p>上方至少选择一个指标。首次建议选“流量和速率”，流量对象保留默认的 <code>wan</code>。首次请勿勾选清理。</p>
+      `<p>接入 HA 请勾选自动发现，使用默认前缀 <code>homeassistant</code>。在 MQTT 设备中查找 WRTFlow 加设备 ID，如 WRTFlow wrtflow。</p>
+    <p>上方至少选一个指标。首次建议选“流量和速率”及默认对象 <code>wan</code>，请勿清理。</p>
     <details data-mqtt-cleanup ${m.cleanup ? 'open' : ''}>
       <summary>迁移或停用前清理（会删除数据）</summary>
       <p>仅取消自动发现仍会发布普通指标。直接关闭 MQTT 会留下保留消息。</p>
@@ -53,12 +56,16 @@ function mqttFields(m = {}) {
       `<p>勾选并保存后查看上方清理状态。如需核查，请先处理历史主题。等清理完成后，再取消清理并关闭或迁移。</p>
     </details>
     <p data-cleanup-alert hidden>已勾选清理。保存将删除保留数据并暂停发布。</p>
+    <div data-cleanup-confirm hidden>` +
+      check('confirmCleanup', '确认删除独占设备 ID「' + esc(m.id ?? 'wrtflow') + '」的保留数据', false) +
+      `</div>
+    <p data-mqtt-off hidden>关闭 MQTT 不会删除 Broker 上的保留消息。</p>
     <button type="button" data-mqtt-save>保存全部集成设置</button>
     <p data-mqtt-note aria-live="polite"></p>`
   )
 }
 
-function mqttTransport(form) {
+function mqttTransport(form, saved, changed) {
   const url = form.elements.mqttURL.value
   form.querySelector('[data-transport]').textContent =
     url === mask
@@ -68,10 +75,16 @@ function mqttTransport(form) {
         : /^mqtts:\/\//i.test(url)
           ? '当前选择 TLS，请确认域名与证书匹配。'
           : '填写完整地址，包含协议和端口。地址输入时隐藏。'
-  form.querySelector('[data-cleanup-alert]').hidden = !form.elements.cleanup.checked
+  const { mqtt, cleanup, confirmCleanup } = form.elements
+  cleanup.disabled = !mqtt.checked
+  if (!mqtt.checked) cleanup.checked = false
+  if (changed !== confirmCleanup) confirmCleanup.checked = false
+  form.querySelector('[data-cleanup-alert]').hidden = !cleanup.checked
+  form.querySelector('[data-cleanup-confirm]').hidden = !cleanup.checked || !!saved.cleanup
+  form.querySelector('[data-mqtt-off]').hidden = mqtt.checked || !saved.url
 }
 
-function mqttError(c, saved) {
+function mqttError(c, saved, confirmed) {
   const m = c.mqtt
   if (!c.metrics.length) return ['metric_traffic', '请在指标导出中至少选择一个指标。']
   if ((m.url === mask && !saved?.url) || (m.enabled && !m.url))
@@ -91,8 +104,12 @@ function mqttError(c, saved) {
     }
   }
   if (!/^[A-Za-z0-9_-]{1,32}$/.test(m.id)) return ['id', '请核对设备 ID 的长度和字符。']
+  if (m.cleanup && saved?.url && !sameCredentials(m, saved))
+    return ['cleanup', '请先取消清理，单独保存用户名和密码，再执行清理。']
   if (m.password === mask && (m.url !== mask || !saved?.password))
     return ['password', '请重新填写 MQTT 密码。若新 Broker 无需密码，请清空密码栏。']
+  if (m.username === mask && (m.url !== mask || !saved?.username))
+    return ['username', '请重新填写 MQTT 用户名。若无需账号，请清空用户名和密码。']
   if (m.password && !m.username.trim()) return ['username', '填写密码时也需要 MQTT 用户名。']
   for (const [key, max] of [
     ['username', 128],
@@ -101,6 +118,13 @@ function mqttError(c, saved) {
     if (new TextEncoder().encode(m[key]).length > max || /[\0\r\n]/.test(m[key]))
       return [key, 'MQTT 用户名最多 128 字节，密码最多 512 字节。']
   if (m.cleanup && !saved?.url) return ['cleanup', '首次配置请取消清理，先保存 Broker 地址。']
+  if (m.cleanup && (m.url !== saved.url || m.id !== saved.id))
+    return ['cleanup', '请先取消清理，单独保存并核对代理地址与设备 ID。']
+  if (m.cleanup && !saved.cleanup && !confirmed)
+    return ['confirmCleanup', '请核对设备 ID 并确认删除保留数据。']
+}
+function sameCredentials(m, saved) {
+  return ['username', 'password'].every((k) => m[k] === (saved?.[k] ? mask : ''))
 }
 function fields(c) {
   const selection = entries(groups)
@@ -159,15 +183,15 @@ function collect(form, saved) {
       ...(k === 'mqtt'
         ? {
             id: f.get('id'),
-            username: f.get('username') === mask && saved?.username ? saved.username : f.get('username'),
+            username: f.get('username'),
             password: f.get('password'),
             discovery: f.has('discovery'),
-            cleanup: f.has('cleanup')
+            cleanup: f.has('mqtt') && f.has('cleanup')
           }
         : { token: f.get(k + 'Token') })
     }
   }
-  const invalid = mqttError(c, saved)
+  const invalid = mqttError(c, saved, f.has('confirmCleanup'))
   if (invalid) {
     const [key, message] = invalid
     if (key === 'cleanup') form.querySelector('[data-mqtt-cleanup]').open = true
@@ -175,7 +199,6 @@ function collect(form, saved) {
     form.querySelector('[data-mqtt-note]').textContent = message
     throw Object.assign(Error(), { hint: message })
   }
-  if (!c.mqtt.enabled) c.mqtt.cleanup = false
   return c
 }
 function summary(data, c, privacy) {
@@ -324,7 +347,11 @@ export async function mount(root, ctx) {
   function unchanged() {
     return (
       form.elements.namedItem('id')?.value === config?.mqtt?.id &&
-      form.elements.namedItem('mqttURL')?.value === config?.mqtt?.url
+      form.elements.namedItem('mqttURL')?.value === config?.mqtt?.url &&
+      sameCredentials(
+        { username: form.elements.username.value, password: form.elements.password.value },
+        config.mqtt
+      )
     )
   }
   lock()
@@ -357,9 +384,9 @@ export async function mount(root, ctx) {
         input.onfocus = () => {
           if (input.value === mask) input.select()
         }
-      mqttTransport(form)
-      set.oninput = () => {
-        mqttTransport(form)
+      mqttTransport(form, m)
+      set.oninput = (event) => {
+        mqttTransport(form, m, event.target)
         set.querySelector('[data-mqtt-note]').textContent = ''
       }
       const shortcut = set.querySelector('[data-mqtt-save]')
@@ -420,7 +447,7 @@ export async function mount(root, ctx) {
             return
           if (!matches() || stale) return conflict()
           if (busy || !verified) return
-          if (!unchanged()) return ctx.toast('地址或设备 ID 已编辑，请先恢复或保存设置')
+          if (!unchanged()) return ctx.toast('地址、设备 ID 或凭据已编辑，请先恢复或保存设置')
           ++version
           busy = true
           verified = false
@@ -478,7 +505,7 @@ export async function mount(root, ctx) {
         const note = set.querySelector('[data-mqtt-note]')
         if (note && !warning) {
           note.textContent = !next.mqtt?.enabled
-            ? '已保存，MQTT 已关闭。'
+            ? '已保存，MQTT 已关闭，不会删除已有保留消息。'
             : next.mqtt.cleanup
               ? '已保存清理设置。请查看上方的清理状态。'
               : '已保存，MQTT 已启用，自动发现已' +

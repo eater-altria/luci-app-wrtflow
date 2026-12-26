@@ -212,7 +212,7 @@ for (const scheme of ['light', 'dark']) {
       ctx.read = async () => ({ revision: server, ...window.extra })
       ctx.save = async (_, c) => {
         saved.push(c)
-        return { ...c, mqtt: { ...c.mqtt, url: '********', password: '********' } }
+        return { ...c, mqtt: { ...c.mqtt, url: '********', username: '********', password: '********' } }
       }
       await feature.mount(document.querySelector('#root'), ctx)
     })
@@ -309,6 +309,10 @@ for (const scheme of ['light', 'dark']) {
     assert.match(await output.innerText(), /重新填写.*密码/)
     await page.fill('[name=password]', 'fixture-replacement')
     await save.click()
+    assert.equal(await page.evaluate(() => saved.length), 1)
+    assert.match(await output.innerText(), /重新填写.*用户名/)
+    await page.fill('[name=username]', 'fixture-account')
+    await save.click()
     assert.deepEqual(
       await page.evaluate(() => [saved[1].mqtt.url, saved[1].mqtt.password, saved[1].mqtt.username]),
       ['mqtt://[fd00::1]:1883', 'fixture-replacement', 'fixture-account']
@@ -318,7 +322,7 @@ for (const scheme of ['light', 'dark']) {
     await save.click()
     assert.deepEqual(
       await page.evaluate(() => [saved[2].mqtt.url, saved[2].mqtt.password, saved[2].mqtt.username]),
-      ['********', '********', 'fixture-account']
+      ['********', '********', '********']
     )
     await summary.focus()
     await page.keyboard.press('Space')
@@ -340,3 +344,104 @@ for (const scheme of ['light', 'dark']) {
     assert.doesNotMatch(await root.innerHTML(), /fixture-|example.invalid|fd00|wrtflow/i)
   })
 }
+
+async function maskedEditor(t, scheme) {
+  const page = await fixture(t, scheme)
+  page.setDefaultTimeout(3000)
+  await page.evaluate(async () => {
+    controller.abort()
+    ctx.signal = new AbortController().signal
+    ctx.config = async () => ({
+      mqtt: { id: 'boxA', enabled: true, url: '********', username: '********', password: '********' }
+    })
+    ctx.read = async () => ({ revision: server })
+    await feature.mount(document.querySelector('#root'), ctx)
+  })
+  return page
+}
+
+test('MQTT changing to plaintext never retains masked account after clearing password', async (t) => {
+  const page = await maskedEditor(t, 'light')
+  await page.fill('[name=mqttURL]', 'mqtt://example.invalid:1883')
+  await page.fill('[name=password]', '')
+  await page.click('[data-mqtt-save]')
+  assert.equal(await page.evaluate(() => saved.length), 0)
+  assert.match(await page.innerText('[data-mqtt-note]'), /重新填写.*用户名/)
+  await page.fill('[name=username]', '')
+  await page.click('[data-mqtt-save]')
+  assert.deepEqual(await page.evaluate(() => [saved[0].mqtt.username, saved[0].mqtt.password]), ['', ''])
+})
+
+test('MQTT disabling cancels deletion and keeps retained messages', async (t) => {
+  const page = await maskedEditor(t, 'dark')
+  await page.click('[data-mqtt-cleanup] summary')
+  await page.check('[name=cleanup]')
+  await page.uncheck('[name=mqtt]')
+  assert.equal(await page.isChecked('[name=cleanup]'), false)
+  assert.ok(await page.isDisabled('[name=cleanup]'))
+  assert.equal(await page.isVisible('[data-cleanup-alert]'), false)
+  assert.match(await page.innerText('form'), /不会删除.*保留消息/)
+  await page.click('[data-mqtt-save]')
+  assert.deepEqual(await page.evaluate(() => [saved[0].mqtt.enabled, saved[0].mqtt.cleanup]), [
+    false,
+    false
+  ])
+  assert.match(await page.innerText('[data-mqtt-note]'), /不会删除.*保留消息/)
+})
+
+for (const key of ['username', 'password'])
+  test('MQTT cleanup requires unchanged ' + key + ' and fresh confirmation', async (t) => {
+    const page = await maskedEditor(t, 'dark')
+    await page.click('[data-mqtt-cleanup] summary')
+    await page.check('[name=cleanup]')
+    await page.fill('[name=' + key + ']', 'fixture-edit')
+    await page.click('[data-mqtt-save]')
+    assert.equal(await page.evaluate(() => saved.length), 0)
+    assert.match(await page.innerText('[data-mqtt-note]'), /单独保存.*用户名.*密码/)
+    await page.fill('[name=' + key + ']', '********')
+    await page.click('[data-mqtt-save]')
+    assert.equal(await page.evaluate(() => saved.length), 0)
+    const confirm = page.locator('[name=confirmCleanup]')
+    await confirm.check()
+    await page.uncheck('[name=cleanup]')
+    await page.check('[name=cleanup]')
+    assert.equal(await confirm.isChecked(), false)
+    await confirm.focus()
+    await page.keyboard.press('Space')
+    await page.click('[data-mqtt-save]')
+    assert.deepEqual(
+      await page.evaluate(() => saved.map((c) => [c.mqtt.cleanup, c.mqtt.username, c.mqtt.password])),
+      [[true, '********', '********']]
+    )
+  })
+
+for (const scheme of ['light', 'dark'])
+  test('MQTT compact guide at 320px ' + scheme, async (t) => {
+    const page = await maskedEditor(t, scheme)
+    const guide = page.locator('.wi-guide')
+    const height = (await guide.boundingBox()).height
+    t.diagnostic('guide height ' + height)
+    assert.ok(height <= 180)
+    assert.ok(await page.isVisible('[name=mqttURL]'))
+    const summary = guide.locator('summary')
+    assert.ok((await summary.boundingBox()).height >= 44)
+    await summary.focus()
+    await page.keyboard.press('Enter')
+    assert.match(await guide.innerText(), /明文会暴露账号、密码和指标/)
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 320)
+    await page.keyboard.press('Space')
+    assert.equal((await guide.boundingBox()).height, height)
+  })
+
+test('MQTT historical review rejects draft credentials', async (t) => {
+  const page = await fixture(t)
+  const review = page.getByText('我已核查并处理历史主题')
+  for (const key of ['username', 'password']) {
+    await page.fill('[name=' + key + ']', 'fixture-edit')
+    await review.click()
+    assert.equal(await page.evaluate(() => writes.length), 0)
+    await page.fill('[name=' + key + ']', '')
+  }
+  await review.click()
+  assert.deepEqual(await page.evaluate(() => writes), [{ ref: 'a'.repeat(32), confirm: 'verified' }])
+})

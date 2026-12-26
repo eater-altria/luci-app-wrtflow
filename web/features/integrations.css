@@ -102,12 +102,14 @@
 }
 .wi-panel .wi-guide {
   background: var(--fill-2);
-  padding: 12px;
+  padding: 8px;
+  font-size: 14px;
   border-radius: var(--radius-sm);
   margin: 8px 0 16px;
 }
 .wi-panel .wi-guide p {
   color: var(--label);
+  margin: 4px 0;
 }
 .wi-panel .wi-guide p:last-child {
   margin-bottom: 0;
@@ -127,7 +129,8 @@
   border-top: 1px solid var(--fill);
   margin: 12px 0;
 }
-.wi-panel [data-mqtt-cleanup] summary {
+.wi-panel [data-mqtt-cleanup] summary,
+.wi-panel .wi-guide summary {
   cursor: pointer;
   min-height: 44px;
   padding: 12px 0;
