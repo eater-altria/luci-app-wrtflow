@@ -363,12 +363,13 @@ def change(before, after):
     return tuple(a-b for a, b in zip(after, before))
 
 
-def verify_delta(base, report, expected, minimum=(0, 0)):
+def verify_delta(base, report, expected, minimum=(0, 0), *, require_clients=True):
+    coverage = ('covered', 'clientSeconds') if require_clients else ('covered',)
     before, after = totals(base), totals(report)
     if report['from'] != base['from'] or report['last'] <= base['last'] or any(
-            report[k]-base[k] < 5 for k in ('covered', 'clientSeconds')):
+            report[k]-base[k] < 5 for k in coverage):
         raise RuntimeError(('missing fresh coverage', [(k, base[k], report[k]) for k in
-                            ('from', 'last', 'covered', 'clientSeconds')]))
+                            ('from', 'last', *coverage)]))
     for key, pair in expected.items():
         delta = change(before.get(key, (0, 0)), after[key])
         if pair != delta:
@@ -593,9 +594,10 @@ def check_offload(guests):
     hits = int(re.search(r'counter packets (\d+)', rules)[1])
     time.sleep(6)
     report = next_report(router, base)
-    wan = change(totals(base)['i:eth2'],totals(report)['i:eth2'])
+    # Offload may bypass client counters. WAN history must still advance.
+    wan = verify_delta(base, report, {}, require_clients=False)[0]
     print('software offload: delivered 64, forward packets', hits, 'WAN', wan, flush=True)
-    if not 0 < hits < 64 or wan[0]<64*540 or wan[1]<64*156:
+    if not 0 < hits < 64 or wan[0] < 64*540 or wan[1] < 64*156:
         raise RuntimeError('software offload bypass not observed or incomplete WAN accounting')
     print('PASS software flow bypass and accounting warning',flush=True)
 

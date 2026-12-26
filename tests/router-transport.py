@@ -5,6 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import http.client
 import json
+import math
 import os
 from pathlib import Path
 import runpy
@@ -144,6 +145,16 @@ def curve(points, start, end, size, covered):
         raise ValueError(('curve disagrees with totals', start, end, cursor, sums, size, covered))
 
 
+def fixture_name(index):
+    labels = ('家庭存储', '书房电脑', '客厅电视', '游戏主机', '平板电脑', '影音服务器',
+              '智能音箱', '楼上接入点', '工作手机', '打印机')
+    if index < len(labels):
+        return labels[index]
+    if index == 10:
+        return '书房的超长设备名称－' + 'LongDevice' * 6
+    return f'家庭终端 {index+1:03d}'
+
+
 def validate(data, method, count, args):
     rows = data['rows' if method == 'history.dashboard' else 'devices']
     devices = {r['key']: r for r in rows if r['key'].startswith('d:')}
@@ -151,10 +162,11 @@ def validate(data, method, count, args):
     if (set(devices) != set(expected) or len({r['key'] for r in rows}) != len(rows)
             or (method != 'history.dashboard' and len(rows) != count)):
         raise ValueError(f'keys={len(devices)} expected={count}')
+    amounts = {}
     for i, key in enumerate(expected):
         row = devices[key]
-        if not row['name'].strip():
-            raise ValueError('missing name ' + key)
+        if row['name'] != fixture_name(i):
+            raise ValueError('wrong device name ' + key)
         if method == 'devices.list':
             ips = {a['ip'] for a in row['addresses'] if a['key'] == key}
             if (row['members'] != [key] or row['state'] != 'online' or not row['fresh'] or
@@ -168,7 +180,7 @@ def validate(data, method, count, args):
         elif not 3500 <= row['covered'] <= 3600 or not 0 < row['sharePct'] <= 100:
             raise ValueError('bad analysis ' + key)
         else:
-            volume(row['bytes'])
+            amounts[key] = sum(volume(row['bytes']))
     if method == 'devices.list':
         if not devices[expected[0]]['profile']['pinned'] or devices[expected[0]]['group'] != '影音':
             raise ValueError('fixture profile missing')
@@ -189,6 +201,13 @@ def validate(data, method, count, args):
             if abs(family-ranked) > 2*(count+2):
                 raise ValueError(('device/family mismatch', direction, family, ranked))
     else:
+        # Shares use all measured devices, not WAN bytes or only selected lines.
+        denominator = sum(amounts.values())
+        for key, amount in amounts.items():
+            share = devices[key]['sharePct']
+            if type(share) not in (int, float) or not math.isclose(
+                    share, 100*amount/denominator, rel_tol=1e-10, abs_tol=1e-12):
+                raise ValueError('wrong device share ' + key)
         current = data['current']
         if (current['from'], current['to'], data['zone']) != (start, end, args['zone']):
             raise ValueError('wrong analytics window')
@@ -207,17 +226,27 @@ def validate(data, method, count, args):
 def receive(g, path, fields, row):
     if path == '/ubus/':
         parts = []
+        total = 0
         while True:
             result = g.rpc('wrtflow', 'read', fields)
             row['ubus'] = result[0]
             if result[0] or len(result) < 2:
                 raise ValueError('ubus read failed')
             part = result[1]
-            assert len(parts) < 7 and 0 < len(part['response'].encode()) < 800*1024
-            parts.append(part['response'].encode())
+            if not isinstance(part.get('response'), str):
+                raise ValueError('invalid ubus chunk')
+            raw = part['response'].encode()
+            total += len(raw)
+            if not 0 < len(raw) <= 320*1024 or total > 2*1024*1024 or len(parts) >= 7:
+                raise ValueError('ubus response exceeds chunk limits')
+            # Approximate the JSON envelope separately from the raw UTF-8 bytes.
+            if len(json.dumps(part, ensure_ascii=False, separators=(',', ':')).encode()) >= 800*1024:
+                raise ValueError('oversized ubus envelope')
+            parts.append(raw)
             if not part.get('next'):
                 break
-            assert len(parts) < 7 and len(part['next']) == 48
+            if len(parts) == 7 or not isinstance(part['next'], str) or len(part['next']) != 48:
+                raise ValueError('invalid ubus continuation')
             fields = {'cursor': part['next']}
         row['parts'] = len(parts)
         body = b''.join(parts)

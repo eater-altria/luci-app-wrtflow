@@ -2,12 +2,12 @@
 
 ## 复现
 
-在 `202e230` 的独立归档根目录加入 J14 改动。将已校验的 ImmortalWrt 25.12.2 armsr/armv8 generic 内核和 ext4 根镜像压缩包按原名放进本地 `.work/vm/`。脚本复用 `tests/router-lifecycle.py` 的 SHA-256 清单，在启动前重新校验两个文件。测试全程离线，依赖本机 Go、Python 3 和 qemu-system-aarch64。本次使用 Go 1.26.12、Python 3.9.6、QEMU 10.2.2 和 macOS ARM64 HVF。
+在 `8c0b836` 的独立归档根目录加入 J17 改动。将已校验的 ImmortalWrt 25.12.2 armsr/armv8 generic 内核和 ext4 根镜像压缩包按原名放进本地 `.work/vm/`。脚本复用 `tests/router-lifecycle.py` 的 SHA-256 清单，在启动前重新校验两个文件。测试全程离线，依赖本机 Go、Python 3 和 qemu-system-aarch64。本次使用 Go 1.26.12、Python 3.9.6、QEMU 10.2.2 和 macOS ARM64 HVF。
 
 ```sh
 export GOMAXPROCS=2 GOCACHE="$PWD/.work/go-cache"
 python3 tests/router-transport-checks.py
-python3 tests/router-transport.py --inject --current .work/vm/upgrade4.apk
+python3 tests/router-transport.py --inject --ram 256 --current .work/vm/upgrade4.apk
 ```
 
 可用 `--ram 128` 或 `--ram 256` 单独运行，`--count 500` 只生成一组业务数据。两档按顺序启动，每台客机使用独立临时系统盘，输入盘只读，两个用户态网络均设置 `restrict=on`，仅通过动态分配的宿主回环端口访问客机 HTTP。退出时关闭客机并删除临时盘。未提供远程目标或下载选项。禁止使用 Python 优化模式。
@@ -31,6 +31,14 @@ python3 tests/router-transport.py --inject --current .work/vm/upgrade4.apk
 
 插件只缓存首次查询尚未发送的原始字节。每个游标包含 128 位独立随机量，文件名由游标和 rpcd 提供的会话标识共同摘要生成。目录锁串行保护配额检查、过期回收和单次消费，成功续读时改名或删除。同一运行目录最多保留 3 个未完成快照，每个文件权限为 0600。令牌自首次写入起 20 秒失效，续读不延长有效期。放弃读取的文件在过期后再次访问或下一次新建快照时清理，空闲时可能留在运行目录中。没有新增监听端口。
 
+## J17 宿主复核
+
+运行 `python3 tests/router-transport-checks.py` 无需客机。设备清单、仪表盘和分析报告都按设备键逐项核对夹具的中文名、长名称和编号名称。设备占比按本设备上下行字节之和除以全部已测设备上下行字节之和，再乘 100。选择六条曲线不会改变分母。相对误差容限为 1e-10，绝对误差容限为 1e-12 个百分点。对照覆盖名称截断、名称互换、单个占比异常和保持总占比不变的两项互换。
+
+认证 ubus 路径逐块检查解包后的 UTF-8 字节数，单块为 1 至 327680 字节，最多七块，累计不超过 2097152 字节。另用紧凑 JSON 重新编码分块对象，检查其小于 800 KiB。这是封装大小的估算，未测量底层传输帧。宿主对照覆盖多字节字符、单块与累计恰好达标、超出一字节及第八块。
+
+在 `8c0b836` 上通过宿主私有 Unix 套接字读取 Go 合成夹具。10、80、200、500 台设备各验证仪表盘、清单、空选择和六设备分析，共 16 份响应。逐份修改名称或占比后，48 个错误样本均被拒绝。本轮未启动客机，以下各节保留原版本的客机记录。
+
 ## J15 会话绑定与失败回收
 
 ImmortalWrt 25.12.2 上，LuCI 控制器在客机内直接执行 `ubus.call` 时不会自动附加登录会话。控制器从当前认证上下文读取 `ctx.authsession`，校验后将其作为 `ubus_rpc_session` 传给首次调用及每次续读。缺失或格式错误时中止回退。HTTP 表单不能指定该字段。直接使用认证 `/ubus/` 时仍由 HTTP 桥提供会话，客户端只传 request 或 cursor。
@@ -50,7 +58,7 @@ python3 tests/router-transport-sessions.py
 
 修复后八次均与各自登录会话匹配。另一会话和无会话本机调用均被拒绝，原会话仍能逐字节还原完整响应。本机独立发起的四块响应摘要也符合预期。连续三次首包断管和一次续读断管均未留下快照，大型管理请求返回 `response_limit` 且只执行一次。该测试使用定长夹具与真实认证、传输路径，未重跑 J14 业务负载。
 
-## J14 实测与复核
+## J14 实测与复核（`202e230`）
 
 `tests/router-transport-checks.py` 无需客机。它会拒绝只含设备键的响应、缺失或错配的独立曲线、错误覆盖与合计、进程缺失或重启、过低可用内存和 OOM 记录。
 

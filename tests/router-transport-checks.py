@@ -1,4 +1,5 @@
 """Negative controls for the transport assertions, no guest required."""
+from copy import deepcopy
 from pathlib import Path
 import runpy
 import unittest
@@ -27,13 +28,24 @@ class Controls(unittest.TestCase):
         data = {'zone': 'UTC', 'devices': [], 'lines': [],
                 'current': dict(args, bytes=dict(down=3600, up=7200), covered=3600,
                                 average=dict(down=1, up=2))}
+        names = ['家庭存储', '书房电脑', '客厅电视', '游戏主机', '平板电脑', '影音服务器']
         for i, key in enumerate(['wan', *args['keys']]):
             down = 3600 - i * 100
             data['lines'].append(dict(key=key, points=[[100, 3700, down, 7200, 3600]]))
             if i:
-                data['devices'].append(dict(key=key, name=key, covered=3600, sharePct=15,
+                data['devices'].append(dict(key=key, name=names[i-1], covered=3600,
+                                            sharePct=100*(down+7200)/62700,
                                             bytes=dict(down=down, up=7200)))
         self.assertEqual(t['validate'](data, 'analytics.report', 6, args), 6)
+        for swap in (False, True):
+            wrong = deepcopy(data)
+            first, second = wrong['devices'][:2]
+            if swap:
+                first['sharePct'], second['sharePct'] = second['sharePct'], first['sharePct']
+            else:
+                first['sharePct'] = 100
+            with self.subTest(swap=swap), self.assertRaisesRegex(ValueError, 'share'):
+                t['validate'](wrong, 'analytics.report', 6, args)
         removed = data['lines'].pop()
         with self.assertRaisesRegex(ValueError, 'selected lines'):
             t['validate'](data, 'analytics.report', 6, args)
@@ -41,6 +53,41 @@ class Controls(unittest.TestCase):
         data['lines'].append(removed)
         with self.assertRaisesRegex(ValueError, 'curve'):
             t['validate'](data, 'analytics.report', 6, args)
+
+    def test_device_names(self):
+        names = ['家庭存储', '书房电脑', '客厅电视', '游戏主机', '平板电脑', '影音服务器',
+                 '智能音箱', '楼上接入点', '工作手机', '打印机', '书房的超长设备名称－' + 'LongDevice'*6,
+                 '家庭终端 012']
+        rows = []
+        for i, name in enumerate(names):
+            key = f'd:02:20:26:00:00:{i:02x}'
+            rows.append(dict(name=name, key=key, members=[key], fresh=True, state='online',
+                             first=1, last=6, online=5, known=5, profile=dict(pinned=i == 0),
+                             group='影音', addresses=[dict(key=key, ip=ip) for ip in
+                                                   (f'192.0.2.{2+i}', f'2001:db8::{1+i:x}')]))
+        self.assertEqual(t['validate']({'devices': rows[::-1]}, 'devices.list', 12, {}), 12)
+        for index, name in [(0, '?'), (10, names[10][:-1]), (11, '家庭终端 013'), (1, names[0])]:
+            wrong = deepcopy(rows)
+            wrong[index]['name'] = name
+            if index == 1:
+                wrong[0]['name'] = names[1]
+            with self.subTest(index=index), self.assertRaisesRegex(ValueError, 'name'):
+                t['validate']({'devices': wrong}, 'devices.list', 12, {})
+
+    def test_ubus_byte_limits(self):
+        def read(blocks):
+            guest = Mock()
+            guest.rpc.side_effect = [[0, dict(response=block, next='a'*48 if i+1 < len(blocks) else '')]
+                                     for i, block in enumerate(blocks)]
+            return t['receive'](guest, '/ubus/', {}, {})
+
+        full = '🌐' * (320*1024//4)
+        tail = 'x' * (128*1024)
+        self.assertEqual(read([full]), full.encode())
+        self.assertEqual(read([full]*6 + [tail]), (full*6 + tail).encode())
+        for blocks in ([full+'x'], ['x', full+'x'], [full]*6 + [tail+'x'], ['x']*8, ['']):
+            with self.subTest(lengths=[len(b.encode()) for b in blocks]), self.assertRaises(ValueError):
+                read(blocks)
 
     def test_memory_evidence(self):
         guest = Mock()
