@@ -391,7 +391,7 @@ func rpcPlugin(args []string, input io.Reader, output io.Writer) error {
 		if err != nil {
 			return errInvalid
 		}
-		return part.encode(output)
+		return part.send(output, runDir, params.Session)
 	}
 	if params.Version == 0 {
 		params.Version = 1

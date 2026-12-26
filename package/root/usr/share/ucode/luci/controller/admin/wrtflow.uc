@@ -31,7 +31,11 @@ function exchange(payload, write) {
 		let lib;
 		try { lib = require('socket'); } catch (e) { lib = null; }
 		if (!lib) {
-			let reply = ubus.call('wrtflow', write ? 'manage' : 'read', { request: payload });
+			// Local ubus.call does not add the authenticated HTTP session.
+			let sid = ctx.authsession;
+			if (!valid(sid, /^[a-f0-9]{32}$/, 32))
+				return null;
+			let reply = ubus.call('wrtflow', write ? 'manage' : 'read', { request: payload, ubus_rpc_session: sid });
 			let chunks = [], total = 0;
 			while (type(reply?.response) == 'string' && length(reply.response)) {
 				total += length(reply.response);
@@ -42,7 +46,7 @@ function exchange(payload, write) {
 					return join('', chunks);
 				if (write || length(chunks) >= 7 || !valid(reply.next, /^[a-f0-9]{48}$/, 48))
 					return null;
-				reply = ubus.call('wrtflow', 'read', { cursor: reply.next });
+				reply = ubus.call('wrtflow', 'read', { cursor: reply.next, ubus_rpc_session: sid });
 			}
 			return null;
 		}

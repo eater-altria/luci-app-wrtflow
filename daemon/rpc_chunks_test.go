@@ -170,3 +170,65 @@ func TestRPCChunkRejectLinks(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+type rpcClosedPipe struct{}
+
+func (rpcClosedPipe) Write([]byte) (int, error) { return 0, io.ErrClosedPipe }
+
+func TestRPCChunkFirstWriteFailure(t *testing.T) {
+	dir := t.TempDir()
+	raw := []byte(`"` + strings.Repeat("x", maxResponse-2) + `"`)
+	for i := 0; i < rpcSlots; i++ {
+		if err := rpcOutput(rpcClosedPipe{}, dir, "A", true, true, raw); err != io.ErrClosedPipe {
+			t.Fatal(err)
+		}
+	}
+	files, err := os.ReadDir(dir)
+	if err != nil || len(files) != 0 {
+		t.Errorf("leaked %d slots: %v", len(files), err)
+	}
+	var wire bytes.Buffer
+	if err := rpcOutput(&wire, dir, "B", true, true, raw); err != nil {
+		t.Fatal(err)
+	}
+	var part rpcPart
+	if json.Unmarshal(wire.Bytes(), &part) != nil || part.Next == "" {
+		t.Fatal("unavailable quota", wire.Len())
+	}
+	joined := part.Response
+	for part.Next != "" {
+		part, err = rpcContinue(dir, "B", part.Next)
+		if err != nil {
+			t.Fatal(err)
+		}
+		joined += part.Response
+	}
+	if joined != string(raw) {
+		t.Fatal("changed response")
+	}
+}
+
+func TestRPCChunkRotatedWriteFailure(t *testing.T) {
+	dir := t.TempDir()
+	other, err := rpcStore(dir, "B", []byte("safe"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	token, err := rpcStore(dir, "A", bytes.Repeat([]byte("z"), rpcPartSize+1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	part, err := rpcContinue(dir, "A", token)
+	if err != nil || part.Next == "" {
+		t.Fatal(err)
+	}
+	if err := part.send(rpcClosedPipe{}, dir, "A"); err != io.ErrClosedPipe {
+		t.Fatal(err)
+	}
+	if files, err := os.ReadDir(dir); err != nil || len(files) != 1 {
+		t.Fatal(files, err)
+	}
+	if tail, err := rpcContinue(dir, "B", other); err != nil || tail.Response != "safe" {
+		t.Fatal(err)
+	}
+}

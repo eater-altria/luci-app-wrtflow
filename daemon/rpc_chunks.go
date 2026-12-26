@@ -36,6 +36,41 @@ func (p rpcPart) encode(out io.Writer) error {
 	return enc.Encode(p)
 }
 
+// Only a successful write publishes the next cursor. Never hold the directory
+// lock across stdout I/O. A reader that already rotated the cursor owns its
+// replacement, so cleanup is confined to this exact session and token.
+func (p rpcPart) send(out io.Writer, dir, session string) (err error) {
+	if p.Next == "" {
+		return p.encode(out)
+	}
+	defer func() {
+		if err == nil {
+			return
+		}
+		lock, lockErr := rpcLock(dir)
+		if lockErr != nil {
+			return
+		} // Expiry remains the fallback.
+		defer lock.Close()
+		path := filepath.Join(dir, rpcName(session, p.Next))
+		if st, statErr := os.Lstat(path); statErr == nil && st.Mode().IsRegular() && rpcOwned(st) {
+			_ = os.Remove(path)
+		}
+	}()
+	// Go terminates on EPIPE to stdout. Write through a duplicate so that
+	// a closed rpcd pipe returns an error and runs the deferred cleanup.
+	if out == os.Stdout {
+		fd, dupErr := syscall.Dup(int(os.Stdout.Fd()))
+		if dupErr != nil {
+			return dupErr
+		}
+		f := os.NewFile(uintptr(fd), "rpcd-output")
+		defer f.Close()
+		out = f
+	}
+	return p.encode(out)
+}
+
 func rpcCut(data []byte) int {
 	n := min(len(data), rpcPartSize)
 	for n < len(data) && n > 0 && !utf8.RuneStart(data[n]) {
@@ -218,5 +253,5 @@ func rpcOutput(out io.Writer, dir, session string, wrapped, read bool, resp []by
 		}
 		part.Next = next
 	}
-	return part.encode(out)
+	return part.send(out, dir, session)
 }
