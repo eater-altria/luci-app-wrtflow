@@ -2,11 +2,14 @@ package main
 
 import (
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"sort"
 	"strings"
+	"syscall"
 )
 
 func syncDirectory(path string) error {
@@ -69,7 +72,15 @@ func (s *Store) check() error {
 		return errors.New("unexpected mount setting")
 	}
 	if strings.HasPrefix(path, "/mnt/") {
-		data, err := os.ReadFile("/proc/self/mountinfo")
+		mounts, err := os.Open("/proc/self/mountinfo")
+		if err != nil {
+			return err
+		}
+		data, err := io.ReadAll(io.LimitReader(mounts, 4*MiB+1))
+		mounts.Close()
+		if len(data) > 4*MiB {
+			return errDirectoryLimit
+		}
 		if err != nil {
 			return err
 		}
@@ -119,20 +130,27 @@ func (s *Store) compactDay(files []segment, d, now int64) error {
 		}
 		for _, v := range r.Values {
 			if v.Key != "wan" {
+				if _, ok := h.entities[v.Key]; !ok && len(h.entities) >= maxEntities {
+					return errSegmentLimit
+				}
 				h.entities[v.Key] = a.Entities[v.Key]
 			}
 		}
 		h.insert(0, r, a.Peaks[r.Start])
 		return nil
 	}}
-	for _, f := range files {
-		if f.start < d || f.start >= d+day {
-			continue
+	first := sort.Search(len(files), func(i int) bool { return files[i].start >= d })
+	for _, f := range files[first:] {
+		if f.start >= d+day {
+			break
 		}
 		if err := order.before(f); err != nil {
 			return err
 		}
-		a, err := readArchive(f)
+		a, err := s.readLive(f)
+		if errors.Is(err, errQuarantined) || os.IsNotExist(err) && f.width == day {
+			continue
+		}
 		if err != nil {
 			return err
 		}
@@ -161,7 +179,7 @@ func dailyHistory(d, now int64) *History {
 	return newHistory(90)
 }
 func (s *Store) repack(f segment, now int64) error {
-	a, err := readArchive(f)
+	a, err := s.readLive(f)
 	if err != nil {
 		return err
 	}
@@ -176,43 +194,86 @@ func (s *Store) repack(f segment, now int64) error {
 	return s.write(h, f.start, day)
 }
 
-// Only reclaim private scratch names during startup, before the first writer.
-func (s *Store) cleanPending(backupsOnly bool) error {
-	entries, err := os.ReadDir(s.dir)
+const (
+	dirBatch          = 128
+	maxStorageEntries = 65536
+	maxSegmentFiles   = 49152
+)
+
+var errDirectoryLimit = errors.New("storage directory limit exceeded")
+
+// A scan either visits every entry or fails. Never treat a truncated
+// inventory as a complete backup, or use it to choose quota victims.
+func scanStorage(path string, budget *int, visit func(os.DirEntry) error) error {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_DIRECTORY, 0)
 	if err != nil {
 		return err
 	}
-	for _, e := range entries {
+	defer f.Close()
+	for {
+		batch, err := f.ReadDir(dirBatch)
+		if err != nil && err != io.EOF {
+			return err
+		}
+		if len(batch) > *budget {
+			return errDirectoryLimit
+		}
+		*budget -= len(batch)
+		for _, e := range batch {
+			if e2 := visit(e); e2 != nil {
+				return e2
+			}
+		}
+		if err == io.EOF {
+			return nil
+		}
+	}
+}
+
+// Only reclaim private scratch names during startup. Finish enumeration
+// before deleting entries so a directory cursor never skips a sibling.
+func (s *Store) cleanPending(backupsOnly bool) error {
+	budget := maxStorageEntries
+	var remove []string
+	err := scanStorage(s.dir, &budget, func(e os.DirEntry) error {
 		name := e.Name()
 		if (backupsOnly || !scratchName.MatchString(name)) && !abandonedBackup.MatchString(name) {
-			continue
+			return nil
 		}
 		path := filepath.Join(s.dir, name)
 		if e.Type().IsRegular() && (strings.HasPrefix(name, ".pending-") || abandonedBackup.MatchString(name)) {
-			if err = os.Remove(path); err != nil {
-				return err
-			}
+			remove = append(remove, path)
 		}
 		if e.IsDir() && strings.HasPrefix(name, ".stage-") {
-			files, err := os.ReadDir(path)
+			empty := true
+			err := scanStorage(path, &budget, func(f os.DirEntry) error {
+				if !segmentName.MatchString(f.Name()) || !f.Type().IsRegular() {
+					empty = false
+					return nil
+				}
+				remove = append(remove, filepath.Join(path, f.Name()))
+				return nil
+			})
 			if err != nil {
 				return err
 			}
-			empty := true
-			for _, f := range files {
-				if !segmentName.MatchString(f.Name()) || !f.Type().IsRegular() {
-					empty = false
-					continue
-				}
-				if err = os.Remove(filepath.Join(path, f.Name())); err != nil {
-					return err
-				}
-			}
 			if empty {
-				if err = os.Remove(path); err != nil {
-					return err
-				}
+				remove = append(remove, path)
 			}
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	if len(remove) > 0 {
+		if err = s.check(); err != nil {
+			return err
+		}
+	}
+	for _, path := range remove {
+		if err = os.Remove(path); err != nil {
+			return err
 		}
 	}
 	return nil

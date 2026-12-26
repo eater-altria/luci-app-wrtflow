@@ -3,15 +3,15 @@ package main
 import (
 	"bytes"
 	"compress/gzip"
+	"container/list"
 	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
-	"slices"
-
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -31,10 +31,11 @@ type Store struct {
 	retention                    int64
 	readings, frames             int
 	limit                        int64
-	saved, usage                 int64
+	saved, usage, earliest       int64
 	pruned, damaged              bool
 	writtenBytes                 int64
 	syncDir                      func(string) error
+	checkSpace                   func(string, int64) error
 	retry                        *renameReceipt
 	replay                       *shardReplay
 }
@@ -72,23 +73,20 @@ func (s *Store) files() ([]segment, error) {
 	if err := s.check(); err != nil {
 		return nil, err
 	}
-	entries, err := os.ReadDir(s.dir)
-	if err != nil {
-		return nil, err
-	}
 	var files []segment
 	var total int64
-	for _, e := range entries {
+	budget := maxStorageEntries
+	err := scanStorage(s.dir, &budget, func(e os.DirEntry) error {
 		name := e.Name()
 		if !segmentName.MatchString(name) {
-			continue
+			return nil
 		}
 		if !e.Type().IsRegular() {
-			return nil, errors.New("unsafe segment")
+			return errors.New("unsafe segment")
 		}
 		st, err := e.Info()
 		if err != nil {
-			return nil, err
+			return err
 		}
 		t, _ := strconv.ParseInt(name[2:12], 10, 64)
 		width := hour
@@ -98,11 +96,21 @@ func (s *Store) files() ([]segment, error) {
 			width = shardWidth
 		}
 		if t%width != 0 {
-			continue
+			return nil
+		}
+		if len(files) >= maxSegmentFiles {
+			return errDirectoryLimit
+		}
+		if st.Size() < 0 || st.Size() > (1<<63-1)/maxSegmentFiles-4095 {
+			return errors.New("invalid segment size")
 		}
 		allocated := (st.Size() + 4095) / 4096 * 4096
 		total += allocated
 		files = append(files, segment{filepath.Join(s.dir, name), t, width, allocated})
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
 	sort.Slice(files, func(i, j int) bool {
 		if files[i].start != files[j].start {
@@ -114,14 +122,33 @@ func (s *Store) files() ([]segment, error) {
 	return files, nil
 }
 
-func readArchive(f segment) (storedArchive, error) {
-	var a storedArchive
-	file, err := os.OpenFile(f.path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+// Preserve underlying read errors even if a higher-level decoder reports
+// malformed JSON or a failed checksum after a short device read.
+type segmentReader struct {
+	*os.File
+	failure error
+}
+
+func (r *segmentReader) Read(p []byte) (int, error) {
+	n, err := r.File.Read(p)
+	if err != nil && err != io.EOF {
+		r.failure = err
+	}
+	return n, err
+}
+func readArchive(f segment) (a storedArchive, err error) {
+	file, err := regular(f.path)
 	if err != nil {
 		return a, err
 	}
 	defer file.Close()
-	gz, err := gzip.NewReader(file)
+	reader := &segmentReader{File: file}
+	defer func() {
+		if reader.failure != nil {
+			err = reader.failure
+		}
+	}()
+	gz, err := gzip.NewReader(reader)
 	if err != nil {
 		return a, err
 	}
@@ -129,6 +156,9 @@ func readArchive(f segment) (storedArchive, error) {
 	err = decodeArchive(gz, &a)
 	if err != nil {
 		return a, err
+	}
+	if a.Version > 2 {
+		return a, errUnknownVersion
 	}
 	if (a.Version != 1 && a.Version != 2) || len(a.Frames) == 0 || len(a.Entities) > maxEntities {
 		return a, errors.New("invalid archive header")
@@ -188,6 +218,10 @@ func (s *Store) load(h *History, now int64) error {
 	if err != nil {
 		return err
 	}
+	s.earliest = 0
+	cut := now - h.retention
+	lower := bucketStart(cut, steps[len(h.tiers)-1])
+	index := newRecoveryIndex(h)
 	s.saved = 0
 	h.sampleDuration = 0
 	h.latestTiming = sampleTiming{}
@@ -199,40 +233,32 @@ func (s *Store) load(h *History, now int64) error {
 	// A completed daily snapshot supersedes the hours even if power failed
 	// before they were unlinked. Never replay any interval twice.
 	order := archiveOrder{emit: func(a storedArchive, r Frame) error {
-		if r.Start < h.last() || r.End > now || r.End <= now-h.retention {
+		if r.Start < h.last() || r.End > now || r.End <= lower {
 			return nil
 		}
-		p := a.Peaks[r.Start]
-		values := r.Values[:0]
+		if r.End > cut {
+			if s.earliest == 0 {
+				s.earliest = max(r.Start, cut)
+			}
+			s.saved = r.End
+		}
 		for _, v := range r.Values {
 			if v.Key != "wan" {
-				e := a.Entities[v.Key]
-				prev, ok := h.entities[v.Key]
-				if !ok && len(h.entities) >= maxEntities {
-					h.limited = true
-					p = nil
-					continue
-				}
-				if e.Seen >= prev.Seen {
-					e.Present = false
-					h.entities[v.Key] = e
-				}
+				index.observe(a.Entities[v.Key])
 			}
-			values = append(values, v)
 		}
-		r.Values = values
+		p := a.Peaks[r.Start]
 		level := 0
 		for level < len(h.tiers)-1 && r.End <= now-ages[level] {
 			level++
 		}
 		h.insert(len(h.tiers)-1-level, r, p)
-		h.trim(now)
-		s.saved = r.End
+		h.reduce(lower)
 		return nil
 	}}
 	days := map[int64]bool{}
 	for _, f := range entries {
-		if f.start+f.width <= now-h.retention || days[f.start/day] {
+		if f.start+f.width <= lower || days[f.start/day] {
 			continue
 		}
 		if f.width == shardWidth && f.start/hour == now/hour {
@@ -244,24 +270,12 @@ func (s *Store) load(h *History, now int64) error {
 		if err := order.before(f); err != nil {
 			return err
 		}
-		a, err := readArchive(f)
-		if err != nil {
-			s.damaged = true
-			logErr("archive "+filepath.Base(f.path), err)
-			var ioErr *os.PathError
-			if !errors.As(err, &ioErr) {
-				quarantine, err := os.MkdirTemp(s.dir, ".damaged-")
-				if err != nil {
-					return err
-				}
-				if err = os.Rename(f.path, filepath.Join(quarantine, filepath.Base(f.path))); err != nil {
-					return err
-				}
-				if err = syncDirectory(s.dir); err != nil {
-					return err
-				}
-			}
+		a, err := s.readLive(f)
+		if errors.Is(err, errQuarantined) {
 			continue
+		}
+		if err != nil {
+			return err
 		}
 		if f.width == day {
 			days[f.start/day] = true
@@ -273,6 +287,8 @@ func (s *Store) load(h *History, now int64) error {
 	if err = order.flush(); err != nil {
 		return err
 	}
+	index.finish()
+	h.trim(now)
 	h.durable.Store(s.saved)
 	return nil
 }
@@ -330,11 +346,18 @@ func (s *Store) write(h *History, start, width int64) error {
 			return err
 		}
 		if _, err := os.Lstat(path); err == nil {
-			old, err := readArchive(segment{path, start, width, 0})
-			if err != nil {
+			old, err := s.readLive(segment{path, start, width, 0})
+			if errors.Is(err, errQuarantined) {
+				// Reconstitute an unsharded hour from the retained live rows when possible.
+				if width == hour {
+					from = start
+				}
+			} else if err != nil {
 				return err
 			}
-			a = old
+			if err == nil {
+				a = old
+			}
 			a.Version = 2
 			if a.Peaks == nil {
 				a.Peaks = map[int64][]peakRate{}
@@ -399,7 +422,7 @@ func (s *Store) write(h *History, start, width int64) error {
 		}
 	}
 	if len(a.Entities) > maxEntities {
-		return errors.New("too many archive entities")
+		return errSegmentLimit
 	}
 	for k, v := range a.Entities {
 		if v.Key != k {
@@ -410,7 +433,14 @@ func (s *Store) write(h *History, start, width int64) error {
 	if err != nil {
 		return err
 	}
-	if err = freeSpace(s.dir, int64(buf.Len())); err != nil {
+	space := s.checkSpace
+	if space == nil {
+		space = freeSpace
+	}
+	if err = space(s.dir, int64(buf.Len())); err != nil {
+		if errors.Is(err, syscall.ENOSPC) || errors.Is(err, syscall.EDQUOT) {
+			return errors.Join(errStorageReserve, err)
+		}
 		return err
 	}
 	if err := s.check(); err != nil {
@@ -451,6 +481,10 @@ func (s *Store) prune(h *History, now int64, compact bool) error {
 	if err != nil {
 		return err
 	}
+	files, err = s.discard(files, now-h.retention, false)
+	if err != nil {
+		return err
+	}
 	// Compact old hour files once per UTC day. The replacement is durable
 	// before any source file is removed.
 	if compact || s.usage > s.limit {
@@ -462,7 +496,9 @@ func (s *Store) prune(h *History, now int64, compact bool) error {
 		deferred := map[int64]bool{}
 		for _, f := range files {
 			if f.width == day && compact && (f.start+day == (now/day-90)*day || f.start+day == (now/day-365)*day) {
-				if err := s.repack(f, now); err != nil {
+				if err := s.repack(f, now); errors.Is(err, errStorageReserve) || errors.Is(err, errSegmentLimit) || errors.Is(err, errQuarantined) {
+					continue
+				} else if err != nil {
 					return err
 				}
 				done[f.start] = true
@@ -476,7 +512,7 @@ func (s *Store) prune(h *History, now int64, compact bool) error {
 			}
 			if !done[d] {
 				if err := s.compactDay(files, d, now); err != nil {
-					if errors.Is(err, errSegmentLimit) {
+					if errors.Is(err, errSegmentLimit) || errors.Is(err, errStorageReserve) {
 						deferred[d] = true
 						continue
 					}
@@ -487,32 +523,79 @@ func (s *Store) prune(h *History, now int64, compact bool) error {
 			if err := s.check(); err != nil {
 				return err
 			}
-			if err := os.Remove(f.path); err != nil {
+			if err := os.Remove(f.path); err != nil && !os.IsNotExist(err) {
 				return err
 			}
 		}
-		if len(done) > 0 {
+		if len(done) > 0 || s.damaged {
 			files, err = s.files()
 			if err != nil {
 				return err
 			}
 		}
 	}
+	return s.enforceQuota(files, now-h.retention, now)
+}
+
+// Remove only expired files before a write. At quota enforcement time
+// remove the oldest remaining files until the footprint is within budget.
+func (s *Store) discard(files []segment, cut int64, quota bool) ([]segment, error) {
+	keep := files[:0]
 	for _, f := range files {
-		outdated := f.start+f.width <= now-h.retention
-		if !outdated && s.usage <= s.limit {
+		expired := f.start+f.width <= cut
+		if !expired && (!quota || s.usage <= s.limit) {
+			keep = append(keep, f)
 			continue
 		}
-		if !outdated {
-			s.pruned = true
-		}
 		if err := s.check(); err != nil {
-			return err
+			return nil, err
 		}
 		if err := os.Remove(f.path); err != nil {
-			return err
+			return nil, err
+		}
+		if !expired {
+			s.pruned = true
 		}
 		s.usage -= f.bytes
+	}
+	return keep, nil
+}
+
+func (s *Store) enforceQuota(files []segment, cut, now int64) error {
+	kept, err := s.discard(files, cut, true)
+	if err != nil {
+		return err
+	}
+	// File starts are bucket boundaries, not observations. A rewind may
+	// also place an earlier row in a shard sorted after the hour prefix.
+	s.earliest = 0
+	var coveredUntil int64
+	for _, f := range kept {
+		if f.start < coveredUntil {
+			continue
+		}
+		if f.start > now || s.earliest != 0 && f.start >= s.earliest {
+			break
+		}
+		a, err := s.readLive(f)
+		if errors.Is(err, errQuarantined) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		for _, r := range a.Frames {
+			if r.End <= cut || r.End > now {
+				continue
+			}
+			if first := max(cut, r.Start); s.earliest == 0 || first < s.earliest {
+				s.earliest = first
+			}
+			break
+		}
+		if f.width == day {
+			coveredUntil = f.start + day
+		}
 	}
 	return nil
 }
@@ -529,6 +612,45 @@ func (s *Store) save(h *History, now int64, compact bool) error {
 	if err := s.confirmRename(h); err != nil {
 		return err
 	}
+	if h.last() <= s.saved && s.replay == nil {
+		return s.prune(h, now, compact)
+	}
+	files, err := s.files()
+	if err != nil {
+		return err
+	}
+	files, err = s.discard(files, now-h.retention, false)
+	if err != nil {
+		return err
+	}
+	err = s.saveNext(h, now, compact, files)
+	if err == nil || s.retry != nil {
+		return err
+	}
+	if !errors.Is(err, errStorageReserve) && !errors.Is(err, syscall.ENOSPC) && !errors.Is(err, syscall.EDQUOT) {
+		return err
+	}
+	// Low space can prevent even a temporary checkpoint. Quota cleanup
+	// must remain possible without another write or a successful rollup.
+	current, scanErr := s.files()
+	if scanErr != nil {
+		return errors.Join(err, scanErr)
+	}
+	before := s.usage
+	if e := s.enforceQuota(current, now-h.retention, now); e != nil {
+		return errors.Join(err, e)
+	}
+	if s.usage >= before {
+		return err
+	}
+	remaining, e := s.files()
+	if e != nil {
+		return e
+	}
+	return s.saveNext(h, now, compact, remaining)
+}
+
+func (s *Store) saveNext(h *History, now int64, compact bool, files []segment) error {
 	if r := s.replay; r != nil {
 		if s.saved < r.end {
 			if err := s.writeShards(r.history, r.start, r.end); err != nil {
@@ -540,17 +662,14 @@ func (s *Store) save(h *History, now int64, compact bool) error {
 	}
 	last := h.last()
 	if last > s.saved {
-		files, err := s.files()
-		if err != nil {
-			return err
-		}
+		var err error
 		split := map[int64]bool{}
 		for _, f := range files {
 			if f.width == shardWidth {
 				split[f.start/hour*hour] = true
 			}
 		}
-		for start := max(h.first(), s.saved) / hour * hour; start < last; start += hour {
+		for start := max(h.first(), s.saved, now-h.retention) / hour * hour; start < last; start += hour {
 			if !split[start] {
 				err = s.write(h, start, hour)
 				if err == nil {
@@ -690,14 +809,17 @@ func (s *Store) saveShards(h *History, start, last int64) error {
 func (s *Store) writeShards(h *History, start, last int64) error {
 	prefix := filepath.Join(s.dir, fileName(start, hour))
 	if _, err := os.Lstat(prefix); err == nil {
-		a, err := readArchive(segment{prefix, start, hour, 0})
-		if err != nil {
+		a, err := s.readLive(segment{prefix, start, hour, 0})
+		if err != nil && !errors.Is(err, errQuarantined) {
 			return err
 		}
 		// The prefix may contain future measurements after a clock reset.
 		// Test actual half-open intervals, not the end of the whole file.
 		from := max(s.saved, start)
-		to := min(last, a.Frames[len(a.Frames)-1].End)
+		to := from
+		if err == nil {
+			to = min(last, a.Frames[len(a.Frames)-1].End)
+		}
 		conflict := false
 		if from < to {
 			h.visit(from, to, func(r Frame) {
@@ -723,4 +845,163 @@ func (s *Store) writeShards(h *History, start, last int64) error {
 		h.durable.Store(s.saved)
 	}
 	return nil
+}
+
+// Only the index is bounded by entity count during recovery. Choose keys
+// in chronological order, then filter the retained rows once, so a new MAC
+// cannot force a scan of the entire history on each observation.
+type recoveryIndex struct {
+	h            *History
+	positions    map[string]*list.Element
+	recent, base list.List
+	overflow     bool
+}
+
+func newRecoveryIndex(h *History) *recoveryIndex {
+	idx := &recoveryIndex{h: h, positions: make(map[string]*list.Element)}
+	for _, e := range h.entities {
+		idx.observe(e)
+	}
+	return idx
+}
+
+func (idx *recoveryIndex) observe(e Entity) {
+	key := e.Key
+	queue := &idx.recent
+	if strings.HasPrefix(key, "i:") || key == "router" || key == "devices" || key == "ipv4" || key == "ipv6" || key == "lan" || key == "unattributed" {
+		queue = &idx.base
+	}
+	if pos := idx.positions[key]; pos != nil {
+		queue.MoveToBack(pos)
+		if e.Seen < idx.h.entities[key].Seen {
+			return
+		}
+	} else {
+		if len(idx.positions) >= maxEntities {
+			idx.overflow = true
+			victim := &idx.recent
+			if victim.Len() == 0 {
+				if queue == victim {
+					return
+				}
+				victim = &idx.base
+			}
+			dropped := victim.Remove(victim.Front()).(string)
+			delete(idx.positions, dropped)
+			delete(idx.h.entities, dropped)
+		}
+		idx.positions[key] = queue.PushBack(key)
+	}
+	e.Present = false
+	idx.h.entities[key] = e
+}
+
+func (idx *recoveryIndex) finish() {
+	if !idx.overflow {
+		return
+	}
+	h := idx.h
+	h.limited = true
+	for _, rows := range h.orderedTiers() {
+		for i, f := range rows {
+			missing, partial := false, false
+			for _, v := range f.Values {
+				if v.Key != "wan" && idx.positions[v.Key] == nil {
+					missing = true
+					if strings.HasPrefix(v.Key, "d:") {
+						partial = true
+						break
+					}
+				}
+			}
+			if !missing {
+				continue
+			}
+			// A sparse device row is only meaningful with complete client coverage.
+			// Do not let a subset appear as a measured aggregate or as idle clients.
+			values := make([]Value, 0, min(len(f.Values), maxEntities+1))
+			p := h.peaks[f.Start]
+			var rates []peakRate
+			if len(p) > 0 {
+				rates = make([]peakRate, 0, cap(values)+1)
+			}
+			for j, v := range f.Values {
+				if v.Key != "wan" && idx.positions[v.Key] == nil || partial && (strings.HasPrefix(v.Key, "d:") || v.Key == "devices") {
+					continue
+				}
+				values = append(values, v)
+				if len(p) > 0 {
+					rates = append(rates, p[j])
+				}
+			}
+			if len(p) > 0 {
+				var sum peakRate
+				if !partial {
+					sum = p[len(f.Values)]
+				}
+				h.peaks[f.Start] = append(rates, sum)
+			}
+			h.readings -= len(f.Values) - len(values)
+			rows[i].Values = values
+			rows[i].Clients = f.Clients && !partial
+		}
+	}
+}
+
+var errQuarantined = errors.New("damaged segment quarantined")
+var errUnknownVersion = errors.New("unsupported archive version")
+
+// Only live Store operations may quarantine files. Backup verification and
+// migration use readArchive directly and never change their sources.
+func (s *Store) readLive(f segment) (storedArchive, error) {
+	a, err := readArchive(f)
+	if err == nil {
+		return a, nil
+	}
+	var pathErr *os.PathError
+	if errors.As(err, &pathErr) || errors.Is(err, errUnknownVersion) || errors.Is(err, invalidBackup) {
+		return storedArchive{}, err
+	}
+	before, e := os.Lstat(f.path)
+	if e != nil {
+		return storedArchive{}, e
+	}
+	if !before.Mode().IsRegular() {
+		return storedArchive{}, err
+	}
+	// Confirm a repeatable format error on the same regular file. A transient
+	// short read, a device error or a concurrent replacement must never move it.
+	again, e := readArchive(f)
+	if e == nil {
+		return again, nil
+	}
+	if errors.As(e, &pathErr) || e.Error() != err.Error() {
+		return storedArchive{}, e
+	}
+	if e = s.check(); e != nil {
+		return storedArchive{}, e
+	}
+	dir, e := os.MkdirTemp(s.dir, ".damaged-")
+	if e != nil {
+		return storedArchive{}, e
+	}
+	current, e := os.Lstat(f.path)
+	if e != nil || !os.SameFile(current, before) || current.Size() != before.Size() || !current.ModTime().Equal(before.ModTime()) {
+		_ = os.Remove(dir)
+		return storedArchive{}, errors.New("segment changed during validation")
+	}
+	if e = os.Rename(f.path, filepath.Join(dir, filepath.Base(f.path))); e != nil {
+		_ = os.Remove(dir)
+		return storedArchive{}, e
+	}
+	s.damaged = true
+	s.usage = max(0, s.usage-f.bytes)
+	logErr("archive "+filepath.Base(f.path), err)
+	if e = syncDirectory(dir); e != nil {
+		return storedArchive{}, e
+	}
+	if e = syncDirectory(s.dir); e != nil {
+		return storedArchive{}, e
+	}
+	return storedArchive{}, errQuarantined
 }

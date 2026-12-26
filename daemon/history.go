@@ -179,6 +179,8 @@ type sampleTiming struct {
 }
 
 type History struct {
+	// Repeated cuts of the oldest interval must use the original denominator.
+	retentionBase                      Frame
 	restoreBoundary                    int64
 	sampleDuration                     float64 // one-shot monotonic input from the sampler
 	latestTiming                       sampleTiming
@@ -325,12 +327,41 @@ func (h *History) age(now int64) {
 }
 
 func (h *History) trim(now int64) {
-	for len(h.reserve) > 0 && h.reserve[0].End <= max(h.durable.Load(), now-h.retention) {
+	cut := now - h.retention
+	h.reduce(cut)
+	if h.retentionBase.End <= cut {
+		h.retentionBase = Frame{}
+	}
+	for _, rows := range h.orderedTiers() {
+		if len(rows) == 0 {
+			continue
+		}
+		f := rows[0]
+		if f.Start >= cut {
+			return
+		}
+		if h.retentionBase.End != f.End {
+			h.retentionBase = f
+		}
+		row := clip(h.retentionBase, cut, f.End)
+		p := h.peaks[f.Start]
+		delete(h.peaks, f.Start)
+		if len(p) > 0 {
+			h.peaks[cut] = within(p, row)
+		}
+		rows[0] = row
+		return
+	}
+}
+
+// Loading may still append to the first rollup. Finish it before clipping.
+func (h *History) reduce(cut int64) {
+	for len(h.reserve) > 0 && h.reserve[0].End <= max(h.durable.Load(), cut) {
 		h.dropReserve()
 	}
 	n := 0
 	for t := range h.tiers {
-		for len(h.tiers[t]) > 0 && h.tiers[t][0].End <= now-h.retention {
+		for len(h.tiers[t]) > 0 && h.tiers[t][0].End <= cut {
 			h.pop(t)
 		}
 		n += len(h.tiers[t])

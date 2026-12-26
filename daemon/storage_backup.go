@@ -18,13 +18,15 @@ var invalidBackup = errors.New("invalid backup")
 
 const journal = ".restore.wfb"
 
+var errStorageReserve = errors.New("storage reserve reached")
+
 func freeSpace(dir string, n int64) error {
 	var fs syscall.Statfs_t
 	if err := syscall.Statfs(dir, &fs); err != nil {
 		return err
 	}
 	if uint64(fs.Bavail)*uint64(fs.Bsize) < uint64(n+reserve) {
-		return errors.New("storage reserve reached")
+		return errStorageReserve
 	}
 	return nil
 }
@@ -194,7 +196,7 @@ func (s *Store) unpack(path, dir string, now int64) error {
 	defer in.Close()
 	var magic [4]byte
 	var count uint32
-	if _, err = io.ReadFull(in, magic[:]); err != nil || string(magic[:]) != "WFB1" || binary.Read(in, binary.BigEndian, &count) != nil || int64(count) > s.limit/4096 {
+	if _, err = io.ReadFull(in, magic[:]); err != nil || string(magic[:]) != "WFB1" || binary.Read(in, binary.BigEndian, &count) != nil || count > maxSegmentFiles || int64(count) > s.limit/4096 {
 		return invalidBackup
 	}
 	var usage int64
