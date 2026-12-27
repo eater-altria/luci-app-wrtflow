@@ -10,12 +10,12 @@ WRTFlow 运行在 OpenWrt 和 ImmortalWrt 路由器上，用来持续记录家�
 
 ## 下载与安装
 
-[WRTFlow v2.0.2](https://github.com/eater-altria/luci-app-wrtflow/releases/tag/v2.0.2) 当前软件包版本为 `2.0.2-r1`。由于安装包未签名，安装前请先对照 [SHA256SUMS](https://github.com/eater-altria/luci-app-wrtflow/releases/download/v2.0.2/SHA256SUMS) 核对校验值。
+[WRTFlow v2.0.3](https://github.com/eater-altria/luci-app-wrtflow/releases/tag/v2.0.3) 当前软件包版本为 `2.0.3-r1`。由于安装包未签名，安装前请先对照 [SHA256SUMS](https://github.com/eater-altria/luci-app-wrtflow/releases/download/v2.0.3/SHA256SUMS) 核对校验值。
 
 | 处理器与固件架构 | 使用 apk 的固件 | 使用 opkg 的固件 |
 | --- | --- | --- |
-| ARM64 · `aarch64_generic` | [APK](https://github.com/eater-altria/luci-app-wrtflow/releases/download/v2.0.2/luci-app-wrtflow-2.0.2-r1.aarch64_generic.apk) | [IPK](https://github.com/eater-altria/luci-app-wrtflow/releases/download/v2.0.2/luci-app-wrtflow_2.0.2-r1_aarch64_generic.ipk) |
-| x86-64 · `x86_64` | [APK](https://github.com/eater-altria/luci-app-wrtflow/releases/download/v2.0.2/luci-app-wrtflow-2.0.2-r1.x86_64.apk) | [IPK](https://github.com/eater-altria/luci-app-wrtflow/releases/download/v2.0.2/luci-app-wrtflow_2.0.2-r1_x86_64.ipk) |
+| ARM64 · `aarch64_generic` | [APK](https://github.com/eater-altria/luci-app-wrtflow/releases/download/v2.0.3/luci-app-wrtflow-2.0.3-r1.aarch64_generic.apk) | [IPK](https://github.com/eater-altria/luci-app-wrtflow/releases/download/v2.0.3/luci-app-wrtflow_2.0.3-r1_aarch64_generic.ipk) |
+| x86-64 · `x86_64` | [APK](https://github.com/eater-altria/luci-app-wrtflow/releases/download/v2.0.3/luci-app-wrtflow-2.0.3-r1.x86_64.apk) | [IPK](https://github.com/eater-altria/luci-app-wrtflow/releases/download/v2.0.3/luci-app-wrtflow_2.0.3-r1_x86_64.ipk) |
 
 1. 先确认固件架构：apk 固件执行 `cat /etc/apk/arch`，opkg 固件执行 `opkg print-architecture`，严格按输出的完整架构名选包，不要强行跨架构安装。
 2. 安装前对照[安装与回滚指南](MIGRATION.md)检查依赖、剩余空间和校验值。如果你之前装过 1.x，务必先备份原安装包、配置和完整历史再覆盖升级——2.x 会原样保留 1.x 的旧数据，自己另建一套运行副本，升级前后两份采样不会自动合并。

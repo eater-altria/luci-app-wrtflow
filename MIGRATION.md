@@ -4,6 +4,10 @@
 
 **升级前一定先把旧包、原始历史目录和配套私有状态留好，等完成两次重启核验后再决定要不要清理。** 本文所有命令都在路由器本机的 root Shell 里运行，示例中的路径、包名和校验值记得按实际情况替换。哪一步报错就立刻停下查清楚，别硬往下跑。另外，停机期间不会采样，历史数据里会留出一段空档。
 
+### 从 2.0.2 升级到 2.0.3
+
+本次更新调整流量图的事件显示，配置与历史格式不变。备份后安装同架构的 `2.0.3-r1`，刷新 LuCI 页面即可。需要回退时按下文恢复原包。
+
 ### 从 2.0.1 升级到 2.0.2
 
 按第 2 节保留停机快照和旧包后，原位安装同架构的 `2.0.2-r1`。配置与原始历史格式保持兼容。安装后刷新浏览器并重新登录 LuCI，检查原有时间窗和新增采样。无需重拨或重启路由器。
@@ -32,7 +36,7 @@ fi
 
 插件依赖 `luci-base`、`luci-mod-status`、`ucode-mod-fs`、`nftables-json`、`kmod-nft-core`、`rpcd` 和 `ucode-mod-ubus`，请从与当前固件和内核匹配的软件源补齐。动手前先看一眼磁盘剩余空间，确保放得下安装包、解包文件和历史副本。
 
-把可信来源的安装包传到 `/tmp/`。下面以 `2.0.2-r1` 为例（APK 示例会自动读取本机架构，IPK 示例按 x86-64 演示），实际操作时核对好包名和版本。SHA-256 校验值要从可信发布页或自己的构建记录里单独核对。升级前也顺手把当前在跑的旧版本安装包和校验值备一份到路由器外面，方便真要回退时直接用。
+把可信来源的安装包传到 `/tmp/`。下面以 `2.0.3-r1` 为例（APK 示例会自动读取本机架构，IPK 示例按 x86-64 演示），实际操作时核对好包名和版本。SHA-256 校验值要从可信发布页或自己的构建记录里单独核对。升级前也顺手把当前在跑的旧版本安装包和校验值备一份到路由器外面，方便真要回退时直接用。
 
 ## 2. 升级或恢复前做停机快照
 
@@ -125,7 +129,7 @@ uci -q get wrtflow.main.mount
 (
     set -eu
     cd /tmp
-    PKG="luci-app-wrtflow-2.0.2-r1.$(cat /etc/apk/arch).apk"
+    PKG="luci-app-wrtflow-2.0.3-r1.$(cat /etc/apk/arch).apk"
     SHA='替换为该文件的64位十六进制SHA256'
     printf '%s  %s\n' "$SHA" "$PKG" | sha256sum -c -
     apk --no-network add -s --allow-untrusted "./$PKG"
@@ -138,7 +142,7 @@ uci -q get wrtflow.main.mount
 (
     set -eu
     cd /tmp
-    PKG="luci-app-wrtflow-2.0.2-r1.$(cat /etc/apk/arch).apk"
+    PKG="luci-app-wrtflow-2.0.3-r1.$(cat /etc/apk/arch).apk"
     SHA='替换为该文件的64位十六进制SHA256'
     printf '%s  %s\n' "$SHA" "$PKG" | sha256sum -c -
     apk --no-network add --allow-untrusted "./$PKG"
@@ -151,7 +155,7 @@ uci -q get wrtflow.main.mount
 (
     set -eu
     cd /tmp
-    PKG='luci-app-wrtflow_2.0.2-r1_x86_64.ipk'
+    PKG='luci-app-wrtflow_2.0.3-r1_x86_64.ipk'
     SHA='替换为该文件的64位十六进制SHA256'
     printf '%s  %s\n' "$SHA" "$PKG" | sha256sum -c -
     opkg install "./$PKG"
