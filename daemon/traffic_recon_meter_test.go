@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"net/netip"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -57,13 +58,13 @@ func TestReconciliationPacketEvidence(t *testing.T) {
 }
 
 func testCarrierSample() edgePacketSample {
-	a := edgePacketSample{map[string]uint64{"pwdown": 0, "pwup": 0, "pfc": 0}, map[string]uint64{"pwdown": 0, "pwup": 0, "pfc": 0}}
+	a := edgePacketSample{map[string]uint64{"pwdown": 0, "pwup": 0, "pfc": 0, "pmismatch": 0}, map[string]uint64{"pwdown": 0, "pwup": 0, "pfc": 0, "pmismatch": 0}}
 	for _, dir := range []string{"d", "u"} {
 		for n := 20; n < 46; n++ {
 			k := fmt.Sprintf("lp%s%d", dir, n)
 			a.data[k], a.packets[k] = 0, 0
 		}
-		for n := 20; n < 38; n++ {
+		for n := 20; n < 46; n++ {
 			k := fmt.Sprintf("ps%s%d", dir, n)
 			a.data[k], a.packets[k] = 0, 0
 		}
@@ -297,5 +298,43 @@ func TestReconciliationLocalReset(t *testing.T) {
 		} else if len(o.Entities) != 0 {
 			t.Fatal(mode, o)
 		}
+	}
+}
+
+func TestReconciliationPreEncapsulationPadding(t *testing.T) {
+	for _, down := range []bool{true, false} {
+		name, prefix, header := "pwup", "psu", uint64(22)
+		if down {
+			name, prefix, header = "pwdown", "psd", 8
+		}
+		for size := 20; size < 46; size++ {
+			for ipPad := size; ipPad <= 46; ipPad++ {
+				prev, cur := testCarrierSample(), testCarrierSample()
+				short := prefix + strconv.Itoa(size)
+				cur.data[name], cur.data[short] = uint64(ipPad)+header, uint64(ipPad)+header
+				cur.packets[name], cur.packets[short] = 1, 1
+				got, ok := cur.payload(prev, down, time.Second)
+				if !ok || got != uint64(size) {
+					t.Fatalf("down=%t, IP=%d, wire=%d, got %d ok=%t", down, size, cur.data[name], got, ok)
+				}
+			}
+		}
+	}
+}
+
+func TestReconciliationObservedShortFrame(t *testing.T) {
+	prev, cur := testCarrierSample(), testCarrierSample()
+	for _, k := range []string{"pwdown", "psd34"} {
+		cur.data[k] = 108
+		cur.packets[k] = 2
+	}
+	if got, ok := cur.payload(prev, true, 5*time.Second); !ok || got != 68 {
+		t.Fatalf("two declared 34-byte packets, 108 B at ingress: %d %t", got, ok)
+	}
+	for _, k := range []string{"pwdown", "psd34"} {
+		cur.data[k]++
+	}
+	if _, ok := cur.payload(prev, true, 5*time.Second); ok {
+		t.Fatal("accepted excessive padding")
 	}
 }

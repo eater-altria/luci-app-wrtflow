@@ -207,20 +207,20 @@ func (cur edgePacketSample) payload(prev edgePacketSample, down bool, elapsed ti
 	if !ok {
 		return 0, false
 	}
-	// Frames shorter than Ethernet's 46-byte payload can include padding.
+	// Either the IP datagram or its PPPoE envelope can include padding.
 	// Remove each observed short-frame bucket from the total and credit
 	// only its declared IP length. A driver may strip some or all padding.
 	var ip uint64
-	for size := uint64(20); size < 46-pppSessionHeader; size++ {
+	for size := uint64(20); size < minEthernetPayload; size++ {
 		b, n, ok := cur.delta(prev, prefix+strconv.Itoa(int(size)), elapsed)
-		if !ok || n > packets || b > raw || b < n*(size+header) || b > n*(46-pppSessionHeader+header) {
+		if !ok || n > packets || b > raw || b < n*(size+header) || b > n*(minEthernetPayload+header) {
 			return 0, false
 		}
 		raw -= b
 		packets -= n
 		ip += n * size
 	}
-	if (raw == 0) != (packets == 0) || packets > raw/(46-pppSessionHeader+header) {
+	if (raw == 0) != (packets == 0) || packets > raw/(minEthernetPayload+header) {
 		return 0, false
 	}
 	return ip + raw - packets*header, true
@@ -257,9 +257,17 @@ func (m *Meter) observeReconciliation(ctx context.Context, o *Observation) {
 		return fmt.Sprintf("table %s %s {\ncomment %q\n%s}\n", family, ipTableName, tableOwner, rules)
 	}
 	carrier, cs := m.carrier.sync("netdev", spec("netdev", ip.rules), ip.epoch, func(s tableSnapshot) bool {
-		want := 39 + lanPaddingCounters
-		rules := strings.Count(ip.rules, "counter name ") + strings.Count(ip.rules, " return\n") +
-			strings.Count(ip.rules, " goto size_") + strings.Count(ip.rules, " goto pad_")
+		want := 4 + 2*(minEthernetPayload-20) + lanPaddingCounters
+		// One rule per line. A named counter and return verdict on the same
+		// line are a single rule, as are goto rules for client selection.
+		rules := 0
+		for rest := ip.rules; rest != ""; {
+			var line string
+			line, rest, _ = strings.Cut(rest, "\n")
+			if strings.Contains(line, "counter name ") || strings.HasSuffix(line, " return") || strings.Contains(line, " goto ") {
+				rules++
+			}
+		}
 		if len(s.Counters) != want || len(s.Packets) != want || s.Rules != rules {
 			return false
 		}
@@ -282,8 +290,10 @@ func (m *Meter) observeReconciliation(ctx context.Context, o *Observation) {
 	if cs != "" || ls != "" || !ip.edgeValid || !o.Clients || priorLocal == nil || prev.data == nil {
 		return
 	}
-	if _, packets, ok := ip.previous.delta(prev, "pfc", elapsed); !ok || packets != 0 {
-		return
+	for _, key := range []string{"pfc", "pmismatch"} {
+		if _, packets, ok := ip.previous.delta(prev, key, elapsed); !ok || packets != 0 {
+			return
+		}
 	}
 	down, dok := ip.previous.payload(prev, true, elapsed)
 	up, uok := ip.previous.payload(prev, false, elapsed)

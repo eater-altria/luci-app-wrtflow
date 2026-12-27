@@ -10,7 +10,7 @@ import (
 )
 
 func TestReconciliationClientPaddingAPI(t *testing.T) {
-	for _, mode := range []string{"padded", "plain", "missing", "skew"} {
+	for _, mode := range []string{"padded", "plain", "missing", "skew", "length_mismatch", "compressed"} {
 		t.Run(mode, func(t *testing.T) {
 			f := newBoundaryFixture()
 			var m Meter
@@ -56,7 +56,7 @@ func TestReconciliationClientPaddingAPI(t *testing.T) {
 				counters := map[string]uint64{"lcdown": 0, "lcup": 0}
 				if strings.Contains(input, "create table netdev") {
 					family = "netdev"
-					count = strings.Count(input, "counter name ") + strings.Count(input, " return\n") +
+					count = strings.Count(input, "counter name ") - strings.Count(input, "counter name ps") + strings.Count(input, " return\n") +
 						strings.Count(input, " goto pad_") + strings.Count(input, " goto size_")
 					counters = testCarrierSample().data
 				}
@@ -111,6 +111,12 @@ func TestReconciliationClientPaddingAPI(t *testing.T) {
 				}
 				tables["netdev"] = strings.Replace(tables["netdev"], x, y, 1)
 			}
+			if mode == "length_mismatch" {
+				put("pmismatch", 50)
+			}
+			if mode == "compressed" {
+				put("pfc", 49)
+			}
 			put("pwup", 50)
 			put("psu28", 50)
 			if mode == "skew" {
@@ -140,7 +146,7 @@ func TestReconciliationClientPaddingAPI(t *testing.T) {
 			if d.Difference.Seconds != 5 || d.Difference.Up != int64(28-up) {
 				t.Fatal(d)
 			}
-			if mode == "missing" || mode == "skew" {
+			if mode == "missing" || mode == "skew" || mode == "length_mismatch" || mode == "compressed" {
 				if c != nil {
 					t.Errorf("unexpected coverage raw=%d corrected=%d diff=%d", up, c.Clients.Up, c.Difference.Up)
 				}

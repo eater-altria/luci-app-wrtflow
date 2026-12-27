@@ -150,18 +150,25 @@ func (s *Sampler) pppoeBoundaryFS(o *Observation, links map[string]Link, lans []
 	var rules strings.Builder
 	rules.WriteString("counter pwdown { packets 0 bytes 0 }\ncounter pwup { packets 0 bytes 0 }\n")
 	rules.WriteString("counter pfc { packets 0 bytes 0 }\n")
-	// Ethernet may pad IP packets below 60 - 14 - 6 - 2 = 38 bytes.
-	// PPPoE length includes the two protocol bytes, but never the pad.
-	// All sessions share these buckets; declare targets before their users.
+	rules.WriteString("counter pmismatch { packets 0 bytes 0 }\n")
+	// A short datagram can be padded before or after PPPoE encapsulation.
+	// Check both declarations: PPPoE includes the PPP protocol (2 bytes),
+	// IPv4 has total length, IPv6 only declares the payload after 40 bytes.
 	for _, dir := range []string{"down", "up"} {
-		for size := 20; size < 38; size++ {
+		for size := 20; size < minEthernetPayload; size++ {
 			fmt.Fprintf(&rules, "counter ps%s%d { packets 0 bytes 0 }\n", dir[:1], size)
 		}
-		fmt.Fprintf(&rules, "chain short_%s {\n@ll,144,16 >= 40 return\n", dir)
-		for size := 20; size < 38; size++ {
-			fmt.Fprintf(&rules, "@ll,144,16 %d counter name ps%s%d\n", size+2, dir[:1], size)
+		for _, v6 := range []bool{false, true} {
+			chain, minSize, offset, fixed := "short_", 20, 192, 0
+			if v6 {
+				chain, minSize, offset, fixed = "short6_", 40, 208, 40
+			}
+			fmt.Fprintf(&rules, "chain %s%s {\n@ll,144,16 >= %d return\n", chain, dir, minEthernetPayload+2)
+			for size := minSize; size < minEthernetPayload; size++ {
+				fmt.Fprintf(&rules, "@ll,144,16 %d @ll,%d,16 %d counter name ps%s%d return\n", size+2, offset, size-fixed, dir[:1], size)
+			}
+			rules.WriteString("counter name pmismatch\n}\n")
 		}
-		rules.WriteString("}\n")
 	}
 	devices := map[string]string{}
 	for i, w := range o.Telemetry.WANs {
@@ -195,7 +202,7 @@ func (s *Sampler) pppoeBoundaryFS(o *Observation, links map[string]Link, lans []
 			fmt.Fprintf(&rules, "chain %s { type filter hook %s device %q priority %d; policy accept;\n", name, hook, dev, priority)
 			match := fmt.Sprintf("ether saddr %s ether daddr %s ether type 0x8864 @ll,112,16 0x1100 @ll,128,16 0x%04x", src, dst, session.id)
 			fmt.Fprintf(&rules, "%s @ll,144,16 >= 22 @ll,160,16 0x0021 @ll,176,8 & 0xf0 == 0x40 counter name pw%s goto short_%s\n", match, dir, dir)
-			fmt.Fprintf(&rules, "%s @ll,144,16 >= 42 @ll,160,16 0x0057 @ll,176,8 & 0xf0 == 0x60 counter name pw%s\n", match, dir)
+			fmt.Fprintf(&rules, "%s @ll,144,16 >= 42 @ll,160,16 0x0057 @ll,176,8 & 0xf0 == 0x60 counter name pw%s goto short6_%s\n", match, dir, dir)
 			// PFC moves the IP header one byte earlier. Flag only IP, not
 			// control protocols, and never feed it into the fixed offsets.
 			fmt.Fprintf(&rules, "%s @ll,144,16 >= 21 @ll,160,8 0x21 @ll,168,8 & 0xf0 == 0x40 counter name pfc\n", match)

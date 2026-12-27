@@ -32,7 +32,7 @@ func TestReconciliationLifecycle(t *testing.T) {
 		counters := map[string]uint64{"lcdown": 0, "lcup": 0}
 		if strings.Contains(input, "create table netdev") {
 			family = "netdev"
-			count = strings.Count(input, "counter name ") + strings.Count(input, " return\n") +
+			count = strings.Count(input, "counter name ") - strings.Count(input, "counter name ps") + strings.Count(input, " return\n") +
 				strings.Count(input, " goto pad_") + strings.Count(input, " goto size_")
 			counters = testCarrierSample().data
 		}
