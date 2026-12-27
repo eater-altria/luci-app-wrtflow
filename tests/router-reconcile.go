@@ -1,3 +1,5 @@
+//go:build ignore
+
 // Isolated IPv4 UDP clients and relay. No production proxy or upstream access.
 package main
 
