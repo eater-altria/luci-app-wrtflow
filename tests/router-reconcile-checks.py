@@ -233,9 +233,9 @@ class Reconcile(unittest.TestCase):
                             'd:02:04:00:00:01:02': data['meters']['devices'],
                             'i:eth1': data['pppoe'][0]['underlay']}[row['key']])
             check(mode, 10, 15, report, data, delta)
-            if mode == 'mismatch':
+            for wrong in ((0, 0), (delta[0]+1, delta[1]), (delta[0], delta[1]+1)):
                 with self.assertRaises(RuntimeError):
-                    check(mode, 10, 15, report, data, (0, 0))
+                    check(mode, 10, 15, report, data, wrong)
             for invalid in [dict(data, reconciliation=diag['reconciliation']),
                             dict(data, meters={}), dict(data, difference=ip)]:
                 with self.assertRaises(RuntimeError):

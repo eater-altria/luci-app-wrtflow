@@ -349,6 +349,8 @@ def verify_fault(mode, start, stop, rep, diag, delta):
     else:
         if mode == 'mismatch':
             require(delta == (1, 54), ('PPP length contradiction', delta))
+        else:
+            require(mode == 'oversize' and delta == (1, 55), ('single packet over limit', mode, delta))
         require('reconciliation' not in diag, ('unexpected IP evidence', mode))
 
 
