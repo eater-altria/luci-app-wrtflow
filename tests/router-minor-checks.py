@@ -14,7 +14,8 @@ from unittest.mock import Mock, patch
 
 minor = runpy.run_path(str(Path(__file__).with_name('router-minor.py')))
 CURRENT = (Path(__file__).resolve().parents[1] / 'package/VERSION').read_text().strip()
-PREVIOUS = [v for v in ('2.0.0-r1', '2.0.0-r2', '2.0.1-r1') if v != CURRENT]
+WITH_SINCE = ('2.0.0-r2', '2.0.1-r1', '2.0.1-r2')
+PREVIOUS = [v for v in ('2.0.0-r1', *WITH_SINCE) if v != CURRENT]
 
 
 def snapshots(fault, since=22):
@@ -58,6 +59,16 @@ def snapshots(fault, since=22):
 
 class Minor(unittest.TestCase):
     def test_patch1_only(self):
+        self.check_dispatch({'PATCH1_DIR': 'patch1'}, {'2.0.1-r1': 'patch1'})
+
+    def test_patch2_only(self):
+        self.check_dispatch({'PATCH2_DIR': 'patch2'}, {'2.0.1-r2': 'patch2'})
+
+    def test_all_revisions(self):
+        self.check_dispatch({'R1_DIR': 'r1', 'R2_DIR': 'r2', 'PATCH1_DIR': 'patch1', 'PATCH2_DIR': 'patch2'},
+                            {'2.0.0-r1': 'r1', '2.0.0-r2': 'r2', '2.0.1-r1': 'patch1', '2.0.1-r2': 'patch2'})
+
+    def check_dispatch(self, env, versions):
         root = Path(__file__).resolve().parents[1]
         script = (root / 'tools/verify.sh').read_text()
         # Exercise the real dispatch and minor_pair, without running guest tools.
@@ -81,13 +92,26 @@ python3() { echo "$@"; }
                     out = subprocess.check_output(
                         ['/bin/sh', '-c', prefix + stubs + case + dispatch,
                          str(work / 'tools/verify.sh'), entry],
-                        env={'PATH': '/usr/bin:/bin', 'PATCH1_DIR': 'patch1'}, text=True)
-                    lines = [line for line in out.splitlines() if '--previous-version 2.0.1-r1 ' in line]
-                    self.assertEqual(len(lines), 2)
-                    for arch in ('aarch64_generic', 'x86_64'):
-                        self.assertTrue(any(f'--arch {arch} ' in line and
-                                            f'--previous patch1/luci-app-wrtflow-2.0.1-r1.{arch}.apk ' in line
-                                            for line in lines), lines)
+                        env={'PATH': '/usr/bin:/bin', **env}, text=True)
+                    for version, folder in versions.items():
+                        lines = [line for line in out.splitlines() if f'--previous-version {version} ' in line]
+                        self.assertEqual(len(lines), 2, version)
+                        for arch in ('aarch64_generic', 'x86_64'):
+                            self.assertTrue(any(f'--arch {arch} ' in line and
+                                                f'--previous {folder}/luci-app-wrtflow-{version}.{arch}.apk ' in line and
+                                                line.endswith(f'--current dist/luci-app-wrtflow-{CURRENT}.{arch}.apk')
+                                                for line in lines), lines)
+
+    def test_patch2_rollback(self):
+        previous = '2.0.1-r2'
+        self.assertIn(previous, minor['RELEASES'])
+        self.assertNotEqual(previous, CURRENT)
+        self.assertEqual(minor['MEDIA'][previous], 'patch2.apk')
+        self.online_chain(previous, initial_since=20)
+        for fault, message in [('rollback since', 'since'), ('initial common', 'commonWAN'),
+                               ('rollback common', 'commonWAN'), ('reset on rollback', 'since')]:
+            with self.subTest(fault=fault), self.assertRaisesRegex(AssertionError, message):
+                self.online_chain(previous, fault, initial_since=20)
 
     def test_diagnostics(self):
         wan = dict(down=37, up=0, seconds=10)
@@ -209,7 +233,7 @@ python3() { echo "$@"; }
                         addr['since'] = 22
                 if len(windows) == 3 and fault != 'old address':
                     addr['at'] = 42
-                    if previous in ('2.0.0-r2', '2.0.1-r1') and fault != 'rollback since':
+                    if previous in WITH_SINCE and fault != 'rollback since':
                         addr['since'] = 22 if fault == 'reset on rollback' else repeated_since
                     if fault == 'owner':
                         addr['key'] = 'd:02:34:00:00:00:02'
@@ -231,7 +255,7 @@ python3() { echo "$@"; }
             if method == 'traffic.diagnostics':
                 wan = dict(seconds=10, down=2+len(windows), up=0)
                 data = dict(difference=dict(seconds=10), meters={'wan': wan})
-                if len(windows) == 1 or previous in ('2.0.0-r2', '2.0.1-r1'):
+                if len(windows) == 1 or previous in WITH_SINCE:
                     data['commonWAN'] = wan
                 if (fault, len(windows)) in [('initial common', 0), ('rollback common', 2)]:
                     del data['commonWAN']
