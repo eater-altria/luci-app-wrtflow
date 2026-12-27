@@ -45,7 +45,19 @@ def verify_extension(diag, start, stop, expected):
                 all(b[k] == a[k] for k in ('from', 'to', 'seconds')), (a, b))
         cursor = a['to']
     require(cursor == stop, 'missing final bucket')
-    for bins, key in [(raw, 'rawDifference'), (ip, 'difference')]:
+    # Packet timing may differ between hooks. Even then the positive and
+    # negative parts over disjoint buckets cannot exceed their whole-window
+    # source bytes. This bounds each bucket and prevents offsetting spikes.
+    for bins, key, credits, debits in [
+            (raw, 'rawDifference', ('rawWAN',), ('rawDevices', 'router')),
+            (ip, 'difference', ('reference', 'local'), ('clients', 'router'))]:
+        for i, direction in enumerate(DIRECTIONS):
+            upper = sum(expected[name][i] for name in credits)
+            lower = -sum(expected[name][i] for name in debits)
+            values = [signed(bucket)[i] for bucket in bins]
+            require(sum(min(v, 0) for v in values) >= lower and
+                    sum(max(v, 0) for v in values) <= upper,
+                    ('impossible bucket bytes', key, direction, lower, upper, values))
         totals = tuple(map(sum, zip(*(signed(b) for b in bins))))
         require(totals == expected[key], (key, totals, bins))
 
@@ -53,6 +65,8 @@ def verify_extension(diag, start, stop, expected):
 def verify(rep, diag, counts, software, source, direct, proxy, own):
     start, stop = rep['from'], rep['to']
     seconds = stop-start
+    require(type(rep.get('clientSeconds')) is int and rep['clientSeconds'] == seconds,
+            ('raw client coverage', rep.get('clientSeconds'), seconds))
     n, edge, local = direct+proxy+own, direct+proxy, proxy+own
     row = J46['mapping'](diag, software, source)
     require(seconds >= 5 and rep['covered'] == diag['difference']['seconds'] == seconds and
@@ -138,6 +152,34 @@ def observe(r, c, mode, software, source='logical', single=False):
     return rep
 
 
+def firewall_state(router, running):
+    docs = list(J04['documents'](router.command('nft -j list tables')))
+    require(len(docs) == 1, 'incomplete table listing')
+    tables = {(row['table']['family'], row['table']['name'])
+              for row in docs[0]['nftables'] if 'table' in row}
+    require(('inet', 'fw4') in tables, 'missing system firewall')
+    families = {family for family, name in tables if name == 'wrtflow_ip'}
+    require(families == ({'netdev', 'inet'} if running else set()),
+            ('diagnostic tables', running, families))
+    # Ignore shell echo and changing traffic counters, but retain every rule.
+    output = router.command('nft list table inet fw4')
+    match = re.search(r'(?ms)^table inet fw4 \{.*?^\}$', output)
+    require(match and all('hook ' + hook + ' ' in match[0]
+                          for hook in ('input', 'forward', 'output')), 'incomplete fw4')
+    return re.sub(r'counter packets \d+ bytes \d+', 'counter', match[0])
+
+
+def check_shutdown(router):
+    before = firewall_state(router, True)
+    # Only stop the isolated fixture we started. No firewall reload or flush.
+    router.command('(set -- $(pidof wrtflow); test "$#" = 1 && '
+                   'test "$(readlink /proc/$1/exe)" = /tmp/wrtflow && kill -TERM "$1")')
+    router.command('for i in $(seq 1 20); do pidof wrtflow >/dev/null || break; sleep 1; done; '
+                   '! pidof wrtflow >/dev/null', 25)
+    require(firewall_state(router, False) == before, 'fw4 changed during shutdown')
+    print('PASS both diagnostic tables removed and fw4 unchanged', flush=True)
+
+
 def experiment(r, c, ac):
     def offload(enabled):
         r.command(f'uci set firewall.@defaults[0].flow_offloading={int(enabled)} && '
@@ -173,6 +215,7 @@ def experiment(r, c, ac):
     old = history(r, prior['from'], prior['to'])
     require(old['total'] == prior['total'] and old['covered'] == prior['covered'], 'WAN history changed')
     print('PASS eight isolated reconciliation windows', flush=True)
+    check_shutdown(r)
 
 
 def run(work, sockets, kernel, token, guests):

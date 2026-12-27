@@ -1,7 +1,9 @@
 """Host-only controls for J50. No QEMU, sockets or firmware required."""
 from copy import deepcopy
 from pathlib import Path
+import json
 import runpy
+from unittest.mock import Mock, patch
 import unittest
 
 suite = runpy.run_path(str(Path(__file__).with_name('router-reconcile.py')))
@@ -45,7 +47,7 @@ class Reconcile(unittest.TestCase):
                     commonWAN=wan, difference=dict(meter(-176200, -29952), **{'from': 10, 'to': 20}),
                     meters=dict(devices=client, router=router, ipv4=client, wan=wan))
         rows = {'i:pppoe-wan': wan, 'i:eth1': carrier, 'router': router, 'd:02:04:00:00:01:02': client}
-        rep = {'from': 10, 'to': 20, 'total': wan, 'covered': 10,
+        rep = {'from': 10, 'to': 20, 'total': wan, 'covered': 10, 'clientSeconds': 10,
                'rows': [dict(row, key=name) for name, row in rows.items()]}
         audit = dict(fromwan=(384, 210432), towan=(384, 68352), tolan=(320, 177280),
                      fromlan=(320, 49920), overlapdn=(192, 103680), overlapup=(192, 29952),
@@ -53,6 +55,9 @@ class Reconcile(unittest.TestCase):
                      wanout=(256, 39936), auditforward=(2, 312))
         check = suite['verify']
         check(rep, diag, audit, True, 'logical', 128, 192, 64)
+        for coverage in (0, 9, 11, None):
+            with self.subTest(coverage=coverage), self.assertRaises(RuntimeError):
+                check(dict(rep, clientSeconds=coverage), diag, audit, True, 'logical', 128, 192, 64)
         for key, (packets, volume) in audit.items():
             for value in [(packets+1, volume), (packets, volume+1)]:
                 with self.subTest(key=key, value=value), self.assertRaises(RuntimeError):
@@ -80,6 +85,56 @@ class Reconcile(unittest.TestCase):
             diag['reconciliation'][name]['up'] += 1
         with self.assertRaises(RuntimeError):
             verify(diag, 10, 20, values)
+
+    def test_impossible_buckets(self):
+        for ip in (False, True):
+            for side in ('down', 'up'):
+                for delta in (999999999, -999999999):
+                    diag, values = sample()
+                    bins = (diag['reconciliation'] if ip else diag)['history']
+                    bins[0][side] += delta
+                    bins[1][side] -= delta
+                    with self.subTest(ip=ip, side=side, delta=delta), self.assertRaises(RuntimeError):
+                        verify(diag, 10, 20, values)
+
+    def test_bucket_limits(self):
+        # Exact upper bound followed by the exact lower bound is feasible.
+        for ip, positive, negative in [(False, 139320, -315520), (True, 311040, -311040)]:
+            diag, values = sample()
+            bins = (diag['reconciliation'] if ip else diag)['history']
+            bins[0]['down'], bins[1]['down'] = positive, negative
+            verify(diag, 10, 20, values)
+            bins[0]['down'] += 1
+            bins[1]['down'] -= 1
+            with self.assertRaisesRegex(RuntimeError, 'impossible bucket'):
+                verify(diag, 10, 20, values)
+
+    @patch("builtins.print")
+    def test_shutdown(self, _print):
+        def tables(*families):
+            rows = [dict(table=dict(family='inet', name='fw4'))]
+            rows.extend(dict(table=dict(family=f, name='wrtflow_ip')) for f in families)
+            return json.dumps(dict(nftables=rows))
+
+        fw = ('table inet fw4 {\n'
+              ' chain input { type filter hook input priority filter; policy accept; }\n'
+              ' chain forward { type filter hook forward priority filter; counter packets 1 bytes 60 }\n'
+              ' chain output { type filter hook output priority filter; policy accept; }\n}')
+        running = tables('netdev', 'inet')
+        router = Mock()
+        router.command.side_effect = [running, fw, '', '', tables(), fw.replace('1 bytes 60', '2 bytes 120')]
+        suite['check_shutdown'](router)
+        self.assertIn('kill -TERM', router.command.call_args_list[2].args[0])
+        for before, after, rules in [
+                (tables('inet'), tables(), fw), (tables('netdev'), tables(), fw),
+                (running, tables('inet'), fw), (running, tables('netdev'), fw),
+                (running, running, fw), (running, '', fw),
+                (running, '{"nftables":[]}', fw), (running, tables(), ''),
+                (running, tables(), fw.replace('accept', 'drop'))]:
+            router = Mock()
+            router.command.side_effect = [before, fw, '', '', after, rules]
+            with self.subTest(before=before, after=after, fw=rules), self.assertRaises(RuntimeError):
+                suite['check_shutdown'](router)
 
     def test_history(self):
         diag, values = sample()
