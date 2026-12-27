@@ -716,6 +716,7 @@ func (s *Sampler) observeContext(ctx context.Context, now int64) (out Observatio
 		}
 	}
 	s.meter.forward(&o, wan, lan, epoch+s.lastWAN, services, local, c.CIDRs, serviceWAN)
+	s.meter.observeReconciliation(ctx, &o)
 	if s.meter.ip.rules != "" && o.Entities[referenceKey].Key == "" {
 		o.Telemetry.Issues = append(o.Telemetry.Issues, Issue{"info", "reconciliation_gap", "IP 层对账暂缺共同样本", "等待计数器建立基线。若持续缺测，请检查规则、接口重建及内核计数支持。"})
 	}

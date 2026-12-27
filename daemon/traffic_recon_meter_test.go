@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"math"
@@ -22,15 +23,14 @@ func TestReconciliationPacketEvidence(t *testing.T) {
 			t.Fatal(tc, ip, ok)
 		}
 	}
-	a := Pair{"02:00:00:00:00:01", "10.0.0.2"}
-	b := Pair{a.MAC, "2001:db8::2"}
-	prev := edgePacketSample{map[string]uint64{"pwdown": 1000, "pwup": 1000}, map[string]uint64{"pwdown": 5, "pwup": 5}, map[Pair]uint64{a: 2}}
-	previous := map[Pair]Bytes{a: {1108, 312}}
-	delta := map[Pair]Bytes{a: {554, 156}, b: {574, 176}}
-	for _, mode := range []string{"valid", "missing", "packet_reset", "byte_reset", "missing_lan", "lan_reset", "short_lan", "missing_prev", "timeout"} {
+	prev := testCarrierSample()
+	prev.data["pwdown"], prev.data["pwup"] = 1000, 1000
+	prev.packets["pwdown"], prev.packets["pwup"] = 5, 5
+	for _, mode := range []string{"valid", "missing", "packet_reset", "byte_reset", "timeout", "missing_short", "bad_short"} {
 		t.Run(mode, func(t *testing.T) {
-			cur := edgePacketSample{map[string]uint64{"pwdown": 2116, "pwup": 1376}, map[string]uint64{"pwdown": 7, "pwup": 7}, map[Pair]uint64{a: 3, b: 1}}
-			prior := prev
+			cur := testCarrierSample()
+			cur.data["pwdown"], cur.data["pwup"] = 2116, 1376
+			cur.packets["pwdown"], cur.packets["pwup"] = 7, 7
 			elapsed := 5 * time.Second
 			switch mode {
 			case "missing":
@@ -39,24 +39,142 @@ func TestReconciliationPacketEvidence(t *testing.T) {
 				cur.packets["pwdown"] = 1
 			case "byte_reset":
 				cur.data["pwup"] = 2
-			case "missing_lan":
-				delete(cur.downloads, b)
-			case "lan_reset":
-				cur.downloads[a] = 1
-			case "short_lan":
-				cur.downloads[a] = 30
-			case "missing_prev":
-				prior.downloads = nil
 			case "timeout":
 				elapsed = time.Minute
+			case "missing_short":
+				delete(cur.data, "psd25")
+			case "bad_short":
+				cur.data["psu37"] = 100
+				cur.packets["psu37"] = 1
 			}
-			var m reconcileMeter
-			m.measure(cur, prior, previous, delta, elapsed)
-			if m.edgeValid != (mode == "valid") || m.edgeValid && (m.reference != (Bytes{1100, 332}) || m.clients != m.reference) {
-				t.Fatal(m)
+			down, dok := cur.payload(prev, true, elapsed)
+			up, uok := cur.payload(prev, false, elapsed)
+			if (dok && uok) != (mode == "valid") || dok && uok && (down != 1100 || up != 332) {
+				t.Fatal(mode, down, up)
 			}
-			if delta[a].Down != 554 || delta[b].Down != 574 {
-				t.Fatal("raw counters changed")
+		})
+	}
+}
+
+func testCarrierSample() edgePacketSample {
+	a := edgePacketSample{map[string]uint64{"pwdown": 0, "pwup": 0, "pfc": 0}, map[string]uint64{"pwdown": 0, "pwup": 0, "pfc": 0}}
+	for _, dir := range []string{"d", "u"} {
+		for n := 20; n < 38; n++ {
+			k := fmt.Sprintf("ps%s%d", dir, n)
+			a.data[k], a.packets[k] = 0, 0
+		}
+	}
+	return a
+}
+
+func TestReconciliationEthernetPadding(t *testing.T) {
+	for _, pad := range []bool{true, false} {
+		prev, cur := testCarrierSample(), testCarrierSample()
+		// RA: empty UDP gives 28 IP bytes, but the ingress frame may show
+		// all 46 payload bytes if the driver kept the 10 bytes of padding.
+		rx, tx := uint64(36), uint64(50)
+		if pad {
+			rx, tx = 46, 60
+		}
+		cur.data["pwdown"], cur.data["psd28"] = rx, rx
+		cur.data["pwup"], cur.data["psu28"] = tx, tx
+		for _, k := range []string{"pwdown", "psd28", "pwup", "psu28"} {
+			cur.packets[k] = 1
+		}
+		for _, dir := range []bool{true, false} {
+			if ip, ok := cur.payload(prev, dir, time.Second); !ok || ip != 28 {
+				t.Fatal(pad, dir, ip, ok)
+			}
+		}
+		cur.data["pwdown"] += 548
+		cur.packets["pwdown"]++
+		if ip, ok := cur.payload(prev, true, time.Second); !ok || ip != 568 {
+			t.Fatal(ip, ok)
+		}
+	}
+}
+
+func TestReconciliationClientCounters(t *testing.T) {
+	for _, mode := range []string{"valid", "missing_lan", "lan_reset", "short_lan", "missing_prev", "missing_bytes", "packet_reset_idle", "missing_packet_idle", "lost_scope", "redial", "timeout"} {
+		t.Run(mode, func(t *testing.T) {
+			var m Meter
+			m.ip.rules, m.ip.epoch = "measure", "one"
+			n := relayLAN()
+			spec, err := rulesFor(n)
+			if err != nil {
+				t.Fatal(err)
+			}
+			writes := 0
+			round := 0
+			m.edge.run = func(input, bin string, args ...string) ([]byte, error) {
+				if input != "" {
+					if strings.Contains(input, "measure") {
+						t.Fatal("diagnostic rules leaked into the original edge table")
+					}
+					writes++
+					return nil, nil
+				}
+				data := `"bytes":1108,"packets":2`
+				extra := ""
+				if mode == "missing_prev" {
+					data = `"bytes":1108`
+				}
+				if round > 0 {
+					data = `"bytes":1662,"packets":3`
+					extra = `"elem":[{"elem":{"val":{"concat":["02:00:00:00:00:01","2001:db8::2"]},"counter":{"bytes":574,"packets":1}}}],`
+					switch mode {
+					case "missing_lan":
+						data = `"bytes":1662`
+					case "missing_bytes":
+						data = `"packets":3`
+					case "lan_reset":
+						data = `"bytes":1662,"packets":1`
+					case "short_lan":
+						data = `"bytes":1662,"packets":30`
+					case "packet_reset_idle":
+						data = `"bytes":1108,"packets":1`
+					case "missing_packet_idle":
+						data = `"bytes":1108`
+					}
+				}
+				rules := strings.Repeat(`,{"rule":{}}`, strings.Count(spec, " return\n")+strings.Count(spec, "jump "))
+				return []byte(fmt.Sprintf(`{"nftables":[{"table":{"family":"netdev","name":"wrtflow","comment":"wrtflow-v1","handle":3}},{"chain":{"name":"from_lan"}},{"chain":{"name":"to_lan"}},{"chain":{"name":"rx0","dev":"br-lan"}},{"chain":{"name":"tx0","dev":"br-lan"}},{"set":{"name":"up4","elem":[{"elem":{"val":{"concat":["02:00:00:00:00:01","10.0.0.2"]},"counter":{"bytes":%d,"packets":%d}}}]}},{"set":{"name":"down4","elem":[{"elem":{"val":{"concat":["02:00:00:00:00:01","10.0.0.2"]},"counter":{%s}}}]}},{"set":{"name":"up6","elem":[{"elem":{"val":{"concat":["02:00:00:00:00:01","2001:db8::2"]},"counter":{"bytes":%d,"packets":%d}}}]}},{"set":{%s"name":"down6"}}%s]}`, round*156, round, data, round*176, round, extra, rules)), nil
+			}
+			if _, _, st := m.sample([]Network{n}, "1", nil, nil); st != "starting" {
+				t.Fatal(st)
+			}
+			round++
+			if mode == "lost_scope" {
+				m.ip.rules = ""
+			}
+			if mode == "redial" {
+				m.ip.epoch = "two"
+			}
+			if mode == "timeout" {
+				m.edgeAt = time.Now().Add(-time.Minute)
+			}
+			raw, _, st := m.sample([]Network{n}, "1", nil, nil)
+			if mode == "missing_bytes" || mode == "timeout" {
+				if st == "" || m.ip.edgeValid || raw != nil {
+					t.Fatal("invented observation", st, raw)
+				}
+				return
+			}
+			if writes != 1 || st != "" {
+				t.Fatal("raw meter interrupted", writes, st)
+			}
+			valid := mode == "valid" || mode == "redial"
+			if m.ip.edgeValid != valid || valid && m.ip.clients != (Bytes{1100, 332}) {
+				t.Fatal(m.ip)
+			}
+			if !strings.Contains(mode, "idle") && (raw[Pair{"02:00:00:00:00:01", "10.0.0.2"}].Down != 554 || raw[Pair{"02:00:00:00:00:01", "2001:db8::2"}].Down != 574) {
+				t.Fatal("raw counters changed", raw)
+			}
+			if mode == "lost_scope" {
+				m.ip.rules = "measure"
+				if _, _, st := m.sample([]Network{n}, "1", nil, nil); st != "" || writes != 1 || m.ip.edgeValid {
+					t.Fatal("reacquired scope", st, writes)
+				}
 			}
 		})
 	}
@@ -128,9 +246,21 @@ func TestReconciliationOptionalFailure(t *testing.T) {
 		t.Fatal("missing warmup")
 	}
 	m.ip.localRules, m.ip.localCount = localLegRules([]Network{relayLAN()}, nil, nil, nil)
+	m.ip.rules = "counter pwdown { packets 0 bytes 0 }\n"
+	m.carrier.run = func(input, bin string, args ...string) ([]byte, error) { return nil, errors.New("unavailable") }
+	m.localLeg.run = func(input, bin string, args ...string) ([]byte, error) {
+		if input != "" {
+			if !strings.Contains(input, "client_output") || !strings.Contains(input, "create table inet wrtflow_ip") {
+				t.Fatal(input)
+			}
+			attempts++
+		}
+		return nil, errors.New("unsupported")
+	}
 	for i := 0; i < 3; i++ {
 		count += 25
 		o := sample()
+		m.observeReconciliation(context.Background(), &o)
 		if len(o.Values) != 1 || o.Values[0] != (Value{"router", Bytes{25, 0}}) || attempts != 1 || writes != 1 {
 			t.Fatal("fallback must keep baseline and back off", i, o.Values, attempts, writes)
 		}

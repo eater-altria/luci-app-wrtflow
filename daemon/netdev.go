@@ -242,7 +242,7 @@ type nftElement struct {
 			Concat []string `json:"concat"`
 		} `json:"val"`
 		Counter *struct {
-			Bytes   uint64  `json:"bytes"`
+			Bytes   *uint64 `json:"bytes"`
 			Packets *uint64 `json:"packets"`
 		} `json:"counter"`
 		Expires int64 `json:"expires"`
@@ -286,6 +286,10 @@ type tableSnapshot struct {
 var errForeign = errors.New("table netdev wrtflow belongs to another owner")
 
 func parseTable(buf []byte) (tableSnapshot, error) {
+	return parseOwnedTable(buf, tableName, true)
+}
+
+func parseOwnedTable(buf []byte, name string, downloads bool) (tableSnapshot, error) {
 	var doc struct {
 		Entries []nftEntry `json:"nftables"`
 	}
@@ -310,12 +314,11 @@ func parseTable(buf []byte) (tableSnapshot, error) {
 	}
 	copy(s.Shape[:], hash.Sum(nil))
 	chains, sets, rules := 0, 0, 0
-	for _, item := range doc.Entries {
-		if c := item.Counter; c != nil && c.Name == "pwdown" {
-			s.Packets = make(map[string]uint64, 2)
-			s.Downloads = make(map[Pair]uint64)
-			break
-		}
+	if name == ipTableName {
+		s.Packets = make(map[string]uint64)
+	}
+	if downloads {
+		s.Downloads = make(map[Pair]uint64)
 	}
 	for _, item := range doc.Entries {
 		if c := item.Counter; c != nil {
@@ -331,7 +334,7 @@ func parseTable(buf []byte) (tableSnapshot, error) {
 			s.Devices[c.Name] = c.Dev
 		}
 		if t := item.Table; t != nil {
-			if t.Name != tableName || t.Comment != tableOwner {
+			if t.Name != name || t.Comment != tableOwner || s.Handle != 0 {
 				return s, errForeign
 			}
 			s.Handle = t.Handle
@@ -354,17 +357,17 @@ func parseTable(buf []byte) (tableSnapshot, error) {
 			}
 			for _, record := range set.Elem {
 				e := record.Elem
-				if len(e.Value.Concat) != 2 || e.Counter == nil {
+				if len(e.Value.Concat) != 2 || e.Counter == nil || e.Counter.Bytes == nil {
 					return s, errors.New("unexpected netdev counter format")
 				}
 				k := Pair{strings.ToLower(e.Value.Concat[0]), e.Value.Concat[1]}
 				b := s.Data[k]
 				if strings.HasPrefix(set.Name, "up") {
 					s.Directions[k] |= 1
-					b.Up = e.Counter.Bytes
+					b.Up = *e.Counter.Bytes
 				} else {
 					s.Directions[k] |= 2
-					b.Down = e.Counter.Bytes
+					b.Down = *e.Counter.Bytes
 					if s.Downloads != nil && e.Counter.Packets != nil {
 						s.Downloads[k] = *e.Counter.Packets
 					}
@@ -383,8 +386,8 @@ func parseTable(buf []byte) (tableSnapshot, error) {
 }
 
 type nftOwner struct {
-	declined            [32]byte
-	nextProbe           time.Time
+	diagnostic          bool
+	downloads           bool
 	ctx                 context.Context
 	cleanupAt           time.Time
 	cleanupAttempts     int
@@ -403,11 +406,15 @@ func (o *nftOwner) execute(input, bin string, args ...string) ([]byte, error) {
 	return trafficCommand(o.ctx, input, bin, args...)
 }
 func (o *nftOwner) read() (tableSnapshot, error) {
-	data, err := o.execute("", "nft", "-j", "list", "table", o.family, tableName)
+	name := tableName
+	if o.diagnostic {
+		name = ipTableName
+	}
+	data, err := o.execute("", "nft", "-j", "list", "table", o.family, name)
 	if err != nil {
 		return tableSnapshot{}, err
 	}
-	s, err := parseTable(data)
+	s, err := parseOwnedTable(data, name, o.downloads)
 	if err == nil && s.Family != o.family {
 		return tableSnapshot{}, errForeign
 	}
@@ -480,17 +487,18 @@ func (o *nftOwner) sync(family, spec, epoch string, valid func(tableSnapshot) bo
 }
 
 type Meter struct {
-	edge, inet     nftOwner
-	ip             reconcileMeter
-	prev           map[Pair]Bytes
-	counters       map[string]uint64
-	edgeAt, inetAt time.Time
+	edge, inet        nftOwner
+	ip                reconcileMeter
+	carrier, localLeg nftOwner
+	prev              map[Pair]Bytes
+	counters          map[string]uint64
+	edgeAt, inetAt    time.Time
 }
 
 func (m *Meter) clear() {
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 	defer cancel()
-	for _, owner := range []*nftOwner{&m.edge, &m.inet} {
+	for _, owner := range []*nftOwner{&m.edge, &m.inet, &m.carrier, &m.localLeg} {
 		owner.ctx = ctx
 		for i := 0; i < 2 && owner.handle != 0 && ctx.Err() == nil; i++ {
 			owner.clear()
@@ -503,25 +511,9 @@ func (m *Meter) clear() {
 }
 func (m *Meter) sample(lans []Network, epoch string, exclude []string, relays []relayMatch, peers ...netip.Prefix) (map[Pair]Bytes, map[Pair]int64, string) {
 	spec, _ := edgeRules(lans, exclude, relays, peers...)
-	s, status, extended := m.edge.syncOptional("netdev", spec, epoch, m.ip.rules, m.ip.epoch, func(s tableSnapshot, extra bool) bool {
-		count := strings.Count(spec, " return\n") + strings.Count(spec, " return comment ") + strings.Count(spec, "jump ")
-		if extra {
-			count += strings.Count(m.ip.rules, "counter name ")
-			if len(s.Counters) != 2 || len(s.Packets) != 2 {
-				return false
-			}
-			for _, name := range []string{"pwdown", "pwup"} {
-				if _, ok := s.Packets[name]; !ok {
-					return false
-				}
-			}
-			for chain, dev := range m.ip.devices {
-				if s.Devices[chain] != dev {
-					return false
-				}
-			}
-		}
-		if !s.Complete || s.Rules != count {
+	m.edge.downloads = m.ip.rules != ""
+	s, status := m.edge.sync("netdev", spec, epoch, func(s tableSnapshot) bool {
+		if !s.Complete || s.Rules != strings.Count(spec, " return\n")+strings.Count(spec, " return comment ")+strings.Count(spec, "jump ") {
 			return false
 		}
 		for _, k := range []string{"up4", "down4", "up6", "down6"} {
@@ -542,11 +534,20 @@ func (m *Meter) sample(lans []Network, epoch string, exclude []string, relays []
 		return true
 	})
 	prev := m.prev
-	prevIP := m.ip.previous
-	m.ip.previous = edgePacketSample{}
+	prevDownloads := m.ip.downloads
+	m.ip.downloads = nil
 	m.ip.edgeValid = false
-	if extended {
-		m.ip.previous = edgePacketSample{s.Counters, s.Packets, s.Downloads}
+	if !s.Full && s.Downloads != nil {
+		m.ip.downloads = s.Downloads
+		for k, dir := range s.Directions {
+			if dir&2 != 0 {
+				packets, ok := s.Downloads[k]
+				if !ok || (packets == 0) != (s.Data[k].Down == 0) {
+					m.ip.downloads = nil
+					break
+				}
+			}
+		}
 	}
 	now := time.Now()
 	elapsed := now.Sub(m.edgeAt)
@@ -554,7 +555,6 @@ func (m *Meter) sample(lans []Network, epoch string, exclude []string, relays []
 	m.prev = s.Data
 	if s.Full {
 		m.prev = nil
-		m.ip.previous = edgePacketSample{}
 		return nil, nil, "capacity"
 	}
 	if status != "" {
@@ -564,6 +564,8 @@ func (m *Meter) sample(lans []Network, epoch string, exclude []string, relays []
 		return nil, nil, "starting"
 	}
 	deltas := make(map[Pair]Bytes)
+	usable := m.ip.downloads != nil && prevDownloads != nil
+	var clients Bytes
 	for k, b := range s.Data {
 		p := prev[k]
 		// Each direction expires independently. Missing elements have no counter
@@ -579,14 +581,22 @@ func (m *Meter) sample(lans []Network, epoch string, exclude []string, relays []
 		if !okDown || !okUp {
 			return nil, nil, "reset"
 		}
+		if usable {
+			payload := down
+			if s.Directions[k]&2 != 0 {
+				packets, okPackets := nftDelta(prevDownloads[k], m.ip.downloads[k], elapsed)
+				ip, okIP := ipSize(down, packets, ethernetHeader)
+				usable = okPackets && okIP
+				payload = ip
+			}
+			clients.add(Bytes{payload, up})
+		}
 		d := Bytes{down, up}
 		if d.Down > 0 || d.Up > 0 {
 			deltas[k] = d
 		}
 	}
-	if extended {
-		m.ip.measure(m.ip.previous, prevIP, prev, deltas, elapsed)
-	}
+	m.ip.clients, m.ip.edgeValid = clients, usable
 	return deltas, s.Fresh, ""
 }
 

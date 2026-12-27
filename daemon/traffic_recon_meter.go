@@ -1,52 +1,26 @@
 package main
 
 import (
-	"crypto/sha256"
+	"context"
 	"fmt"
 	"net/netip"
+	"strconv"
 	"strings"
 	"time"
 )
-
-// Additional rules share the existing table dumps and aggregate counters.
-// Losing the extension must not disable device, router or service accounting.
-func (o *nftOwner) syncOptional(family, base, epoch, rules, generation string, valid func(tableSnapshot, bool) bool) (tableSnapshot, string, bool) {
-	if rules != "" && strings.HasSuffix(base, "}\n") {
-		spec := strings.TrimSuffix(base, "}\n") + rules + "}\n"
-		extendedEpoch := epoch + "|" + generation
-		fingerprint := sha256.Sum256([]byte(extendedEpoch + "\n" + spec))
-		if o.declined != fingerprint || !time.Now().Before(o.nextProbe) {
-			prevSpec, prevEpoch, prevHandle, prevShape := o.spec, o.epoch, o.handle, o.shape
-			snap, status := o.sync(family, spec, extendedEpoch, func(s tableSnapshot) bool { return valid(s, true) })
-			if status != "unavailable" {
-				o.nextProbe = time.Time{}
-				return snap, status, true
-			}
-			// A rejected transaction leaves the previous table intact. The
-			// regular sync below still verifies its owner, handle and shape.
-			if prevSpec == base && prevEpoch == epoch && prevHandle == o.handle && prevShape == o.shape {
-				o.spec, o.epoch = prevSpec, prevEpoch
-			}
-			o.declined = fingerprint
-			o.nextProbe = time.Now().Add(15 * time.Minute)
-		}
-	}
-	snap, status := o.sync(family, base, epoch, func(s tableSnapshot) bool { return valid(s, false) })
-	return snap, status, false
-}
 
 // Neither packets nor counter values are inferred from the residual. The
 // three offsets below apply only to the positively identified Ethernet path.
 // At ingress skb->len excludes Ethernet; at netdev egress it includes it.
 const (
+	ipTableName             = "wrtflow_ip"
 	ethernetHeader   uint64 = 14
 	pppSessionHeader uint64 = 8
 )
 
 type edgePacketSample struct {
-	data      map[string]uint64
-	packets   map[string]uint64
-	downloads map[Pair]uint64
+	data    map[string]uint64
+	packets map[string]uint64
 }
 
 type reconcileMeter struct {
@@ -55,6 +29,9 @@ type reconcileMeter struct {
 	localRules         string
 	localCount         int
 	previous           edgePacketSample
+	at                 time.Time
+	downloads          map[Pair]uint64
+	lastLocal          map[string]uint64
 	reference, clients Bytes
 	edgeValid          bool
 }
@@ -66,45 +43,6 @@ func ipSize(raw, packets, overhead uint64) (uint64, bool) {
 		return 0, false
 	}
 	return raw - packets*overhead, true
-}
-
-func (cur edgePacketSample) direction(prev edgePacketSample, name string, header uint64, elapsed time.Duration) (uint64, bool) {
-	a, okA := prev.data[name]
-	b, okB := cur.data[name]
-	p, okP := prev.packets[name]
-	q, okQ := cur.packets[name]
-	raw, okBytes := nftDelta(a, b, elapsed)
-	packets, okPackets := nftDelta(p, q, elapsed)
-	if !okA || !okB || !okP || !okQ || !okBytes || !okPackets {
-		return 0, false
-	}
-	return ipSize(raw, packets, header)
-}
-
-func (m *reconcileMeter) measure(cur, prev edgePacketSample, previous map[Pair]Bytes, deltas map[Pair]Bytes, elapsed time.Duration) {
-	down, dok := cur.direction(prev, "pwdown", pppSessionHeader, elapsed)
-	up, uok := cur.direction(prev, "pwup", pppSessionHeader+ethernetHeader, elapsed)
-	if !dok || !uok {
-		return
-	}
-	var clients Bytes
-	for k, b := range deltas {
-		if b.Down != 0 {
-			p, had := prev.downloads[k]
-			q, has := cur.downloads[k]
-			n, ok := nftDelta(p, q, elapsed)
-			if !has || !had && previous[k].Down != 0 || !ok {
-				return
-			}
-			if b.Down, ok = ipSize(b.Down, n, ethernetHeader); !ok {
-				return
-			}
-		}
-		clients.add(b)
-	}
-	m.reference = Bytes{down, up}
-	m.clients = clients
-	m.edgeValid = true
 }
 
 // Select the local leg by the client's original destination. On REDIRECT
@@ -227,7 +165,9 @@ func (m *reconcileMeter) record(o *Observation, prev, cur map[string]uint64, ela
 
 func (s *Sampler) prepareReconciliation(o *Observation, links map[string]Link, lans []Network, exclude []string, relays []relayMatch, peers []netip.Prefix) {
 	m := &s.meter.ip
-	*m = reconcileMeter{previous: m.previous}
+	m.rules, m.localRules = "", ""
+	m.devices = nil
+	m.edgeValid = false
 	for _, w := range o.Telemetry.WANs {
 		if w.Protocol != "pppoe" {
 			continue
@@ -243,4 +183,108 @@ func (s *Sampler) prepareReconciliation(o *Observation, links map[string]Link, l
 		o.Telemetry.Issues = append(o.Telemetry.Issues, Issue{"info", "reconciliation_scope", "暂时无法确认 PPPoE 的 IP 计量边界", "需要独占的普通以太网承载、单一会话和可识别的内网封装。共享接口、硬件卸载或接口重建时仅显示已有计量。"})
 		return
 	}
+}
+
+// The discriminator and short-frame counters are present even when idle.
+// Reject missing counters, resets and impossible byte/packet combinations.
+func (cur edgePacketSample) delta(prev edgePacketSample, name string, elapsed time.Duration) (uint64, uint64, bool) {
+	a, okA := prev.data[name]
+	b, okB := cur.data[name]
+	p, okP := prev.packets[name]
+	q, okQ := cur.packets[name]
+	raw, okBytes := nftDelta(a, b, elapsed)
+	packets, okPackets := nftDelta(p, q, elapsed)
+	return raw, packets, okA && okB && okP && okQ && okBytes && okPackets && (raw == 0) == (packets == 0)
+}
+
+func (cur edgePacketSample) payload(prev edgePacketSample, down bool, elapsed time.Duration) (uint64, bool) {
+	name, prefix, header := "pwup", "psu", pppSessionHeader+ethernetHeader
+	if down {
+		name, prefix, header = "pwdown", "psd", pppSessionHeader
+	}
+	raw, packets, ok := cur.delta(prev, name, elapsed)
+	if !ok {
+		return 0, false
+	}
+	// Frames shorter than Ethernet's 46-byte payload can include padding.
+	// Remove each observed short-frame bucket from the total and credit
+	// only its declared IP length. A driver may strip some or all padding.
+	var ip uint64
+	for size := uint64(20); size < 46-pppSessionHeader; size++ {
+		b, n, ok := cur.delta(prev, prefix+strconv.Itoa(int(size)), elapsed)
+		if !ok || n > packets || b > raw || b < n*(size+header) || b > n*(46-pppSessionHeader+header) {
+			return 0, false
+		}
+		raw -= b
+		packets -= n
+		ip += n * size
+	}
+	if (raw == 0) != (packets == 0) || packets > raw/(46-pppSessionHeader+header) {
+		return 0, false
+	}
+	return ip + raw - packets*header, true
+}
+
+func (m *Meter) observeReconciliation(ctx context.Context, o *Observation) {
+	ip := &m.ip
+	if ip.rules == "" && m.carrier.handle == 0 && m.localLeg.handle == 0 {
+		ip.previous = edgePacketSample{}
+		ip.lastLocal = nil
+		return
+	}
+	// The extra reads happen after the original measurements. Reserve part
+	// of the sampling deadline so even a stalled diagnostic cannot consume it.
+	budget := 1200 * time.Millisecond
+	if until, ok := ctx.Deadline(); ok {
+		budget = min(budget, time.Until(until)-350*time.Millisecond)
+	}
+	if budget <= 0 {
+		ip.previous = edgePacketSample{}
+		ip.lastLocal = nil
+		return
+	}
+	child, cancel := context.WithTimeout(ctx, budget)
+	defer cancel()
+	m.carrier.ctx, m.localLeg.ctx = child, child
+	defer func() { m.carrier.ctx, m.localLeg.ctx = nil, nil }()
+	m.carrier.diagnostic, m.localLeg.diagnostic = true, true
+	spec := func(family, rules string) string {
+		if rules == "" {
+			return ""
+		}
+		return fmt.Sprintf("table %s %s {\ncomment %q\n%s}\n", family, ipTableName, tableOwner, rules)
+	}
+	carrier, cs := m.carrier.sync("netdev", spec("netdev", ip.rules), ip.epoch, func(s tableSnapshot) bool {
+		if len(s.Counters) != 39 || len(s.Packets) != 39 || s.Rules != strings.Count(ip.rules, "counter name ")+strings.Count(ip.rules, " return\n") {
+			return false
+		}
+		for chain, dev := range ip.devices {
+			if s.Devices[chain] != dev {
+				return false
+			}
+		}
+		return true
+	})
+	leg, ls := m.localLeg.sync("inet", spec("inet", ip.localRules), ip.epoch, func(s tableSnapshot) bool {
+		_, down := s.Counters["lcdown"]
+		_, up := s.Counters["lcup"]
+		return down && up && len(s.Counters) == 2 && s.Rules == ip.localCount
+	})
+	now := time.Now()
+	elapsed := now.Sub(ip.at)
+	prev, priorLocal := ip.previous, ip.lastLocal
+	ip.at, ip.previous, ip.lastLocal = now, edgePacketSample{carrier.Counters, carrier.Packets}, leg.Counters
+	if cs != "" || ls != "" || !ip.edgeValid || !o.Clients || priorLocal == nil || prev.data == nil {
+		return
+	}
+	if _, packets, ok := ip.previous.delta(prev, "pfc", elapsed); !ok || packets != 0 {
+		return
+	}
+	down, dok := ip.previous.payload(prev, true, elapsed)
+	up, uok := ip.previous.payload(prev, false, elapsed)
+	if !dok || !uok {
+		return
+	}
+	ip.reference = Bytes{down, up}
+	ip.record(o, priorLocal, leg.Counters, elapsed)
 }

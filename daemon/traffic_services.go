@@ -386,19 +386,8 @@ func (o *Observation) dimension(key, name, role, ip string, b Bytes) {
 }
 func (m *Meter) forward(o *Observation, wans, lans []string, epoch string, services []serviceSpec, local []Network, exclude []string, serviceWAN ...[]string) {
 	spec, targets := inetRules(wans, lans, services, local, exclude, serviceWAN...)
-	snap, status, extended := m.inet.syncOptional("inet", spec, epoch, m.ip.localRules, "", func(s tableSnapshot, extra bool) bool {
-		counters := 2 * len(targets)
-		rules := strings.Count(spec, "counter name ") + strings.Count(spec, " return\n")
-		if extra {
-			counters += 2
-			rules += m.ip.localCount
-			for _, name := range []string{"lcdown", "lcup"} {
-				if _, ok := s.Counters[name]; !ok {
-					return false
-				}
-			}
-		}
-		if len(s.Counters) != counters || s.Rules != rules {
+	snap, status := m.inet.sync("inet", spec, epoch, func(s tableSnapshot) bool {
+		if len(s.Counters) != 2*len(targets) || s.Rules != strings.Count(spec, "counter name ")+strings.Count(spec, " return\n") {
 			return false
 		}
 		for i := range targets {
@@ -434,9 +423,6 @@ func (m *Meter) forward(o *Observation, wans, lans []string, epoch string, servi
 			continue
 		}
 		o.dimension(t.key, t.name, t.role, t.ip, Bytes{down, up})
-	}
-	if extended {
-		m.ip.record(o, prev, m.counters, elapsed)
 	}
 }
 
