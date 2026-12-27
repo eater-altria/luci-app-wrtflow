@@ -1,5 +1,6 @@
 """Host-only controls for J50. No QEMU, sockets or firmware required."""
 from copy import deepcopy
+from io import BytesIO
 from pathlib import Path
 import json
 import runpy
@@ -62,6 +63,99 @@ class Reconcile(unittest.TestCase):
             for value in [(packets+1, volume), (packets, volume+1)]:
                 with self.subTest(key=key, value=value), self.assertRaises(RuntimeError):
                     check(rep, diag, {**audit, key: value}, True, 'logical', 128, 192, 64)
+
+    def test_padding_link(self):
+        # Checksummed echo reply. Only the outer stream record size changes.
+        frame = bytes.fromhex('020400000201 020400000202 8864 1100 002e 0024 0021 '
+                              '45000022000140004001b6d6c0000202c0000201 '
+                              '0000c39d12340001616263646566')
+        pad = suite['Padding']()
+        self.assertEqual(pad.reply(frame), frame)
+        pad.armed = True
+        for index in (0, 6, 13, 17, 19, 21, 22, 25, 31, 37, 41, 42):
+            bad = bytearray(frame)
+            bad[index] ^= 1
+            self.assertEqual(pad.reply(bytes(bad)), bad)
+        for other in (frame[:-1], frame+b'x', frame+bytes(12)):
+            self.assertEqual(pad.reply(other), other)
+        self.assertEqual(pad.changed, 0)
+
+        def record(data):
+            return len(data).to_bytes(4, 'big') + data
+
+        def transmit(data, transform):
+            source, sink = Mock(), Mock()
+            source.makefile.return_value = BytesIO(data)
+            suite['pump'](source, sink, transform)
+            return b''.join(call.args[0] for call in sink.sendall.call_args_list)
+
+        raw = record(frame)
+        self.assertEqual(transmit(raw, None), raw)
+        self.assertEqual(transmit(raw*2, pad.reply), record(frame+bytes(12))+raw)
+        self.assertEqual(pad.changed, 1)
+        pad = suite['Padding']()
+        pad.armed = True
+        self.assertEqual(pad.reply(frame+bytes(4)), frame+bytes(12))
+        for invalid in (raw[:3], raw[:-1], bytes(4), b'\xff'*4):
+            with self.assertRaises(RuntimeError):
+                transmit(invalid, None)
+
+    @patch('builtins.print')
+    def test_padded_echo(self, _print):
+        def meter(down, up):
+            return dict(down=down, up=up, seconds=5)
+
+        wan, edge, zero, carrier = meter(34, 34), meter(48, 34), meter(0, 0), meter(68, 56)
+        diff = dict(meter(-14, 0), **{'from': 10, 'to': 15})
+        ip = dict(diff, down=0)
+        link = dict(name='wan', device='pppoe-wan', protocol='pppoe', known=True, up=True,
+                    carrier='eth1', counterDevice='pppoe-wan')
+        diag = dict(telemetry=dict(softwareOffload=False, rules=True, wans=[link]),
+                    issues=[], hardwareOffload=False,
+                    pppoe=[dict(name='wan', logical='pppoe-wan', carrier='eth1', source='logical',
+                                session=wan, underlay=carrier)],
+                    commonWAN=wan, difference=diff, history=[diff],
+                    meters=dict(wan=wan, devices=edge, ipv4=edge, router=zero),
+                    reconciliation=dict(seconds=5, rawWAN=wan, rawDevices=edge, router=zero,
+                                        reference=wan, clients=wan, local=zero,
+                                        rawDifference=diff, difference=ip, history=[ip]))
+        rows = {'i:pppoe-wan': wan, 'i:eth1': carrier, 'router': zero, 'd:02:04:00:00:01:02': edge}
+        rep = {'from': 10, 'to': 15, 'last': 15, 'covered': 5, 'clientSeconds': 5,
+               'total': wan, 'rows': [dict(row, key=name) for name, row in rows.items()]}
+
+        def run(rx=54, tx=56, packets=1, changed=1, data=diag):
+            pad = suite['Padding']()
+            client, router = Mock(), Mock()
+
+            def ping(cmd):
+                self.assertTrue(pad.armed)
+                self.assertEqual(cmd, 'ping -c 1 -W 2 -s 6 192.0.2.2')
+                pad.changed = changed
+
+            client.command.side_effect = ping
+            router.command.side_effect = [f'packets {packets} bytes {rx}', f'packets 1 bytes {tx}']
+            short = suite['short_frames']
+            with patch.dict(short.__globals__, J46={'ready': Mock(), 'mapping': suite['J46']['mapping']},
+                            history=Mock(side_effect=[{'last': 10}, rep]), api=Mock(return_value=data),
+                            time=Mock()):
+                short(router, client, pad)
+            self.assertFalse(pad.armed)
+            client.command.assert_called_once()
+            self.assertEqual([c.args[0].split()[-1] for c in router.command.call_args_list],
+                             ['psd34', 'psu34'])
+
+        run()
+        run(tx=60)
+        for change in (dict(rx=42), dict(rx=46), dict(rx=53), dict(rx=55),
+                       dict(tx=55), dict(tx=61), dict(packets=2), dict(changed=0),
+                       dict(changed=2), dict(data=dict(diag, reconciliation=None))):
+            with self.subTest(change=change), self.assertRaises(RuntimeError):
+                run(**change)
+        for key, wrong in [('reference', 46), ('clients', 48), ('rawDevices', 34), ('rawWAN', 46)]:
+            bad = deepcopy(diag)
+            bad['reconciliation'][key] = meter(wrong, 34)
+            with self.subTest(key=key), self.assertRaises(RuntimeError):
+                run(data=bad)
 
     @patch('builtins.print')
     def test_short_frames(self, _print):

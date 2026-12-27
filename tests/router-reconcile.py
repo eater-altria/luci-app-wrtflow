@@ -5,11 +5,14 @@ IP_TRANSPARENT + policy routing, not the nft tproxy module or a full proxy.
 No extra capture process, modified daemon, or host network is required.
 """
 import argparse
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
 import re
 import runpy
+import socket
 import subprocess
 import tarfile
 import tempfile
@@ -180,14 +183,90 @@ def check_shutdown(router):
     print('PASS both diagnostic tables removed and fw4 unchanged', flush=True)
 
 
-def short_frames(r, c):
+class Padding:
+    """One J46 echo reply, AC to router only. Never change PPP or IP data."""
+
+    def __init__(self):
+        self.armed = False
+        self.changed = 0
+
+    def reply(self, frame):
+        # Ethernet endpoints, PPPoE v1 session 46, 36 bytes incl. IPv4 protocol.
+        if (self.armed and self.changed == 0 and 56 <= len(frame) <= 60 and
+                frame.startswith(bytes.fromhex('020400000201 020400000202 8864 1100 002e 0024 0021 45')) and
+                frame[24:26] == b'\x00\x22' and frame[31] == 1 and
+                frame[34:44] == bytes.fromhex('c0000202 c0000201 0000') and
+                not any(frame[56:])):
+            # Some drivers already added the minimum Ethernet padding.
+            self.changed += 1
+            return frame.ljust(68, b'\0')
+        return frame
+
+
+def pump(src, dst, transform):
+    # QEMU stream netdev frames have a big-endian 32-bit size, no FCS.
+    with src.makefile('rb') as stream:
+        while True:
+            header = stream.read(4)
+            if not header:
+                return
+            size = int.from_bytes(header, 'big')
+            require(len(header) == 4 and 14 <= size <= 65536, 'invalid link frame size')
+            frame = stream.read(size)
+            require(len(frame) == size, 'truncated link frame')
+            if transform:
+                frame = transform(frame)
+            dst.sendall(len(frame).to_bytes(4, 'big') + frame)
+
+
+@contextmanager
+def padded_link(sockets, start_upstream):
+    # Only the AC uses a separate socket directory. Keep the LAN link intact.
+    ac = sockets / 'ac'
+    ac.mkdir(mode=0o700)
+    pad = Padding()
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener, \
+            socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as router:
+        listener.bind(str(ac / 'link2'))
+        listener.listen(1)
+        listener.settimeout(10)
+        router.connect(str(sockets / 'link2'))
+        start_upstream(ac)
+        upstream, _ = listener.accept()
+        with upstream, ThreadPoolExecutor(max_workers=2) as pool:
+            tasks = [pool.submit(pump, router, upstream, None),
+                     pool.submit(pump, upstream, router, pad.reply)]
+            try:
+                yield pad
+                for task in tasks:
+                    if task.done():
+                        task.result()
+                        raise RuntimeError('private link stopped unexpectedly')
+            finally:
+                for endpoint in (router, upstream):
+                    try:
+                        endpoint.shutdown(socket.SHUT_RDWR)
+                    except OSError:
+                        pass
+
+
+def short_frames(r, c, pad=None):
     # Exercise both short PPPoE length buckets and the first unpadded length.
     # Each ICMPv4 echo is one IPv4 header + ICMP header + the specified bytes.
     J46['ready'](r, False, 'logical')
     start = history(r)['last']
-    sizes = (1, 9, 10)
-    for size in sizes:
-        c.command(f'ping -c 1 -W 2 -s {size} 192.0.2.2')
+    sizes = (1, 9, 10) if pad is None else (6,)
+    if pad is not None:
+        require(not pad.armed and pad.changed == 0, 'unexpected earlier padding')
+        pad.armed = True
+    try:
+        for size in sizes:
+            c.command(f'ping -c 1 -W 2 -s {size} 192.0.2.2')
+    finally:
+        if pad is not None:
+            pad.armed = False
+    if pad is not None:
+        require(pad.changed == 1, 'expected exactly one padded PPPoE echo reply')
     time.sleep(7)
     rep = history(r, start)
     stop = rep['to']
@@ -202,11 +281,12 @@ def short_frames(r, c):
     link = J46['mapping'](diag, False, 'logical')
     seconds = stop-start
     rows = {row['key']: pair(row) for row in rep['rows']}
+    # The padded reply adds 12 bytes on the carrier only, not on the LAN.
+    minimum = (68, 56) if pad is not None else (total + 22*len(sizes),)*2
     underlay = link.get('underlay')
     require(isinstance(underlay, dict) and underlay.get('seconds') == seconds and
             rows.get('i:eth1') == pair(underlay) and
-            all(total + 22*len(sizes) <= amount <= total + 22*len(sizes) + 4096
-                for amount in pair(underlay)), ('short ICMP carrier', underlay))
+            all(base <= amount <= base + 4096 for base, amount in zip(minimum, pair(underlay))), ('short ICMP carrier', underlay))
     require(rows.get('i:pppoe-wan') == ip and rows.get('d:02:04:00:00:01:02') == edge and
             rows.get('router') == (0, 0), ('short ICMP raw rows', rows))
     meters = diag.get('meters')
@@ -226,19 +306,26 @@ def short_frames(r, c):
     verify_extension(diag, start, stop, dict(
         rawWAN=ip, rawDevices=edge, router=(0, 0), reference=ip, clients=ip,
         local=(0, 0), rawDifference=(-14*len(sizes), 0), difference=(0, 0)))
-    # RX excludes the Ethernet header, TX includes it. Padding can extend
-    # the PPPoE payload to 46 bytes, including its eight-byte header.
+    # RX excludes Ethernet, TX includes it. The original probes allow
+    # minimum-frame padding. The separate 34-byte probe requires exactly
+    # 8 + 34 + 12 bytes at the receiver, above the previous 46-byte cap.
     for direction, header in (('d', 8), ('u', 22)):
-        for size in (29, 37):
+        for size in ((29, 37) if pad is None else (34,)):
             out = r.command(f'nft list counter netdev wrtflow_ip ps{direction}{size}')
             require(re.findall(r'packets (\d+) bytes', out) == ['1'], ('short bucket', out))
             volumes = re.findall(r'packets 1 bytes (\d+)\b', out)
-            require(len(volumes) == 1 and size+header <= int(volumes[0]) <= 38+header,
+            low, high = size+header, 38+header
+            if pad is not None and direction == 'd':
+                low = high = 54
+            require(len(volumes) == 1 and low <= int(volumes[0]) <= high,
                     ('short bucket bytes', direction, size, out))
+    if pad is not None:
+        print('PASS psd34 1 packet 54 B, IP 34/34, raw devices 48/34, raw difference -14/0, IP difference 0/0', flush=True)
+        return
     print('PASS short ICMP frames, 29/37/38 IP bytes in both directions', flush=True)
 
 
-def experiment(r, c, ac):
+def experiment(r, c, ac, pad):
     def offload(enabled):
         r.command(f'uci set firewall.@defaults[0].flow_offloading={int(enabled)} && '
                   'uci commit firewall && /etc/init.d/firewall restart', 20)
@@ -252,6 +339,7 @@ def experiment(r, c, ac):
     for g in (r, c):
         g.command('chmod +x traffic')
     short_frames(r, c)
+    short_frames(r, c, pad)
     observe(r, c, 'direct', False)
     offload(True)
     observe(r, c, 'direct', True)
@@ -286,7 +374,17 @@ def run(work, sockets, kernel, token, guests):
                 time.sleep(.05)
             else:
                 raise RuntimeError('private Unix links not ready')
-        guests[role] = J04['Guest'](role, work, kernel, sockets, token)
+        if role != 'upstream':
+            guests[role] = J04['Guest'](role, work, kernel, sockets, token)
+
+    def start_upstream(directory):
+        guests['upstream'] = J04['Guest']('upstream', work, kernel, directory, token)
+
+    with padded_link(sockets, start_upstream) as pad:
+        boot_and_test(guests, pad)
+
+
+def boot_and_test(guests, pad):
     for guest in guests.values():
         guest.wait('Please press Enter|Please press ENTER')
         guest.send('')
@@ -311,7 +409,7 @@ def run(work, sockets, kernel, token, guests):
                    "test \"$(jsonfilter -i status.json -e '@.proto')\" = pppoe && "
                    "test \"$(jsonfilter -i status.json -e '@.device')\" = eth1 && "
                    "test \"$(jsonfilter -i status.json -e '@.l3_device')\" = pppoe-wan")
-    experiment(router, client, ac)
+    experiment(router, client, ac, pad)
 
 
 def main():
