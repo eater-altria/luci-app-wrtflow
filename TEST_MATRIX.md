@@ -88,12 +88,13 @@ PATH="$PWD/.work/meson/bin:$PATH" python3 -B tests/router-host-queue.py .work/sl
 
 两次均使用同一个未注入的安装包和原单端口断言。临时编译的库分别使用 1 和 16 的监听队列，只交给一次性 QEMU 进程。脚本核实实际队列、进程身份和请求集合。如果第一组重现连接重置，会记录严格检查失败的退出码。任意业务校验失败、串行失败、第二组失败或更换安装包都会使对照失败。
 
-## 2.0.1-r2 和 2.0.1-r3 · 对账回归
+## 2.0.1-r2 至 2.0.1-r4 · 对账回归
 
 - 单元验证会话字节序、独占承载、双栈、异常封装、重拨、规则重建、计数回退、零流量、正负差额、覆盖切割、分层聚合与重载。
 - 诊断页检查原始与同期 IP 差额、无新帧、部分覆盖、零分母、明暗模式、窄屏和键盘读图。
 - 三机隔离拨号验证直连、重定向、透明代理和本机混合流量，开关软件卸载并独立核对字节。校验旧版升级、配置与历史保留。
 - r3 在专用 Unix 链路重放 34 B 的 ICMP 报文。正确填充应计 34 B，声明冲突和两包相互抵消的异常必须只中断当轮 IP 对账，随后恢复。
+- r4 的出站专项在三台隔离客机间发送一帧。发送端 68 字节，接收端 54 字节，独立 IP 参考值增加 40 字节。该测试直接构造帧，不能用来判断哪类加速路径产生了填充。
 - 通过后仅升级目标主机的插件，核对进程、旧区间、配置、采样连续性和同期实测差异。实机只用自然业务，不做断网、重拨或压测。
 
 ### 补充复现命令
@@ -107,9 +108,10 @@ sh tools/verify.sh package
 python3 -B tests/router-network.py --images .work/vm --daemon build/wrtflow
 python3 -B tests/router-pppoe.py --run --images .work/vm --daemon build/wrtflow
 python3 -B tests/router-reconcile.py --run --images .work/vm --daemon build/wrtflow
+python3 -B tests/router-reconcile.py --run --egress-only --images .work/vm --daemon build/wrtflow
 for arch in aarch64_generic x86_64; do
     python3 -B tests/router-minor.py --arch "$arch" --ram 256 \
-        --previous-version 2.0.1-r2 --previous "dist/luci-app-wrtflow-2.0.1-r2.$arch.apk" \
-        --current "dist/luci-app-wrtflow-2.0.1-r3.$arch.apk"
+        --previous-version 2.0.1-r3 --previous "dist/luci-app-wrtflow-2.0.1-r3.$arch.apk" \
+        --current "dist/luci-app-wrtflow-2.0.1-r4.$arch.apk"
 done
 ```

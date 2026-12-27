@@ -6,7 +6,7 @@ WRTFlow runs on OpenWrt and ImmortalWrt routers to continuously track home netwo
 
 ![Dashboard rendered by the local test service with 80 simulated devices](docs/overview.png)
 
-Source build `2.0.1-r3` supports a [same-window comparison](API.md#同期外网差异) on eligible PPPoE links. Diagnostics shows the original counters alongside the IP-layer result and reports how much client traffic the router handled locally. The collector checks for padding before and after encapsulation of short packets. The release links below still point to `2.0.1-r1`.
+Source build `2.0.1-r4` supports a [same-window comparison](API.md#同期外网差异) on eligible PPPoE links. Diagnostics shows the original counters alongside the IP-layer result and reports how much client traffic the router handled locally. The collector checks for padding before and after encapsulation of short packets. The release links below still point to `2.0.1-r1`.
 
 ## Installation and upgrades
 
