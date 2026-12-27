@@ -115,3 +115,7 @@ for arch in aarch64_generic x86_64; do
         --current "dist/luci-app-wrtflow-2.0.2-r1.$arch.apk"
 done
 ```
+
+## I29 · 密集事件与时间轴
+
+运行 `node --test tests/chart-gestures.mjs`。用 115 个十分钟分段回放 256 条合成事件。核对主图和分析图的事件标记都位于基线下，原曲线路径、峰值和缺测阴影保持一致。检查同秒事件、边界归属、同类计次、窄屏缩放与重排、隐私和 SVG 导出。整段缺测时，用键盘放大到没有事件的区间，检查可以重置，再展开有 12 项内容的事件列表。
