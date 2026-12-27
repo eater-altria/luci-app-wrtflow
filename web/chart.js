@@ -347,7 +347,8 @@ export function chart() {
     input.cancel()
     const empty =
       !series.length ||
-      (!data.covered && !options.events?.some((e) => e.at >= series[0][0] && e.at < series.at(-1)[1]))
+      (!data.covered &&
+        !options.events?.some((e) => e.at >= data.series[0][0] && e.at < data.series.at(-1)[1]))
     $('zoom-out').disabled = $('reset-zoom').disabled = !windowRange
     $('zoom-in').disabled = series.length < 3
     document.querySelector('.plot-tools').hidden = empty
