@@ -6,16 +6,16 @@ WRTFlow runs on OpenWrt and ImmortalWrt routers to continuously track home netwo
 
 ![Dashboard rendered by the local test service with 80 simulated devices](docs/overview.png)
 
-Source build `2.0.1-r4` supports a [same-window comparison](API.md#同期外网差异) on eligible PPPoE links. Diagnostics shows the original counters alongside the IP-layer result and reports how much client traffic the router handled locally. The collector checks for padding before and after encapsulation of short packets. The release links below still point to `2.0.1-r1`.
+On supported PPPoE links, **网络诊断 → 同期外网差异** compares raw and IP-layer traffic over the [same time window](API.md#同期外网差异). It shows how much client traffic the router handled locally, which helps explain discrepancies when a transparent proxy is active.
 
 ## Installation and upgrades
 
-[WRTFlow v2.0.1](https://github.com/eater-altria/luci-app-wrtflow/releases/tag/v2.0.1) ships as package revision `2.0.1-r1`. Match the exact architecture reported by `cat /etc/apk/arch` (apk) or `opkg print-architecture` (opkg). Because the packages are unsigned, verify your download against [SHA256SUMS](https://github.com/eater-altria/luci-app-wrtflow/releases/download/v2.0.1/SHA256SUMS) before installing.
+[WRTFlow v2.0.2](https://github.com/eater-altria/luci-app-wrtflow/releases/tag/v2.0.2) ships as package revision `2.0.2-r1`. Match the exact architecture reported by `cat /etc/apk/arch` (apk) or `opkg print-architecture` (opkg). Because the packages are unsigned, verify your download against [SHA256SUMS](https://github.com/eater-altria/luci-app-wrtflow/releases/download/v2.0.2/SHA256SUMS) before installing.
 
 | CPU and firmware architecture | apk-tools | opkg |
 | --- | --- | --- |
-| ARM64 · `aarch64_generic` | [APK](https://github.com/eater-altria/luci-app-wrtflow/releases/download/v2.0.1/luci-app-wrtflow-2.0.1-r1.aarch64_generic.apk) | [IPK](https://github.com/eater-altria/luci-app-wrtflow/releases/download/v2.0.1/luci-app-wrtflow_2.0.1-r1_aarch64_generic.ipk) |
-| x86-64 · `x86_64` | [APK](https://github.com/eater-altria/luci-app-wrtflow/releases/download/v2.0.1/luci-app-wrtflow-2.0.1-r1.x86_64.apk) | [IPK](https://github.com/eater-altria/luci-app-wrtflow/releases/download/v2.0.1/luci-app-wrtflow_2.0.1-r1_x86_64.ipk) |
+| ARM64 · `aarch64_generic` | [APK](https://github.com/eater-altria/luci-app-wrtflow/releases/download/v2.0.2/luci-app-wrtflow-2.0.2-r1.aarch64_generic.apk) | [IPK](https://github.com/eater-altria/luci-app-wrtflow/releases/download/v2.0.2/luci-app-wrtflow_2.0.2-r1_aarch64_generic.ipk) |
+| x86-64 · `x86_64` | [APK](https://github.com/eater-altria/luci-app-wrtflow/releases/download/v2.0.2/luci-app-wrtflow-2.0.2-r1.x86_64.apk) | [IPK](https://github.com/eater-altria/luci-app-wrtflow/releases/download/v2.0.2/luci-app-wrtflow_2.0.2-r1_x86_64.ipk) |
 
 1. Check your firmware version, free storage, system clock, and architecture. Required dependencies are `luci-base`, `luci-mod-status`, `ucode-mod-fs`, `nftables-json`, `kmod-nft-core`, `rpcd`, and `ucode-mod-ubus`; kernel modules must match your running firmware.
 2. Before upgrading from 1.x, keep a working copy of the old package and note down the WAN totals and coverage from a completed interval. Stop WRTFlow, then back up its UCI config, private state, and entire history directory (including hidden files) off the router. If your history lives on external storage, confirm the actual mount point before copying.

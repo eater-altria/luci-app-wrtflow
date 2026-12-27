@@ -97,7 +97,7 @@ PATH="$PWD/.work/meson/bin:$PATH" python3 -B tests/router-host-queue.py .work/sl
 - r4 的出站专项在三台隔离客机间发送一帧。发送端 68 字节，接收端 54 字节，独立 IP 参考值增加 40 字节。该测试直接构造帧，不能用来判断哪类加速路径产生了填充。
 - 通过后仅升级目标主机的插件，核对进程、旧区间、配置、采样连续性和同期实测差异。实机只用自然业务，不做断网、重拨或压测。
 
-### 补充复现命令
+### 2.0.2-r1 发布回归与复现命令
 
 在独立源码目录内使用已校验的本地固件、依赖与上一版安装包。先运行宿主和制包验证，再用同一个 ARM64 守护进程执行网络回归。四台路由器的双 WAN 夹具和三台路由器的 PPPoE 夹具分别通过私有套接字互联。
 
@@ -111,7 +111,7 @@ python3 -B tests/router-reconcile.py --run --images .work/vm --daemon build/wrtf
 python3 -B tests/router-reconcile.py --run --egress-only --images .work/vm --daemon build/wrtflow
 for arch in aarch64_generic x86_64; do
     python3 -B tests/router-minor.py --arch "$arch" --ram 256 \
-        --previous-version 2.0.1-r3 --previous "dist/luci-app-wrtflow-2.0.1-r3.$arch.apk" \
-        --current "dist/luci-app-wrtflow-2.0.1-r4.$arch.apk"
+        --previous-version 2.0.1-r1 --previous "dist/luci-app-wrtflow-2.0.1-r1.$arch.apk" \
+        --current "dist/luci-app-wrtflow-2.0.2-r1.$arch.apk"
 done
 ```

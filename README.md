@@ -6,16 +6,16 @@ WRTFlow 运行在 OpenWrt 和 ImmortalWrt 路由器上，用来持续记录家�
 
 ![WRTFlow 总览（由本地预览服务用 80 台模拟设备生成，曲线空白处表示没有采样）](docs/overview.png)
 
-源码版本 `2.0.1-r4` 支持[同期外网差异](USER_GUIDE.md#比较同期外网差异)。使用 PPPoE 和透明代理时，可以对照原始统计和 IP 层计量，查看路由器本机承接的终端流量。该版本还会核对短报文在封装前后的填充。下方下载链接仍指向已发布的 `2.0.1-r1`。
+在 **网络诊断 → [同期外网差异](USER_GUIDE.md#比较同期外网差异)** 中，可以对照同一时段的原始计数和 IP 层计量，查看路由器本机承接了多少终端流量。使用 PPPoE 和透明代理时，这能帮助解释外网总量与终端合计之间的差距。
 
 ## 下载与安装
 
-[WRTFlow v2.0.1](https://github.com/eater-altria/luci-app-wrtflow/releases/tag/v2.0.1) 当前软件包版本为 `2.0.1-r1`。由于安装包未签名，安装前请先对照 [SHA256SUMS](https://github.com/eater-altria/luci-app-wrtflow/releases/download/v2.0.1/SHA256SUMS) 核对校验值。
+[WRTFlow v2.0.2](https://github.com/eater-altria/luci-app-wrtflow/releases/tag/v2.0.2) 当前软件包版本为 `2.0.2-r1`。由于安装包未签名，安装前请先对照 [SHA256SUMS](https://github.com/eater-altria/luci-app-wrtflow/releases/download/v2.0.2/SHA256SUMS) 核对校验值。
 
 | 处理器与固件架构 | 使用 apk 的固件 | 使用 opkg 的固件 |
 | --- | --- | --- |
-| ARM64 · `aarch64_generic` | [APK](https://github.com/eater-altria/luci-app-wrtflow/releases/download/v2.0.1/luci-app-wrtflow-2.0.1-r1.aarch64_generic.apk) | [IPK](https://github.com/eater-altria/luci-app-wrtflow/releases/download/v2.0.1/luci-app-wrtflow_2.0.1-r1_aarch64_generic.ipk) |
-| x86-64 · `x86_64` | [APK](https://github.com/eater-altria/luci-app-wrtflow/releases/download/v2.0.1/luci-app-wrtflow-2.0.1-r1.x86_64.apk) | [IPK](https://github.com/eater-altria/luci-app-wrtflow/releases/download/v2.0.1/luci-app-wrtflow_2.0.1-r1_x86_64.ipk) |
+| ARM64 · `aarch64_generic` | [APK](https://github.com/eater-altria/luci-app-wrtflow/releases/download/v2.0.2/luci-app-wrtflow-2.0.2-r1.aarch64_generic.apk) | [IPK](https://github.com/eater-altria/luci-app-wrtflow/releases/download/v2.0.2/luci-app-wrtflow_2.0.2-r1_aarch64_generic.ipk) |
+| x86-64 · `x86_64` | [APK](https://github.com/eater-altria/luci-app-wrtflow/releases/download/v2.0.2/luci-app-wrtflow-2.0.2-r1.x86_64.apk) | [IPK](https://github.com/eater-altria/luci-app-wrtflow/releases/download/v2.0.2/luci-app-wrtflow_2.0.2-r1_x86_64.ipk) |
 
 1. 先确认固件架构：apk 固件执行 `cat /etc/apk/arch`，opkg 固件执行 `opkg print-architecture`，严格按输出的完整架构名选包，不要强行跨架构安装。
 2. 安装前对照[安装与回滚指南](MIGRATION.md)检查依赖、剩余空间和校验值。如果你之前装过 1.x，务必先备份原安装包、配置和完整历史再覆盖升级——2.x 会原样保留 1.x 的旧数据，自己另建一套运行副本，升级前后两份采样不会自动合并。
