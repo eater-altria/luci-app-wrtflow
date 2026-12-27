@@ -69,7 +69,7 @@ class Reconcile(unittest.TestCase):
             return dict(down=down, up=up, seconds=10)
 
         wan, edge, zero = meter(104, 104), meter(146, 104), meter(0, 0)
-        carrier = meter(148, 148)
+        carrier = meter(170, 170)
         diff = dict(meter(-42, 0), **{'from': 10, 'to': 20})
         ip = dict(diff, down=0)
         link = dict(name='wan', device='pppoe-wan', protocol='pppoe', known=True, up=True,
@@ -108,11 +108,14 @@ class Reconcile(unittest.TestCase):
             with self.subTest(window=key), self.assertRaises(RuntimeError):
                 run(report={**rep, key: rep[key]+1})
         for row in rep['rows']:
-            if row['key'] == 'i:eth1':
-                continue  # Link control traffic is independent of the IP probe.
             bad_rows = [dict(item, down=item['down']+1) if item is row else item for item in rep['rows']]
             with self.subTest(row=row['key']), self.assertRaises(RuntimeError):
                 run(report=dict(rep, rows=bad_rows))
+        with self.assertRaises(RuntimeError):
+            run(report=dict(rep, rows=[row for row in rep['rows'] if row['key'] != 'i:eth1']))
+        for value in [zero, dict(carrier, seconds=0), dict(carrier, up=169)]:
+            with self.subTest(underlay=value), self.assertRaises(RuntimeError):
+                run(data=dict(diag, pppoe=[dict(diag['pppoe'][0], underlay=value)]))
         with self.assertRaises(RuntimeError):
             run(data=dict(diag, telemetry=dict(diag['telemetry'], softwareOffload=True)))
         for key in low:

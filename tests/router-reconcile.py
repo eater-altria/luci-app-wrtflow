@@ -202,6 +202,11 @@ def short_frames(r, c):
     link = J46['mapping'](diag, False, 'logical')
     seconds = stop-start
     rows = {row['key']: pair(row) for row in rep['rows']}
+    underlay = link.get('underlay')
+    require(isinstance(underlay, dict) and underlay.get('seconds') == seconds and
+            rows.get('i:eth1') == pair(underlay) and
+            all(total + 22*len(sizes) <= amount <= total + 22*len(sizes) + 4096
+                for amount in pair(underlay)), ('short ICMP carrier', underlay))
     require(rows.get('i:pppoe-wan') == ip and rows.get('d:02:04:00:00:01:02') == edge and
             rows.get('router') == (0, 0), ('short ICMP raw rows', rows))
     meters = diag.get('meters')
