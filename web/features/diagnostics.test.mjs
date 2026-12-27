@@ -113,6 +113,122 @@ test('traffic trend, gaps, paging, services and accessible mobile layout', async
     const chart = page.getByRole('slider')
     assert.equal(await chart.count(), 1)
     assert.equal(await page.locator('[data-zero]').count(), 1)
+    const comparison = page.locator('[data-reconciliation]')
+    const mode = page.locator('[data-keep=history]')
+    assert.equal(await comparison.count(), 0)
+    assert.equal(await mode.count(), 0)
+    await page.evaluate(async () => {
+      payload.difference = { down: -80, up: 60, seconds: 60 }
+      payload.commonWAN = { down: 100, up: 100, seconds: 60 }
+      const history = payload.history.map(({ from, to }, i) => ({
+        from,
+        to,
+        seconds: i === 0 ? 5 : i === 2 ? 15 : 0,
+        down: i === 0 ? -4 : 0,
+        up: i === 2 ? 5 : 0
+      }))
+      payload.reconciliation = {
+        seconds: 20,
+        rawWAN: { down: 800, up: 200 },
+        rawDevices: { down: 880, up: 220 },
+        router: { down: 60, up: 40 },
+        reference: { down: 700, up: 200 },
+        clients: { down: 820, up: 210 },
+        local: { down: 176, up: 55 },
+        rawDifference: { down: -140, up: -60 },
+        difference: { down: -4, up: 5 },
+        history
+      }
+      await reloadTraffic()
+    })
+    assert.equal(await comparison.count(), 1)
+    assert.match(await comparison.innerText(), /仅比较已采样部分/)
+    assert.match(await comparison.innerText(), /−20\.00%[\s\S]*\+0\.11%/)
+    assert.match(await comparison.innerText(), /20 秒/)
+    assert.match(await comparison.innerText(), /231 B/)
+    assert.match(await comparison.innerText(), /\+1 B/)
+    assert.match(await page.locator('[data-difference]').last().innerText(), /−10\.0%/)
+    assert.ok((await comparison.boundingBox()).y < 840)
+    await comparison.locator('summary').click()
+    assert.match(await comparison.innerText(), /176 B/)
+    assert.doesNotMatch(await comparison.innerText(), /Nikki/)
+    await audit()
+    await mode.focus()
+    await mode.press('i')
+    assert.equal(await mode.inputValue(), 'ip')
+    await chart.press('Home')
+    assert.match(await chart.getAttribute('aria-valuetext'), /−4 B.*5 秒/)
+    await chart.press('ArrowRight')
+    assert.match(await chart.getAttribute('aria-valuetext'), /无重叠采样/)
+    await chart.press('ArrowRight')
+    await page.evaluate(() => reloadTraffic())
+    assert.equal(await mode.inputValue(), 'ip')
+    assert.match(await chart.getAttribute('aria-valuetext'), /\+5 B.*15 秒/)
+    assert.ok(await chart.evaluate((e) => e === document.activeElement))
+    assert.ok(await comparison.locator('details').evaluate((e) => e.open))
+    await audit()
+    await page.evaluate(async () => {
+      const r = payload.reconciliation
+      r.reference = { down: 0, up: 0 }
+      r.difference = { down: -704, up: -195 }
+      r.history[0].down = -704
+      r.history[2].up = -195
+      await reloadTraffic()
+    })
+    assert.match(await comparison.innerText(), /未知/)
+    assert.doesNotMatch(await comparison.innerText(), /NaN|Infinity/)
+    await mode.selectOption('raw')
+    assert.equal(await chart.getAttribute('aria-label'), '外网差异逐段查看')
+    await page.evaluate(async () => {
+      ctx.privacy = true
+      payload.telemetry.wans = [{ name: 'private-link', device: 'private-ppp' }]
+      const r = payload.reconciliation
+      r.seconds = ctx.to - ctx.from
+      r.reference = { down: 70000, up: 20000 }
+      r.clients = { down: 70117, up: 20015 }
+      r.difference = { down: -1, up: 0 }
+      r.history.forEach((b, i) => {
+        b.seconds = b.to - b.from
+        b.down = i ? 0 : -1
+        b.up = 0
+      })
+      payload.history.forEach((b) => {
+        b.seconds = b.to - b.from
+      })
+      await reloadTraffic()
+    })
+    assert.match(await comparison.innerText(), /5760 秒 · 100.0%/)
+    assert.doesNotMatch(await comparison.innerText(), /仅比较已采样部分/)
+    assert.match(await comparison.innerText(), />−0.01%/)
+    assert.doesNotMatch(await page.locator('[data-live]').innerHTML(), /private-/)
+    await mode.selectOption('ip')
+    await chart.press('End')
+    assert.match(await chart.getAttribute('aria-valuetext'), /下载 0 B，上传 0 B/)
+    await chart.press('Home')
+    assert.match(await chart.getAttribute('aria-valuetext'), /下载 −1 B/)
+    await page.evaluate(async () => {
+      ctx.privacy = false
+      delete payload.telemetry.wans
+      payload.history[1].seconds = 0
+      payload.history[2].seconds = 15
+      payload.reconciliation.history[0].from++
+      await reloadTraffic()
+    })
+    assert.equal(await mode.count(), 0)
+    assert.equal(await chart.count(), 1)
+    await page.evaluate(async () => {
+      delete payload.reconciliation.local
+      await reloadTraffic()
+    })
+    assert.equal(await comparison.count(), 0)
+    await page.evaluate(async () => {
+      delete payload.reconciliation
+      delete payload.commonWAN
+      delete payload.difference
+      await reloadTraffic()
+    })
+    assert.equal(await mode.count(), 0)
+    assert.equal(await chart.count(), 1)
     await page.getByRole('button', { name: '查看转发服务' }).click()
     assert.equal(await page.evaluate(() => dest), 'services')
     await page.locator('[data-editor] summary').click()

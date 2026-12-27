@@ -44,10 +44,12 @@ export function connect(root, ctx, method, render, editor, parse, bind) {
       const data = await ctx.read(method, { from: ctx.from, to: ctx.to })
       if (!ctx.signal.aborted && seq === current) {
         const expanded = view.querySelector('[data-explain]')?.open
+        const breakdown = view.querySelector('[data-reconciliation] details')?.open
         const focus = view.contains(document.activeElement) ? document.activeElement.dataset.keep : null
         view.innerHTML = render(data, ctx)
         if (expanded && view.querySelector('[data-explain]'))
           view.querySelector('[data-explain]').open = true
+        if (breakdown) view.querySelector('[data-reconciliation] details')?.setAttribute('open', '')
         bind?.(view, data, ctx)
         if (focus)
           view.querySelector('[data-keep="' + CSS.escape(focus) + '"]')?.focus({ preventScroll: true })
@@ -488,12 +490,112 @@ function issueText(issue, privacy) {
   if (privacy && issue.code === 'pppoe_gap')
     return ['PPPoE 两层读数差异较大', '可能是封装开销、底层接口共用或流量卸载所致，请检查相关设置。']
   if (privacy && issue.code === 'pppoe_conflict')
-    return ['PPPoE 统计来源冲突', '受影响的在线外网暂不计入汇总，不会自动切换统计层，请核对 PPPoE 底层接口设置。']
+    return [
+      'PPPoE 统计来源冲突',
+      '受影响的在线外网暂不计入汇总，不会自动切换统计层，请核对 PPPoE 底层接口设置。'
+    ]
   return [issue.message, issue.advice]
 }
 
+const combined = (meter) => meter.down + meter.up
+function validPair(meter, signed = false) {
+  return [meter?.down, meter?.up].every((n) => Number.isSafeInteger(n) && (signed || n >= 0))
+}
+
+function sharedReadings(r, ctx) {
+  return (
+    Number.isSafeInteger(r?.seconds) &&
+    r.seconds > 0 &&
+    r.seconds <= ctx.to - ctx.from &&
+    [r.rawWAN, r.rawDevices, r.router, r.reference, r.clients, r.local].every((m) => validPair(m)) &&
+    validPair(r.rawDifference, true) &&
+    validPair(r.difference, true)
+  )
+}
+
+function reconcile(r, ctx) {
+  if (!sharedReadings(r, ctx)) return ''
+  function result(label, difference, basis) {
+    const delta = combined(difference)
+    const base = combined(basis)
+    const percent = base ? (Math.abs(delta) * 100) / base : null
+    const sign = delta < 0 ? '−' : delta > 0 ? '+' : ''
+    const value = !base
+      ? '未知'
+      : percent > 0 && percent < 0.005
+        ? delta < 0
+          ? '&gt;−0.01%'
+          : '&lt;+0.01%'
+        : sign + percent.toFixed(2) + '%'
+    return `<div><span>${label}</span><strong>${value}</strong><span>${signed(delta)}</span></div>`
+  }
+  const rows = [
+    ['原始外网', r.rawWAN],
+    ['原始终端', r.rawDevices],
+    ['路由器自身', r.router],
+    ['原始差额', r.rawDifference, true],
+    ['PPPoE 会话 IP', r.reference],
+    ['终端 IP', r.clients],
+    ['本机承接的终端段', r.local],
+    ['IP 层差额', r.difference, true]
+  ]
+  return `<section data-reconciliation><h3>同期外网差异</h3>
+  <small>共同采样 ${coverage(r.seconds, ctx)}${r.seconds < ctx.to - ctx.from ? ' · 仅比较已采样部分' : ''}</small>
+  <div class="wf-diag-rates">${result('原始差异率', r.rawDifference, r.rawWAN)}${result('IP 层差异率', r.difference, r.reference)}</div>
+  <p>本机承接的终端段 <strong>${measured(combined(r.local))}</strong>，可能包括透明代理、DNS 重定向或旧中继，无法据此识别具体程序。</p>
+  <details><summary data-keep="breakdown">查看同期组成与算法</summary>
+  <table><thead><tr><th scope="col">计量项</th><th scope="col">下载</th><th scope="col">上传</th></tr></thead>
+  <tbody>${rows
+    .map(([name, m, isDelta]) => {
+      const fmt = isDelta ? signed : measured
+      return `<tr><th scope="row">${name}</th><td>${fmt(m.down)}</td><td>${fmt(m.up)}</td></tr>`
+    })
+    .join('')}</tbody></table>
+  <p>原始差额 = 原始外网 − 原始终端 − 路由器自身。IP 层差额 = PPPoE 会话 IP − 终端 IP + 本机承接的终端段 − 路由器自身。本机主动访问及代理上游仍计入路由器自身。</p>
+  <p>两项差异率均用上下行差额之和除以对应的外网总量，分母为零时未知。保留实测残差，不改变原有流量和账单。下方原始统计的覆盖时段可能更长。</p></details></section>`
+}
+
+function historyView(view, { history, reconciliation: r }, ctx, state) {
+  const host = view.querySelector('[data-trend]')
+  const ip = r?.history
+  const aligned =
+    sharedReadings(r, ctx) &&
+    Array.isArray(ip) &&
+    ip.length === history.length &&
+    ip.every(
+      (b, i) =>
+        b?.from === history[i].from &&
+        b.to === history[i].to &&
+        Number.isSafeInteger(b.seconds) &&
+        b.seconds >= 0 &&
+        b.seconds <= b.to - b.from &&
+        (!b.seconds || validPair(b, true))
+    ) &&
+    ip.reduce((sum, b) => sum + b.seconds, 0) === r.seconds
+  const draw = () => {
+    const useIP = aligned && state.ip
+    const buckets = useIP ? ip : history
+    host.innerHTML = trend(buckets, ctx)
+    if (useIP) host.querySelector('[role=slider]').setAttribute('aria-label', 'IP 层差额逐段查看')
+    bindTrend(host, { history: buckets }, ctx, state)
+  }
+  if (aligned) {
+    host.insertAdjacentHTML(
+      'beforebegin',
+      '<label class="wf-diag-mode">差额历史<select data-keep="history"><option value="raw">原始差额</option><option value="ip">IP 层差额</option></select></label>'
+    )
+    const select = view.querySelector('[data-keep=history]')
+    select.value = state.ip ? 'ip' : 'raw'
+    select.onchange = () => {
+      state.ip = select.value === 'ip'
+      draw()
+    }
+  } else state.ip = false
+  draw()
+}
+
 function report(
-  { telemetry: t, pppoe, issues, meters, history, difference, commonWAN, hardwareOffload },
+  { telemetry: t, pppoe, reconciliation, issues, meters, history, difference, commonWAN, hardwareOffload },
   ctx
 ) {
   if (!Array.isArray(issues) || !Array.isArray(history) || history.length > 96 || !meters || !t)
@@ -512,7 +614,8 @@ function report(
     .join('')
   const comparison = pppoeComparison(pppoe, t.wans || [], stale, ctx)
   const hasData = Object.keys(labels).some((k) => meters[k]?.seconds > 0)
-  const empty = comparison.hasReadings ? '所选时段暂无汇总流量数据' : '所选时段暂无流量数据'
+  const summary = reconcile(reconciliation, ctx)
+  const empty = comparison.hasReadings || summary ? '所选时段暂无汇总流量数据' : '所选时段暂无流量数据'
   const address =
     stale || !t.wans?.length
       ? '状态未知'
@@ -531,7 +634,7 @@ function report(
       return `<article data-meter="${k}"><strong>${label}</strong>${content}</article>`
     })
     .join('')
-  return `<section><h3>当前采集状态</h3><ul>${links || '<li>暂未检测到外网接口</li>'}</ul>
+  return `${summary}<section><h3>当前采集状态</h3><ul>${links || '<li>暂未检测到外网接口</li>'}</ul>
  <p>当前所选外网的 IPv6 地址${address}。下方 IPv6 终端数据仅反映所选时段的统计，地址和流量都不能替代主动连通性测试。</p>
  <p>内网 ${ctx.privacy ? (t.lans || []).length + ' 个' : (t.lans || []).map(esc).join('、') || '未获取'} · 终端规则${stale ? '未知' : t.rules ? '已加载' : '未就绪'} · 软件卸载配置${setting(t.softwareOffload)} · 硬件卸载配置${setting(hardwareOffload)}。这里仅反映配置开关，无法确认实际加速是否生效。</p>
  ${
@@ -545,10 +648,11 @@ function report(
  }</section>
  ${comparison.html}
  <section><h3>流量与覆盖</h3>${hasData ? '' : `<p>${empty}，可调整时间范围或检查上方采集状态。</p>`}<div class="wf-diag-grid">${rows}</div></section>
- <section><h3>外网差异</h3><p>计算方式为“外网 − 终端 − 路由器自身”，只比较三方都有采样的重叠时段；零轴上方表示外网更大，下方表示外网更小。</p>
+ <section><h3>外网差异${summary ? ' · 原始口径' : ''}</h3><p>计算方式为“外网 − 终端 − 路由器自身”，只比较三方都有采样的重叠时段；零轴上方表示外网更大，下方表示外网更小。</p>
  <p>如果路由器上运行了代理，路由器自身的出入站（input/output）会包含代理对外连接，终端侧也会统计客户端到代理的连接，同一份流量被计入两处时差值就会为负。因此不要把终端和路由器自身流量简单相加当作外网总量；规则中的 DIRECT 只表示代理选择了直连出口，不代表客户端绕过了代理。</p>
  ${differences(difference, commonWAN, ctx)}
- ${trend(history, ctx)}
+ ${summary ? '' : '<small>没有可用的同期 IP 层读数。旧记录不补算。</small>'}
+ <div data-trend></div>
  <details data-explain><summary data-keep="explain">为什么会有差异？</summary><p>部分内核统计出口流量时，每个数据包会多算 14 字节的以太网帧头；隧道封装、代理转发等也会带来偏差，所以这个差值不能直接当作未归属流量。</p></details></section>`
 }
 export async function mount(root, ctx) {
@@ -557,6 +661,6 @@ export async function mount(root, ctx) {
   root.querySelector('[data-services]').onclick = () => ctx.go('services')
   const state = {}
   await connect(root, ctx, 'traffic.diagnostics', report, editor, parse, (view, data, context) =>
-    bindTrend(view, data, context, state)
+    historyView(view, data, context, state)
   )
 }
