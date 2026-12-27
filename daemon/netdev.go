@@ -387,6 +387,7 @@ func parseOwnedTable(buf []byte, name string, downloads bool) (tableSnapshot, er
 
 type nftOwner struct {
 	diagnostic          bool
+	unverified          bool
 	downloads           bool
 	ctx                 context.Context
 	cleanupAt           time.Time
@@ -420,11 +421,33 @@ func (o *nftOwner) read() (tableSnapshot, error) {
 	}
 	return s, err
 }
+
+func (o *nftOwner) dirty() bool { return o.handle != 0 || o.unverified }
+
+// After an unclean shutdown the previous process cannot give us its handle.
+// Only adopt a table after read verifies its name, family and owner comment.
+func (o *nftOwner) initDiagnostic(family string, inactive bool) {
+	if o.diagnostic {
+		return
+	}
+	o.diagnostic, o.family = true, family
+	if inactive {
+		if s, err := o.read(); err == nil {
+			o.handle = s.Handle
+		} else if o.ctx.Err() != nil || errors.Is(err, context.DeadlineExceeded) {
+			o.unverified = true
+		}
+	}
+}
+
 func (o *nftOwner) clear() {
-	if o.handle == 0 {
+	if !o.dirty() {
 		return
 	}
 	snap, err := o.read()
+	if err == nil && o.unverified {
+		o.handle, o.unverified = snap.Handle, false
+	}
 	if err == nil && snap.Handle == o.handle {
 		_, err = o.execute("", "nft", "delete", "table", o.family, "handle", strconv.FormatUint(o.handle, 10))
 	}
@@ -434,6 +457,7 @@ func (o *nftOwner) clear() {
 		return
 	}
 	o.handle = 0
+	o.unverified = false
 	o.spec = ""
 	o.cleanupAttempts = 0
 	o.cleanupAt = time.Time{}
@@ -445,7 +469,7 @@ func (o *nftOwner) sync(family, spec, epoch string, valid func(tableSnapshot) bo
 		if o.cleanupAttempts < 4 && !time.Now().Before(o.cleanupAt) {
 			o.clear()
 		}
-		if o.handle != 0 {
+		if o.dirty() {
 			return tableSnapshot{}, "cleanup"
 		}
 		return tableSnapshot{}, "lan"
@@ -465,12 +489,18 @@ func (o *nftOwner) sync(family, spec, epoch string, valid func(tableSnapshot) bo
 		pre = fmt.Sprintf("delete table %s handle %d\ncreate ", family, s.Handle)
 	}
 	if !errors.Is(err, errForeign) {
-		if _, err = o.execute(pre+spec, "nft", "-f", "-"); err == nil {
+		_, err = o.execute(pre+spec, "nft", "-f", "-")
+		// An applied replacement invalidates the old handle, even if the
+		// subsequent list command times out. Recheck ownership on cleanup.
+		if o.diagnostic && (err == nil || errors.Is(err, context.DeadlineExceeded) || o.ctx != nil && o.ctx.Err() != nil) {
+			o.handle, o.unverified = 0, true
+		}
+		if err == nil {
 			s, err = o.read()
 		}
 	}
 	if err == nil {
-		o.handle = s.Handle
+		o.handle, o.unverified = s.Handle, false
 	}
 	if err != nil || !valid(s) {
 		o.retrySpec = spec
@@ -500,11 +530,11 @@ func (m *Meter) clear() {
 	defer cancel()
 	for _, owner := range []*nftOwner{&m.edge, &m.inet, &m.carrier, &m.localLeg} {
 		owner.ctx = ctx
-		for i := 0; i < 2 && owner.handle != 0 && ctx.Err() == nil; i++ {
+		for i := 0; i < 2 && owner.dirty() && ctx.Err() == nil; i++ {
 			owner.clear()
 		}
 		owner.ctx = nil
-		if owner.handle != 0 {
+		if owner.dirty() {
 			logErr("cleanup", errors.New("nft_cleanup_pending"))
 		}
 	}

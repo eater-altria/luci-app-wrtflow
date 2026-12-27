@@ -227,7 +227,7 @@ func (cur edgePacketSample) payload(prev edgePacketSample, down bool, elapsed ti
 
 func (m *Meter) observeReconciliation(ctx context.Context, o *Observation) {
 	ip := &m.ip
-	if ip.rules == "" && m.carrier.handle == 0 && m.localLeg.handle == 0 {
+	if ip.rules == "" && m.carrier.diagnostic && m.localLeg.diagnostic && !m.carrier.dirty() && !m.localLeg.dirty() {
 		ip.previous = edgePacketSample{}
 		ip.lastLocal = nil
 		return
@@ -247,7 +247,8 @@ func (m *Meter) observeReconciliation(ctx context.Context, o *Observation) {
 	defer cancel()
 	m.carrier.ctx, m.localLeg.ctx = child, child
 	defer func() { m.carrier.ctx, m.localLeg.ctx = nil, nil }()
-	m.carrier.diagnostic, m.localLeg.diagnostic = true, true
+	m.carrier.initDiagnostic("netdev", ip.rules == "")
+	m.localLeg.initDiagnostic("inet", ip.localRules == "")
 	spec := func(family, rules string) string {
 		if rules == "" {
 			return ""
