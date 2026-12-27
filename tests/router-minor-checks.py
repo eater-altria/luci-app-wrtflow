@@ -14,7 +14,7 @@ from unittest.mock import Mock, patch
 
 minor = runpy.run_path(str(Path(__file__).with_name('router-minor.py')))
 CURRENT = (Path(__file__).resolve().parents[1] / 'package/VERSION').read_text().strip()
-WITH_SINCE = ('2.0.0-r2', '2.0.1-r1', '2.0.1-r2', '2.0.1-r3')
+WITH_SINCE = ('2.0.0-r2', '2.0.1-r1', '2.0.1-r2', '2.0.1-r3', '2.0.2-r1')
 PREVIOUS = [v for v in ('2.0.0-r1', *WITH_SINCE) if v != CURRENT]
 
 
@@ -67,6 +67,9 @@ class Minor(unittest.TestCase):
     def test_patch3_only(self):
         self.check_dispatch({'PATCH3_DIR': 'patch3'}, {'2.0.1-r3': 'patch3'})
 
+    def test_v202_only(self):
+        self.check_dispatch({'V202_DIR': 'v202'}, {'2.0.2-r1': 'v202'})
+
     def test_all_revisions(self):
         self.check_dispatch({'R1_DIR': 'r1', 'R2_DIR': 'r2', 'PATCH1_DIR': 'patch1',
                              'PATCH2_DIR': 'patch2', 'PATCH3_DIR': 'patch3'},
@@ -112,6 +115,9 @@ python3() { echo "$@"; }
 
     def test_patch3_rollback(self):
         self.check_patch_rollback('2.0.1-r3', 'patch3.apk')
+
+    def test_v202_rollback(self):
+        self.check_patch_rollback('2.0.2-r1', 'v202.apk')
 
     def check_patch_rollback(self, previous, media):
         self.assertIn(previous, minor['RELEASES'])

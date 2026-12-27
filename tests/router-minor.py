@@ -44,8 +44,13 @@ PATCH3_SHA = {
     'aarch64_generic': '93ff411330c92d1972de0b8b552c6436ecbb7486fb8e6a620254f9003b91df2a',
     'x86_64': '0a19b1dcd58138ccab509116713abf48a90d3a5929398bc1943882018f19e33f',
 }
-RELEASES = {R1: R1_SHA, R2: R2_SHA, PATCH1: PATCH1_SHA, PATCH2: PATCH2_SHA, PATCH3: PATCH3_SHA}
-MEDIA = {R1: 'r1.apk', R2: 'r2.apk', PATCH1: 'patch1.apk', PATCH2: 'patch2.apk', PATCH3: 'patch3.apk'}
+V202 = '2.0.2-r1'
+V202_SHA = {
+    'aarch64_generic': '52d8f7c683ccf0eea9ad48638f89ca9015a6f414ff69c6ae70884517243d30b3',
+    'x86_64': '9b18333d18666e228f60bf23e778173afc4842a497d4ddc78f84f1b4b616cb93',
+}
+RELEASES = {R1: R1_SHA, R2: R2_SHA, PATCH1: PATCH1_SHA, PATCH2: PATCH2_SHA, PATCH3: PATCH3_SHA, V202: V202_SHA}
+MEDIA = {R1: 'r1.apk', R2: 'r2.apk', PATCH1: 'patch1.apk', PATCH2: 'patch2.apk', PATCH3: 'patch3.apk', V202: 'v202.apk'}
 MEDIA.update({V1: 'old.apk', CURRENT: 'new.apk'})
 SYSTEM = {'profile': 'lite', 'interval': 2, 'saveMinutes': 10}
 
@@ -388,7 +393,7 @@ def exercise(g, previous):
             assert device['first'] == first, 'device discovery time changed'
             row = address(g, device)
             assert row['at'] == observed, 'saved address lost'
-            if index == 2 and previous in (R2, PATCH1, PATCH2, PATCH3):
+            if index == 2 and previous in (R2, PATCH1, PATCH2, PATCH3, V202):
                 assert type(row.get('since')) is int and row['since'] == since, 'rollback since lost'
             if version == CURRENT:
                 restored = row.get('since', 0)
