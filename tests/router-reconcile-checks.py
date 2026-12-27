@@ -63,6 +63,73 @@ class Reconcile(unittest.TestCase):
                 with self.subTest(key=key, value=value), self.assertRaises(RuntimeError):
                     check(rep, diag, {**audit, key: value}, True, 'logical', 128, 192, 64)
 
+    @patch('builtins.print')
+    def test_short_frames(self, _print):
+        def meter(down, up):
+            return dict(down=down, up=up, seconds=10)
+
+        wan, edge, zero = meter(104, 104), meter(146, 104), meter(0, 0)
+        carrier = meter(148, 148)
+        diff = dict(meter(-42, 0), **{'from': 10, 'to': 20})
+        ip = dict(diff, down=0)
+        link = dict(name='wan', device='pppoe-wan', protocol='pppoe', known=True, up=True,
+                    carrier='eth1', counterDevice='pppoe-wan')
+        diag = dict(telemetry=dict(softwareOffload=False, rules=True, wans=[link]),
+                    issues=[], hardwareOffload=False,
+                    pppoe=[dict(name='wan', logical='pppoe-wan', carrier='eth1', source='logical',
+                                session=wan, underlay=carrier)],
+                    commonWAN=wan, difference=diff, history=[diff],
+                    meters=dict(wan=wan, devices=edge, ipv4=edge, router=zero),
+                    reconciliation=dict(seconds=10, rawWAN=wan, rawDevices=edge, router=zero,
+                                        reference=wan, clients=wan, local=zero,
+                                        rawDifference=diff, difference=ip, history=[ip]))
+        rows = {'i:pppoe-wan': wan, 'i:eth1': carrier, 'router': zero, 'd:02:04:00:00:01:02': edge}
+        rep = {'from': 10, 'to': 20, 'last': 20, 'covered': 10, 'clientSeconds': 10,
+               'total': wan, 'rows': [dict(row, key=name) for name, row in rows.items()]}
+        low = {'psd29': 37, 'psd37': 45, 'psu29': 51, 'psu37': 59}
+        high = {'psd29': 46, 'psd37': 46, 'psu29': 60, 'psu37': 60}
+
+        def run(report=rep, data=diag, counts=low):
+            router = Mock()
+            router.command.side_effect = lambda cmd: 'packets 1 bytes ' + str(counts[cmd.split()[-1]])
+            short = suite['short_frames']
+            with patch.dict(short.__globals__, J46={'ready': Mock(), 'mapping': suite['J46']['mapping']},
+                            history=Mock(side_effect=[{'last': 10}, report]), api=Mock(return_value=data),
+                            time=Mock()):
+                short(router, Mock())
+            self.assertCountEqual([c.args[0].split()[-1] for c in router.command.call_args_list], low.keys())
+
+        run()
+        run(counts=high)
+        for key in ('meters', 'difference', 'commonWAN'):
+            with self.subTest(missing=key), self.assertRaises(RuntimeError):
+                run(data={k: v for k, v in diag.items() if k != key})
+        for key in ('from', 'last', 'covered', 'clientSeconds'):
+            with self.subTest(window=key), self.assertRaises(RuntimeError):
+                run(report={**rep, key: rep[key]+1})
+        for row in rep['rows']:
+            if row['key'] == 'i:eth1':
+                continue  # Link control traffic is independent of the IP probe.
+            bad_rows = [dict(item, down=item['down']+1) if item is row else item for item in rep['rows']]
+            with self.subTest(row=row['key']), self.assertRaises(RuntimeError):
+                run(report=dict(rep, rows=bad_rows))
+        with self.assertRaises(RuntimeError):
+            run(data=dict(diag, telemetry=dict(diag['telemetry'], softwareOffload=True)))
+        for key in low:
+            for volume in (0, low[key]-1, high[key]+1):
+                with self.subTest(counter=key, volume=volume), self.assertRaises(RuntimeError):
+                    run(counts={**low, key: volume})
+        for key, value in diag['meters'].items():
+            for field in ('down', 'up', 'seconds'):
+                bad = dict(diag['meters'])
+                bad[key] = {**value, field: value[field]+1}
+                with self.subTest(meter=key, field=field), self.assertRaises(RuntimeError):
+                    run(data=dict(diag, meters=bad))
+        for key in ('difference', 'commonWAN'):
+            for field, value in diag[key].items():
+                with self.subTest(key=key, field=field), self.assertRaises(RuntimeError):
+                    run(data={**diag, key: {**diag[key], field: value+1}})
+
     def test_missing(self):
         diag, values = sample()
         del diag['reconciliation']

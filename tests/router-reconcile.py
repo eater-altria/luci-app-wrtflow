@@ -191,19 +191,45 @@ def short_frames(r, c):
     time.sleep(7)
     rep = history(r, start)
     stop = rep['to']
+    require(rep.get('from') == start and stop == rep.get('last') and stop-start >= 5,
+            'short ICMP history range')
     diag = api(r, 'traffic.diagnostics', **{'from': start, 'to': stop})
     total = sum(size+28 for size in sizes)
     ip = (total, total)
     edge = (total+14*len(sizes), total)
     require(pair(rep['total']) == ip and rep['covered'] == rep.get('clientSeconds') == stop-start,
             ('short ICMP delivery and coverage', rep['total']))
+    link = J46['mapping'](diag, False, 'logical')
+    seconds = stop-start
+    rows = {row['key']: pair(row) for row in rep['rows']}
+    require(rows.get('i:pppoe-wan') == ip and rows.get('d:02:04:00:00:01:02') == edge and
+            rows.get('router') == (0, 0), ('short ICMP raw rows', rows))
+    meters = diag.get('meters')
+    require(isinstance(meters, dict), 'missing short ICMP meters')
+    for key, meter, expected in [('session', link['session'], ip),
+                                 ('commonWAN', diag.get('commonWAN'), ip),
+                                 ('wan', meters.get('wan'), ip),
+                                 ('devices', meters.get('devices'), edge),
+                                 ('ipv4', meters.get('ipv4'), edge),
+                                 ('router', meters.get('router'), (0, 0))]:
+        require(isinstance(meter, dict) and meter.get('seconds') == seconds and
+                pair(meter) == expected, ('short ICMP', key, meter, expected))
+    diff = diag.get('difference')
+    require(isinstance(diff, dict) and diff.get('from') == start and diff.get('to') == stop and
+            diff.get('seconds') == seconds and signed(diff) == (-14*len(sizes), 0),
+            ('short ICMP raw difference', diff))
     verify_extension(diag, start, stop, dict(
         rawWAN=ip, rawDevices=edge, router=(0, 0), reference=ip, clients=ip,
         local=(0, 0), rawDifference=(-14*len(sizes), 0), difference=(0, 0)))
-    for direction in ('d', 'u'):
+    # RX excludes the Ethernet header, TX includes it. Padding can extend
+    # the PPPoE payload to 46 bytes, including its eight-byte header.
+    for direction, header in (('d', 8), ('u', 22)):
         for size in (29, 37):
             out = r.command(f'nft list counter netdev wrtflow_ip ps{direction}{size}')
             require(re.findall(r'packets (\d+) bytes', out) == ['1'], ('short bucket', out))
+            volumes = re.findall(r'packets 1 bytes (\d+)\b', out)
+            require(len(volumes) == 1 and size+header <= int(volumes[0]) <= 38+header,
+                    ('short bucket bytes', direction, size, out))
     print('PASS short ICMP frames, 29/37/38 IP bytes in both directions', flush=True)
 
 

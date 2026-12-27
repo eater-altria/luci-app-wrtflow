@@ -114,7 +114,7 @@ case "${1:-host}" in
     bench) benchmarks ;;
     all)
         backend; browser; packages; routers
-        if [ -n "${R1_DIR:-}${R2_DIR:-}" ]; then minor; fi
+        if [ -n "${R1_DIR:-}${R2_DIR:-}${PATCH1_DIR:-}" ]; then minor; fi
         if [ -n "${HA_PYTHON:-}" ]; then ha; fi
         benchmarks ;;
     *) echo "Usage: $0 [host|backend|browser|package|legacy|router|minor|ha|bench|all]" >&2; exit 2 ;;

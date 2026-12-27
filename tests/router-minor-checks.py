@@ -57,6 +57,38 @@ def snapshots(fault, since=22):
 
 
 class Minor(unittest.TestCase):
+    def test_patch1_only(self):
+        root = Path(__file__).resolve().parents[1]
+        script = (root / 'tools/verify.sh').read_text()
+        # Exercise the real dispatch and minor_pair, without running guest tools.
+        prefix, case, dispatch = script.partition('case "${1:-host}" in')
+        self.assertTrue(case)
+        stubs = """
+backend() { :; }
+browser() { :; }
+packages() { :; }
+routers() { :; }
+benchmarks() { :; }
+python3() { echo "$@"; }
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            (work / 'tools').mkdir()
+            (work / 'package').mkdir()
+            (work / 'package/VERSION').write_text(CURRENT)
+            for entry in ('all', 'minor'):
+                with self.subTest(entry=entry):
+                    out = subprocess.check_output(
+                        ['/bin/sh', '-c', prefix + stubs + case + dispatch,
+                         str(work / 'tools/verify.sh'), entry],
+                        env={'PATH': '/usr/bin:/bin', 'PATCH1_DIR': 'patch1'}, text=True)
+                    lines = [line for line in out.splitlines() if '--previous-version 2.0.1-r1 ' in line]
+                    self.assertEqual(len(lines), 2)
+                    for arch in ('aarch64_generic', 'x86_64'):
+                        self.assertTrue(any(f'--arch {arch} ' in line and
+                                            f'--previous patch1/luci-app-wrtflow-2.0.1-r1.{arch}.apk ' in line
+                                            for line in lines), lines)
+
     def test_diagnostics(self):
         wan = dict(down=37, up=0, seconds=10)
         data = dict(meters={'wan': wan}, difference=dict(seconds=10))
