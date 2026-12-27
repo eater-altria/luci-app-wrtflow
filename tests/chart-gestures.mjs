@@ -59,16 +59,16 @@ test('offline chart gestures', async (t) => {
         { series, covered: 95, first: start, from: start, to: start + 100, step: 5 },
         { metric: 'speed', lines: { down: true, up }, events, privacy }
       )
-    window.denseEvents = (events, privacy = false) => {
+    window.denseEvents = (events, privacy = false, missing = false) => {
       const points = Array.from({ length: 115 }, (_, i) => [
         i * 600,
         (i + 1) * 600,
         i * 70,
         i * 50,
-        i === 113 ? 0 : 600
+        missing || i === 113 ? 0 : 600
       ])
       draw(
-        { series: points, covered: 114 * 600, first: 1, from: 0, to: 115 * 600, step: 600 },
+        { series: points, covered: missing ? 0 : 114 * 600, first: 1, from: 0, to: 115 * 600, step: 600 },
         { metric: 'speed', lines: { down: true, up: true }, events, privacy }
       )
       render({ lines: [{ key: 'wan', name: 'WAN', points }], events, privacy })
@@ -328,6 +328,26 @@ test('offline chart gestures', async (t) => {
       assert.doesNotMatch(await area.getAttribute('aria-valuetext'), /设备上线|重启|设备离线/)
     }
     assert.deepEqual(await paths(), reference)
+  })
+  await t.test('all-missing intervals retain events with accessible long details', async () => {
+    const events = Array.from({ length: 12 }, (_, i) => ({
+      at: 114 * 600 + i,
+      kind: 'system.gap',
+      message: '采样中断 <' + i + '>'
+    }))
+    await p.evaluate((events) => denseEvents(events, false, true), events)
+    assert.equal(await main.getAttribute('aria-disabled'), 'false')
+    assert.equal(await main.locator('.curve').count(), 0)
+    assert.equal(await main.locator('.mc-gap').count(), 1)
+    await main.press('End')
+    assert.match(await main.getAttribute('aria-valuetext'), /暂无记录.*采样中断 <11>/)
+    assert.ok(await p.locator('#tooltip p').evaluate((e) => e.scrollHeight <= e.clientHeight))
+    await p.locator('#chart-events summary').press('Enter')
+    assert.match(await p.innerText('#chart-events'), /采样中断 <11>/)
+    await p.evaluate((events) => denseEvents(events, true, true), events)
+    assert.equal(await main.getAttribute('aria-disabled'), 'true')
+    assert.ok(await p.isHidden('#chart-events'))
+    assert.doesNotMatch(await p.innerHTML('#chart-events'), /采样中断/)
   })
   await t.test('repeated activity across narrow intervals repacks on zoom and resize', async () => {
     const events = Array.from({ length: 256 }, (_, i) => ({

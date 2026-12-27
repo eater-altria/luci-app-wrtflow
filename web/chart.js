@@ -137,6 +137,8 @@ function gestures(
     rect.setAttribute('width', last.x - first.x)
   }
   function nearest(e) {
+    const mark = e.target.closest('.event-marker')
+    if (mark) return Number(mark.dataset.bin)
     const x = e.clientX - area.getBoundingClientRect().left
     const bins = points()
     let i = 0
@@ -265,7 +267,27 @@ export function chart() {
     peakIndex = 0
   const area = $('plot-area'),
     cursor = $('cursor'),
-    tip = $('tooltip')
+    tip = $('tooltip'),
+    details = $('chart-events')
+  function eventDetails(rows) {
+    details.hidden = !rows.some((p) => p.verbose)
+    if (details.hidden) details.open = false
+    details.lastElementChild.innerHTML = details.hidden
+      ? ''
+      : rows
+          .filter((p) => p.messages.length)
+          .map(
+            (p) =>
+              '<p><time>' +
+              stamp(p.a, 'display') +
+              ' – ' +
+              stamp(p.z, 'display') +
+              '</time><br>' +
+              esc(p.messages.join(' · ')) +
+              '</p>'
+          )
+          .join('')
+  }
   function hide() {
     pinnedAt = undefined
     current = -1
@@ -303,7 +325,9 @@ export function chart() {
           up +
           '</b></div>'
         : '<div>暂无记录</div>')
-    if (messages) tip.innerHTML += '<p>' + esc(messages) + '</p>'
+    if (messages)
+      tip.innerHTML +=
+        '<p>' + (p.verbose ? p.messages.length + ' 项事件，详见图下列表' : esc(messages)) + '</p>'
     const width = tip.offsetWidth
     tip.style.left =
       Math.max(0, Math.min(w - width, p.x + width + 14 <= w ? p.x + 14 : p.x - width - 14)) + 'px'
@@ -321,7 +345,9 @@ export function chart() {
       return draw()
     }
     input.cancel()
-    const empty = !data.covered || !series.length
+    const empty =
+      !series.length ||
+      (!data.covered && !options.events?.some((e) => e.at >= series[0][0] && e.at < series.at(-1)[1]))
     $('zoom-out').disabled = $('reset-zoom').disabled = !windowRange
     $('zoom-in').disabled = series.length < 3
     document.querySelector('.plot-tools').hidden = empty
@@ -335,6 +361,7 @@ export function chart() {
       area.innerHTML = ''
       $('unit').hidden = true
       points = []
+      eventDetails([])
       hide()
       return
     }
@@ -410,6 +437,8 @@ export function chart() {
     if (options.lines.down) body += seriesPath(points, 'd', base, 'download')
     if (options.lines.up) body += seriesPath(points, 'u', base, 'upload')
     body += eventMarkers(points, options.events, base + 8)
+    for (const p of points) p.verbose = p.messages.length > 3 || p.messages.join(' · ').length > 38
+    eventDetails(points)
     peakIndex = values.findIndex(
       (p) => p.n && ((options.lines.down && p.d === mode.max) || (options.lines.up && p.u === mode.max))
     )
@@ -513,6 +542,7 @@ export function chart() {
       hide()
       data = mode = options = windowRange = null
       points = []
+      eventDetails([])
       area.replaceChildren()
       return
     }
@@ -550,7 +580,7 @@ function eventMarkers(bins, events, y) {
   let i = 0,
     body = ''
   const last = new Map()
-  for (const bin of bins) {
+  for (const [index, bin] of bins.entries()) {
     bin.messages = []
     while (i < ordered.length && ordered[i].at < bin.a) i++
     if (i === ordered.length || ordered[i].at >= bin.z) continue
@@ -574,9 +604,9 @@ function eventMarkers(bins, events, y) {
       last.set(key, x)
       const title = '<title>' + esc(label) + '</title>'
       if (important)
-        highlights += `<path class="event-marker" fill="var(--warning)" d="M${pt(x, y - 3.5)}l3.5 3.5-3.5 3.5-3.5-3.5Z">${title}</path>`
+        highlights += `<path class="event-marker" data-bin="${index}" fill="var(--warning)" d="M${pt(x, y - 3.5)}l2.5 3.5-2.5 3.5-2.5-3.5Z">${title}</path>`
       else
-        body += `<circle class="event-marker" fill="var(--fine)" cx="${x}" cy="${round(y)}" r="1.65">${title}</circle>`
+        body += `<circle class="event-marker" data-bin="${index}" fill="var(--fine)" cx="${x}" cy="${round(y)}" r="1.65">${title}</circle>`
     }
     body += highlights
   }

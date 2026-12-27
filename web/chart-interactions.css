@@ -106,3 +106,16 @@
 .mc-tools [hidden] {
   display: none;
 }
+#chart-events {
+  color: var(--ink);
+  font-size: var(--text-footnote);
+  overflow-wrap: anywhere;
+}
+#chart-events summary {
+  line-height: 44px;
+  cursor: pointer;
+  color: var(--accent-text);
+}
+#chart-events time {
+  color: var(--muted);
+}
