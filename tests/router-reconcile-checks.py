@@ -62,6 +62,23 @@ class Reconcile(unittest.TestCase):
         counts = dict(tx=(1, 68), rx=(1, 54), pwup=(1, 68), psu40=(1, 68), pmismatch=(0, 0))
         verify = suite['verify_egress']
         verify(10, 15, rep, diag, counts)
+        for key in ('i:pppoe-wan', 'router', 'd:02:04:00:00:01:02', 'ipv4', 'ipv6', 'devices', 'wan'):
+            idle = dict(zero, key=key)
+            verify(10, 15, dict(rep, rows=rep['rows'] + [idle]), diag, counts)
+            for side in ('down', 'up'):
+                bad = dict(idle, **{side: 40})
+                with self.subTest(key=key, side=side), self.assertRaises(RuntimeError):
+                    verify(10, 15, dict(rep, rows=rep['rows'] + [bad]), diag, counts)
+        for down, up in ((4096, 4164), (4097, 68), (0, 4165), (0, 67), (0, 10**9)):
+            wire = dict(carrier, down=down, up=up)
+            report = dict(rep, rows=[dict(wire, key='i:eth1')])
+            data = dict(diag, pppoe=[dict(diag['pppoe'][0], underlay=wire)])
+            with self.subTest(down=down, up=up):
+                if (down, up) == (4096, 4164):
+                    verify(10, 15, report, data, counts)
+                else:
+                    with self.assertRaises(RuntimeError):
+                        verify(10, 15, report, data, counts)
         for key in counts:
             changed = (1, 68) if key == 'pmismatch' else (0, 0)
             with self.subTest(key=key), self.assertRaises(RuntimeError):

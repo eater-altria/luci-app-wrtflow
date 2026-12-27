@@ -464,8 +464,17 @@ def verify_egress(start, stop, rep, diag, counts):
             pair(rep['total']) == (0, 0), 'egress raw WAN')
     link = J46['mapping'](diag, False, 'logical')
     carrier = link['underlay']
-    require(carrier['seconds'] == seconds and pair(carrier)[1] >= 68 and
+    # As in verify_short_raw, allow bounded PPP control traffic per direction.
+    down, up = pair(carrier)
+    require(carrier['seconds'] == seconds and down <= 4096 and 68 <= up <= 68 + 4096 and
             J04['totals'](rep).get('i:eth1') == pair(carrier), ('carrier', carrier))
+    # Idle rows may be absent. Check every returned row, including duplicate keys.
+    for row in rep['rows']:
+        key = row['key']
+        if key == 'i:eth1':
+            require(pair(row) == (down, up), ('carrier history', row))
+        elif key in ('i:pppoe-wan', 'router', 'ipv4', 'ipv6', 'devices', 'wan') or key.startswith('d:'):
+            require(pair(row) == (0, 0), ('egress raw history', key, pair(row)))
     for meter in (link['session'], diag['commonWAN'], diag['meters']['wan'],
                   diag['meters']['devices'], diag['meters']['router']):
         require(meter['seconds'] == seconds and pair(meter) == (0, 0), meter)
