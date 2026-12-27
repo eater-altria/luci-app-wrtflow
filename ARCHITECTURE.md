@@ -87,7 +87,7 @@ netifd / ubus    /proc/net/dev    nftables
 | 系统和流量 | [system.go](daemon/system.go) 汇总健康状态、时钟和资源预算；[traffic.go](daemon/traffic.go) 负责计量配置、服务统计与对账诊断。 |
 | 设备 | [device.go](daemon/device.go) 管理设备档案与合并关系；[device_presence.go](daemon/device_presence.go) 维护发现与在线证据；[device_history.go](daemon/device_history.go) 生成设备明细。 |
 | 分析 | [analytics.go](daemon/analytics.go) 对指定区间做分桶、同比和排行，沿用历史覆盖与设备归属口径。 |
-| 网络质量 | [quality.go](daemon/quality.go) 管质量配置，[quality_probe.go](daemon/quality_probe.go) 调度主动探测，[quality_archive.go](daemon/quality_archive.go) 维护探测序列，[quality_speed.go](daemon/quality_speed.go) 执行主动测速。 |
+| 网络质量 | [quality.go](daemon/quality.go) 管质量配置，[quality_probe.go](daemon/quality_probe.go) 调度主动探测，[quality_archive.go](daemon/quality_archive.go) 维护探测序列，[quality_speed.go](daemon/quality_speed.go) 串行调度 Ookla CLI 安装、节点查询和测速任务。 |
 | 告警 | [alerts.go](daemon/alerts.go) 维护规则和告警生命周期，[alert_metrics.go](daemon/alert_metrics.go) 评估指标，[alert_notify.go](daemon/alert_notify.go) 发送通知。 |
 | 集成 | [integration.go](daemon/integration.go) 协调外部输出与 Nikki 观测，[HTTP](daemon/integration_http.go) 和 [MQTT](daemon/integration_mqtt.go) 各自独立处理；Prometheus 文本复用受权限保护的只读入口。所有外部集成默认关闭。 |
 | 存储 | [runtime_storage.go](daemon/runtime_storage.go) 串行调度加载、保存、维护、备份和恢复；[store.go](daemon/store.go) 处理分段读写和配额控制。 |
@@ -162,7 +162,7 @@ netifd / ubus    /proc/net/dev    nftables
 
 ### 模块状态与历史归档
 
-[状态存储](daemon/runtime_projection.go) 按模块持久化设备和质量状态：先写兼容 r1 的主文件（`devices.state.gz` 或 `quality.state.gz`），再写可选扩展文件。`devices-extra.state.gz` 补充最后在线时间、地址采样和共享状态变化，`quality-extra.state.gz` 补充探测序列、主文件未收录的探测点以及重拨协议证据。主文件和扩展各自的 `data` 载荷上限均为 1 MiB（扩展内部的摘要与封装算在载荷内），读取时会给最外层版本封装另留 128 字节解压余量，加载合并后的模块状态同样不得超过 1 MiB。
+[状态存储](daemon/runtime_projection.go) 按模块持久化设备和质量状态：先写兼容 r1 的主文件（`devices.state.gz` 或 `quality.state.gz`），再写可选扩展文件。`devices-extra.state.gz` 补充最后在线时间、地址采样和共享状态变化，`quality-extra.state.gz` 补充探测序列、主文件未收录的探测点、重拨协议证据及 Ookla 测速记录。主文件保留旧版测速历史，旧版程序只能看到这部分记录。主文件和扩展各自的 `data` 载荷上限均为 1 MiB（扩展内部的摘要与封装算在载荷内），读取时会给最外层版本封装另留 128 字节解压余量，加载合并后的模块状态同样不得超过 1 MiB。
 
 每个文件采用原子替换写入，但主文件和扩展之间仍可能被中断。因此扩展文件绑定了主文件 `data` 字段原始 JSON 字节的 SHA-256 摘要（外层版本封装不参与计算）：扩展缺失或摘要对不上时，只加载主文件，损坏的扩展单独隔离。如果没有新增扩展证据，系统会删掉旧扩展文件，防止下次启动把已清除的数据又捞回来；即便内存状态没变化，保存时也会检查磁盘文件是否还在。注意这种双文件兼容只覆盖模块状态，配置字段能否降级回退需另行核对，详见[状态往返与故障测试](daemon/runtime_projection_test.go)。
 

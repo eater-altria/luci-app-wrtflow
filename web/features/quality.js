@@ -1,3 +1,4 @@
+import { speedtest, speedOrigin, speedDetails } from './speedtest.js'
 import { saveConfig } from './config-feedback.js'
 import { esc, format, stamp } from '../lib.js'
 const num = (v, u = '') => (Number.isFinite(v) && v >= 0 ? Number(v.toFixed(2)) + u : '—')
@@ -219,6 +220,8 @@ function report(d, ctx, state) {
         ]) +
         '<p>最近成功 · ' +
         date(latest.at) +
+        ' · ' +
+        speedOrigin(latest, ctx.privacy) +
         '</p>'
       : '') +
     trend(d.speeds, true, date) +
@@ -229,7 +232,7 @@ function report(d, ctx, state) {
           list(
             d.speeds,
             (s) =>
-              `<strong>${date(s.at)} · ${s.ok ? '完成' : '未完成'}</strong><p>下载 ${throughput(s.down)} · 上传 ${throughput(s.up)} · 空载 ${ms(s.idle)} · 负载 ${ms(s.loaded)}</p><p>测速流量 ↓ ${measured(s.downBytes) ? format(s.downBytes) : '—'} ↑ ${measured(s.upBytes) ? format(s.upBytes) : '—'}</p>`
+              `<strong>${date(s.at)} · ${s.ok ? '完成' : '未完成'}</strong><p>${speedOrigin(s, ctx.privacy)}</p><p>下载 ${throughput(s.down)} · 上传 ${throughput(s.up)}</p>${speedDetails(s)}`
           )
         )
       : '<p>所选时间段内暂无测速记录</p>')
@@ -271,7 +274,7 @@ function report(d, ctx, state) {
   return (
     title('WAN · ' + name(states, d.wan), availability + '<p>在线率只按有监控记录的时段计算。</p>') +
     title(
-      '测速历史' + (d.running ? ' · 进行中' : ''),
+      '测速历史',
       (d.lastSpeed > 0 && (d.lastSpeed < ctx.from || d.lastSpeed >= ctx.to)
         ? '<p>最近一次测速开始于 ' + date(d.lastSpeed) + '，在所选区间之外。</p>'
         : '') + speeds
@@ -337,15 +340,11 @@ function field(key, label, value, min, max) {
 const toggle = (key, label, value) =>
   `<label class="wq-toggle"><input type="checkbox" name="${key}" ${value ? 'checked' : ''}>${label}</label>`
 function editor(form, c) {
-  const s = c.speed || {}
   form.innerHTML = `<h3>主动探测</h3>${toggle('enabled', '启用定期探测', c.enabled)}
  <div class="wq-fields">${field('interval', '间隔（秒）', c.interval ?? 60, 10, 3600)}${field('timeout', '超时（秒）', c.timeout ?? 4, 1, 8)}${field('fail', '连续失败次数', c.fail ?? 3, 1, 10)}${field('recover', '连续恢复次数', c.recover ?? 2, 1, 10)}</div>
  <p>最多添加 8 个目标。输入框里的星号表示沿用原地址；如果删除了前面的目标，后面顺位前移的目标需要重新填写地址。</p>
  <p>公网地址探测只会请求你填写的 HTTPS 接口（对方会看到你的出口 IP）。接口须直接返回单个纯文本公网 IP，不超过 64 字节，不支持重定向。</p>
  <div class="wq-targets"></div><button type="button">添加目标</button>
- <h3>测速</h3>${toggle('speed', '允许手动或定时测速', s.enabled)}
- <p>请填写可信的 HTTP(S) 测速地址，每次测速上下行各消耗最多 4 MiB 流量（下载量不足 64 KiB 时不计入下载速率）。开启定时测速后可能会立即触发一次，手动测速至少需间隔 5 分钟。</p>
- <div class="wq-fields">${field('download', '下载地址（GET / HEAD）', s.download?.url)}${field('upload', '上传地址（POST）', s.upload?.url)}${field('minutes', '定时间隔（0 关闭，60–10080 分钟）', s.minutes ?? 0, 0, 10080)}</div>
  <button type="submit">保存设置</button>`
   const box = form.querySelector('.wq-targets'),
     add = form.querySelector('button')
@@ -435,48 +434,23 @@ function payload(form) {
   })
   if (f.enabled.checked && !targets.length) throw Error('need_target')
   if (new Set(targets.map((t) => t.id)).size !== targets.length) throw Error('duplicate_id')
-  if (f.minutes.valueAsNumber > 0 && f.minutes.valueAsNumber < 60) throw Error('minutes')
-  if (f.speed.checked && (!f.download.value.trim() || !f.upload.value.trim())) throw Error('need_speed')
   return {
     enabled: f.enabled.checked,
     interval: +f.interval.value,
     timeout: +f.timeout.value,
     fail: +f.fail.value,
     recover: +f.recover.value,
-    targets,
-    speed: {
-      enabled: f.speed.checked,
-      minutes: +f.minutes.value,
-      download: { url: f.download.value.trim() },
-      upload: { url: f.upload.value.trim() }
-    }
+    targets
   }
 }
 export async function mount(root, ctx) {
   root.innerHTML =
-    '<div class="wq"><div role="status">正在加载网络质量数据…</div><div class="wq-report"></div><div class="wq-admin"></div></div>'
+    '<div class="wq"><div role="status">正在加载网络质量数据…</div><section class="wq-speedtest" hidden></section><div class="wq-report"></div><div class="wq-admin"></div></div>'
   const output = root.querySelector('.wq-report'),
     status = root.querySelector('[role=status]'),
     admin = root.querySelector('.wq-admin')
   const state = { page: 0 }
-  let data,
-    timer,
-    budget = 0,
-    manual = false
-  const stop = () => {
-    clearTimeout(timer)
-    budget = 0
-    manual = false
-  }
-  ctx.signal.addEventListener?.('abort', stop, { once: true })
-  function poll() {
-    clearTimeout(timer)
-    if (ctx.signal.aborted || !budget) return
-    timer = setTimeout(() => {
-      budget--
-      void refresh()
-    }, 2000)
-  }
+  let data, panel, onConflict
   function draw() {
     if (!data || ctx.signal.aborted || mode !== access()) return
     const focus = output.contains(document.activeElement) ? document.activeElement : null
@@ -506,7 +480,6 @@ export async function mount(root, ctx) {
     generation = 0,
     seq = 0,
     summaryVersion,
-    running = null,
     updateButton = () => {}
   const access = () => (ctx.privacy ? 'private' : ctx.writable ? 'write' : 'read')
   async function configure(ticket) {
@@ -523,9 +496,8 @@ export async function mount(root, ctx) {
     }
     if (!valid()) return
     admin.innerHTML =
-      '<button type="button" disabled>立即测速</button><div role="status"></div><form></form><button type="button" hidden>放弃未保存修改并重新加载</button>'
-    const run = admin.querySelector('button'),
-      form = admin.querySelector('form')
+      '<div role="status"></div><form></form><button type="button" hidden>放弃未保存修改并重新加载</button>'
+    const form = admin.querySelector('form')
     const note = admin.querySelector('[role=status]'),
       reload = admin.lastElementChild
     reload.onclick = () => {
@@ -533,7 +505,6 @@ export async function mount(root, ctx) {
       mode = undefined
       void refresh()
     }
-    let busy = false
     // The session may have read another version since this form was rendered.
     const versionOf = (config) => ctx.revision?.('quality', config)
     let version = versionOf(c),
@@ -543,32 +514,49 @@ export async function mount(root, ctx) {
       reload.hidden = false
       note.textContent =
         syncWarning ||
-        '配置可能已在其他会话更新、服务已重启或版本信息缺失。你当前的修改仍保留在表单中，请重新加载设置后再保存或测速。'
+        '配置可能已在其他会话更新、服务已重启或版本信息缺失。你当前的修改仍保留在表单中，请重新加载设置后再保存。'
+      panel.feedback(syncWarning || '设置已变更。请先在主动探测下方重新加载设置。')
       if (first) ctx.toast(note.textContent)
+    }
+    onConflict = () => {
+      conflict()
+      sync()
     }
     const sync = () => {
       // Either initial read may finish first. Older servers omit the revision.
       const mismatch = summaryVersion !== undefined && summaryVersion !== version
       if (valid() && !form.inert && (!reload.hidden || mismatch)) conflict()
-      form.querySelector('[type=submit]').disabled = busy || !reload.hidden || !valid()
-      run.disabled =
-        !valid() || busy || form.inert || !reload.hidden || running !== false || c.speed?.enabled !== true
+      form.querySelector('[type=submit]').disabled = !reload.hidden || !valid() || form.inert
+      if (valid()) panel.allow(reload.hidden && !form.inert && data ? version : undefined)
     }
     updateButton = sync
     editor(form, c)
+    panel.configurePlan(c.schedule, commit)
     if (typeof version !== 'string' || !version) conflict()
     sync()
-    form.onsubmit = async (e) => {
+    form.onsubmit = (e) => {
       e.preventDefault()
-      if (!valid() || form.inert || busy || !reload.hidden) return
+      return commit()
+    }
+    // Both editors share a revision. Only post the draft that was explicitly saved.
+    async function commit(plan) {
+      const scheduling = plan !== undefined
+      if (!valid() || form.inert || !reload.hidden) return
       form.inert = true
       sync()
       try {
-        const { next, warning } = await saveConfig(ctx, 'quality', payload(form), version)
+        const updated = scheduling ? { ...c, targets: c.targets || [] } : payload(form)
+        const schedule = scheduling ? plan : c.schedule
+        if (schedule) updated.schedule = schedule
+        else delete updated.schedule
+        const { next, warning } = await saveConfig(ctx, 'quality', updated, version)
         if (!valid()) return
-        if (!next && warning) {
+        if (
+          warning &&
+          (!next || scheduling || JSON.stringify(c.schedule) !== JSON.stringify(next.schedule))
+        ) {
           syncWarning = warning
-          editor(form, c)
+          if (!scheduling) editor(form, c)
           return conflict()
         }
         version = versionOf(next)
@@ -579,22 +567,31 @@ export async function mount(root, ctx) {
         c = next
         // Supersede any summary requested before this save.
         summaryVersion = undefined
-        editor(form, c)
         reload.hidden = true
-        note.textContent =
-          warning || (c.enabled ? '设置已保存，定期探测已开启。' : '设置已保存，主动探测已关闭。')
-        ctx.toast(warning || '设置已保存')
+        if (scheduling) {
+          panel.configurePlan(c.schedule, commit)
+          panel.feedback(c.schedule ? '测速计划已保存。' : '定时测速已关闭。')
+        } else {
+          editor(form, c)
+          note.textContent =
+            warning || (c.enabled ? '设置已保存，定期探测已开启。' : '设置已保存，主动探测已关闭。')
+        }
+        ctx.toast(warning || (scheduling ? '测速计划已保存' : '设置已保存'))
         await refresh()
       } catch (err) {
         if (valid()) {
           const code = err?.code || err?.message
           if (code === 'config_changed') return conflict()
+          if (scheduling) {
+            panel.feedback(
+              '保存测速计划失败。请核对执行时间、时区、出口和节点 ID，再检查设备时间与网络连接。'
+            )
+            return
+          }
           const hints = new Map([
             ['public_url', '请填写有效的 HTTPS 查询地址，不要包含账号密码、# 号或反斜杠。'],
             ['need_target', '开启定期探测前，请至少添加一个探测目标。'],
-            ['duplicate_id', '目标标识不能重复，请修改后再保存。'],
-            ['minutes', '定时间隔请填 0（关闭）或 60–10080 分钟。'],
-            ['need_speed', '开启测速时，需要同时填写下载和上传地址。']
+            ['duplicate_id', '目标标识不能重复，请修改后再保存。']
           ])
           note.textContent =
             hints.get(code) ||
@@ -608,45 +605,12 @@ export async function mount(root, ctx) {
         sync()
       }
     }
-    run.onclick = async () => {
-      if (
-        !valid() ||
-        busy ||
-        form.inert ||
-        !reload.hidden ||
-        running !== false ||
-        c.speed?.enabled !== true
-      )
-        return
-      busy = true
-      sync()
-      try {
-        await ctx.write('quality.speed', { revision: version })
-        if (valid()) {
-          budget = 18
-          manual = true
-          note.textContent = '测速已开始，请稍候。'
-          ctx.toast('测速已开始')
-        }
-      } catch (err) {
-        if (valid()) {
-          if ((err?.code || err?.message) === 'config_changed') return conflict()
-          note.textContent = '暂时无法启动测速，请确认已开启测速功能，且距离上次测速已满 5 分钟。'
-          ctx.toast(note.textContent)
-        }
-      } finally {
-        if (valid()) await refresh()
-        busy = false
-        sync()
-      }
-    }
   }
   async function refresh() {
     if (ctx.signal.aborted) return
     const ticket = ++seq
     let setup
     if (mode !== access()) {
-      stop()
       data = null
       summaryVersion = undefined
       state.key = null
@@ -656,51 +620,27 @@ export async function mount(root, ctx) {
       admin.replaceChildren()
       output.replaceChildren()
       updateButton = () => {}
-      running = null
+      panel?.dispose()
+      panel = speedtest(root.querySelector('.wq-speedtest'), ctx, refresh, () => onConflict?.())
       if (mode === 'write') setup = configure(generation)
     }
     try {
+      const sequence = panel.sequence
       const d = await ctx.read('quality.summary', { from: ctx.from, to: ctx.to, zone: ctx.zone })
       if (ctx.signal.aborted || ticket !== seq) return
       summaryVersion = d.revision
       data = d
+      panel.summary(d.speedtest, sequence)
       draw()
       status.textContent = ''
-      if (d.running && !running && !manual) budget = 18
-      running = !!d.running
-      if (running) {
-        if (budget) poll()
-        else if (manual) status.textContent = '暂时还没等到测速结果，请稍后刷新页面查看。'
-      } else {
-        if (manual) {
-          const note = admin.querySelector('[role=status]')
-          const started = d.lastSpeed || ctx.now
-          const result = d.speeds.find((s) => s.at === started)
-          if (note)
-            note.textContent =
-              started < ctx.from || started >= ctx.to
-                ? '测速已结束，启动时间在所选区间之外，请切换到最近时段查看。'
-                : result?.ok
-                  ? '测速已完成。'
-                  : result
-                    ? '测速未完成，请检查测速服务是否正常响应、下载数据量是否充足。'
-                    : '测速已结束，但在当前所选时段内未找到对应记录。'
-        }
-        stop()
-      }
       updateButton()
     } catch (err) {
       if (ticket === seq && !ctx.signal.aborted) {
         const changed = (err?.code || err?.message) === 'config_changed'
+        data = null
         if (changed) summaryVersion = null
         status.textContent = changed ? '网络质量配置已变更，请重新加载。' : '加载失败，请刷新页面重试'
         output.replaceChildren()
-        if (budget) poll()
-        else if (manual) {
-          const note = admin.querySelector('[role=status]')
-          if (note) note.textContent = '获取测速状态失败，请刷新页面重试。'
-        }
-        running = true
         updateButton()
       }
     }

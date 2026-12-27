@@ -10,12 +10,14 @@ On supported PPPoE links, **网络诊断 → 同期外网差异** compares raw a
 
 ## Installation and upgrades
 
-[WRTFlow v2.0.3](https://github.com/eater-altria/luci-app-wrtflow/releases/tag/v2.0.3) ships as package revision `2.0.3-r1`. Match the exact architecture reported by `cat /etc/apk/arch` (apk) or `opkg print-architecture` (opkg). Because the packages are unsigned, verify your download against [SHA256SUMS](https://github.com/eater-altria/luci-app-wrtflow/releases/download/v2.0.3/SHA256SUMS) before installing.
+Use **网络质量** for manual or [scheduled speed tests](USER_GUIDE.md#定时测速). Install the [official Ookla Speedtest CLI](USER_GUIDE.md#使用-ookla-speedtest-cli-测速) separately. Existing test history remains available after upgrading. To receive results through your notification channels, [add a reporting rule](USER_GUIDE.md#测速结果上报).
+
+[WRTFlow v2.1.0](https://github.com/eater-altria/luci-app-wrtflow/releases/tag/v2.1.0) ships as package revision `2.1.0-r2`. Match the exact architecture reported by `cat /etc/apk/arch` (apk) or `opkg print-architecture` (opkg). Because the packages are unsigned, verify your download against [SHA256SUMS](https://github.com/eater-altria/luci-app-wrtflow/releases/download/v2.1.0/SHA256SUMS) before installing.
 
 | CPU and firmware architecture | apk-tools | opkg |
 | --- | --- | --- |
-| ARM64 · `aarch64_generic` | [APK](https://github.com/eater-altria/luci-app-wrtflow/releases/download/v2.0.3/luci-app-wrtflow-2.0.3-r1.aarch64_generic.apk) | [IPK](https://github.com/eater-altria/luci-app-wrtflow/releases/download/v2.0.3/luci-app-wrtflow_2.0.3-r1_aarch64_generic.ipk) |
-| x86-64 · `x86_64` | [APK](https://github.com/eater-altria/luci-app-wrtflow/releases/download/v2.0.3/luci-app-wrtflow-2.0.3-r1.x86_64.apk) | [IPK](https://github.com/eater-altria/luci-app-wrtflow/releases/download/v2.0.3/luci-app-wrtflow_2.0.3-r1_x86_64.ipk) |
+| ARM64 · `aarch64_generic` | [APK](https://github.com/eater-altria/luci-app-wrtflow/releases/download/v2.1.0/luci-app-wrtflow-2.1.0-r2.aarch64_generic.apk) | [IPK](https://github.com/eater-altria/luci-app-wrtflow/releases/download/v2.1.0/luci-app-wrtflow_2.1.0-r2_aarch64_generic.ipk) |
+| x86-64 · `x86_64` | [APK](https://github.com/eater-altria/luci-app-wrtflow/releases/download/v2.1.0/luci-app-wrtflow-2.1.0-r2.x86_64.apk) | [IPK](https://github.com/eater-altria/luci-app-wrtflow/releases/download/v2.1.0/luci-app-wrtflow_2.1.0-r2_x86_64.ipk) |
 
 1. Check your firmware version, free storage, system clock, and architecture. Required dependencies are `luci-base`, `luci-mod-status`, `ucode-mod-fs`, `nftables-json`, `kmod-nft-core`, `rpcd`, and `ucode-mod-ubus`; kernel modules must match your running firmware.
 2. Before upgrading from 1.x, keep a working copy of the old package and note down the WAN totals and coverage from a completed interval. Stop WRTFlow, then back up its UCI config, private state, and entire history directory (including hidden files) off the router. If your history lives on external storage, confirm the actual mount point before copying.
@@ -30,7 +32,9 @@ On supported PPPoE links, **网络诊断 → 同期外网差异** compares raw a
 
 **Port forwarding and relays:** **网络服务** tracks inbound DNAT and LAN hairpin traffic separately. You can enable automatic discovery of UCI redirects or add single-port rules manually (name, protocol, external port, backend address, and backend port—the two ports do not have to match). For Socat or reverse proxies that open a new connection from the router, the original LuCI [relay settings](docs/relay.png) remain available; note that those rules may also count the router's own requests to the same backend. Neither setting opens any firewall ports.
 
-**Quality, alerts, and integrations:** **网络质量** logs passive WAN events and supports optional ICMP, TCP, DNS, HTTP, and HTTPS probes. **告警中心** handles alerts, and **外部集成** connects to Prometheus, MQTT / Home Assistant, Nikki, InfluxDB, and event webhooks—note that Nikki reports live controller connections, so its byte totals can drop when connections close. Active probes, speed tests, remote notifications, and third-party integrations are all off by default.
+**Quality, alerts, and integrations:** **网络质量** logs passive WAN events and supports optional ICMP, TCP, DNS, HTTP, and HTTPS probes. **告警中心** handles alerts, and **外部集成** connects to Prometheus, MQTT / Home Assistant, Nikki, InfluxDB, and event webhooks—note that Nikki reports live controller connections, so its byte totals can drop when connections close. Active probes, remote notifications, and third-party integrations are all off by default.
+
+**Speed tests** use only the official Ookla Speedtest CLI. In **网络质量**, review the terms and data usage notice, then install the CLI separately on a supported router. Select a WAN and a server or let routing and server selection run automatically. Start a test manually or authorize a [one-time or recurring schedule](USER_GUIDE.md#定时测速), which is off by default. Each test can saturate the line and use substantial metered data. Compare idle and loaded latency alongside throughput. Historical results keep their source labels after upgrading. If the CLI is unavailable, monitoring continues.
 
 **Storage and profiles:** The standard profile samples every 5 seconds and saves to disk every 15 minutes, with a default active archive limit of 16 MiB; memory and disk caps can shorten actual retention. Built-in backups cover traffic history only, not configs or credentials. Check [operational limits](KNOWN_LIMITATIONS.md) and [performance measurements](PERFORMANCE.md) before tuning the profile.
 

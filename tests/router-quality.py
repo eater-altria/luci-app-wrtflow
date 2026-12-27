@@ -46,6 +46,10 @@ def build(tmp):
                             '-ldflags=-s -w', '-o', tmp / name, target], cwd=src,
                            env=env, check=True, timeout=240)
             disk.add(tmp / name, arcname=name)
+        subprocess.run(['go', 'test', '-c', '-tags', 'wrtflow_ookla_guest', '-trimpath',
+                        '-ldflags=-s -w', '-o', tmp / 'guest.test', './daemon'],
+                       cwd=src, env=env, check=True, timeout=240)
+        disk.add(tmp / 'guest.test', arcname='guest.test')
         for name in GUEST_FILES:
             disk.add(src / 'package/root' / name, arcname=name, recursive=False)
     return runpy.run_path(str(src / 'tests/router-lifecycle.py'))
@@ -83,12 +87,17 @@ def run(tmp, args):
                     'chmod 755 /tmp/usr/libexec/rpcd/wrtflow && cp -R /tmp/usr/* /usr/ && '
                     'ln -s /tmp/wrtflow /usr/sbin/wrtflow && '
                     '/etc/init.d/rpcd restart && /etc/init.d/uhttpd restart')
+        # The fixture is trusted only in this guest test process. Remove it
+        # before checking the real daemon and its missing-CLI state.
+        print(guest.shell('/tmp/guest.test -test.v -test.run "^TestOoklaGuestFlow$" '
+                          '-test.timeout 30s && test ! -e /usr/libexec/wrtflow-speedtest',
+                          timeout=45), flush=True)
         guest.shell('for i in $(seq 1 20); do ubus -v list wrtflow | grep manage && exit 0; '
                     'sleep 1; done; exit 1')
         guest.shell('mkdir -p /tmp/history; /tmp/wrtflow serve -history /tmp/history/wrtflow '
                     '>/tmp/daemon.log 2>&1 </dev/null & echo $! >/tmp/daemon.pid')
-        print('Testing five loopback targets for six rounds, speed =', args.speed, flush=True)
-        result = guest.shell('/tmp/probe-test' + (' --speed' if args.speed else '') +
+        print('Testing five loopback targets for six rounds and checking missing CLI', flush=True)
+        result = guest.shell('/tmp/probe-test' +
                              ' || { tail /tmp/daemon.log; exit 1; }', timeout=150)
         print(result, flush=True)
         if 'J21 PASS' not in result.splitlines():
@@ -101,7 +110,6 @@ def run(tmp, args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--vm-dir', type=Path, default=ROOT / '.work/vm')
-    parser.add_argument('--speed', action='store_true')
     parser.add_argument('--tcg', action='store_true')
     args = parser.parse_args()
     args.vm_dir = args.vm_dir.resolve()

@@ -188,7 +188,7 @@ func (g *gateway) call(ctx context.Context, q apiRequest, write bool) (any, erro
 			return nil, err
 		}
 	}
-	needsVersion := q.Method == "integrations.confirmCleanup" || q.Method == "quality.speed" ||
+	needsVersion := q.Method == "integrations.confirmCleanup" || name == "quality" ||
 		q.Method == "alerts.test" || q.Method == "alerts.ack" || q.Method == "alerts.mute"
 	if write && (name == "storage" || needsVersion) {
 		var a map[string]json.RawMessage

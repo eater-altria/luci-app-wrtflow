@@ -401,6 +401,10 @@ func (q *qualityState) run(ctx context.Context, r *Runtime) {
 	for {
 		select {
 		case <-ctx.Done():
+			q.Lock()
+			q.lifecycle = nil
+			q.Unlock()
+			q.speedWorkers.Wait()
 			return
 		case <-ticker.C:
 			q.tick(ctx, r)
@@ -419,18 +423,16 @@ func (q *qualityState) resetProbes() {
 func (q *qualityState) tick(ctx context.Context, r *Runtime) {
 	q.Lock()
 	now := r.now().Unix()
-	c := q.cfg
 	if now < q.lastProbe {
 		q.resetProbes()
 	}
 	if now < q.lastSpeed {
 		q.lastSpeed = now
 	}
+	q.runScheduled(r, now)
+	c := q.cfg
 	gen := q.generation
 	q.publish(r, now)
-	if c.Speed.Enabled && c.Speed.Minutes > 0 && now-q.lastSpeed >= int64(c.Speed.Minutes*60) {
-		q.startSpeed(ctx, r, now)
-	}
 	if !c.Enabled || q.lastProbe > 0 && now-q.lastProbe < int64(c.Interval) {
 		q.Unlock()
 		return

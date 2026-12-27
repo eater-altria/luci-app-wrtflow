@@ -49,7 +49,7 @@ LuCI 经 ubus 回退读取时，保留 request 输入和 response 字符串。�
 
 ## 并发编辑与主动操作
 
-- 带副作用的 quality.speed、alerts.test、alerts.ack、alerts.mute 和 integrations.confirmCleanup 必须使用页面已读取的模块 revision。网关持有管理锁时检查并移除该参数，模块只接收原业务参数。旧版编辑页面重新读取配置后再提交。storage 各管理操作接受并校验 revision，恢复和删除还需要匹配 ref。
+- 带副作用的 quality.speedInstall、quality.speedServers、quality.speedRun、quality.speedCancel、alerts.test、alerts.ack、alerts.mute 和 integrations.confirmCleanup 必须使用页面已读取的模块 revision。网关持有管理锁时检查并移除该参数，模块只接收原业务参数。旧版编辑页面重新读取配置后再提交。storage 各管理操作接受并校验 revision，恢复和删除还需要匹配 ref。
 - ctx.save(module, config, revision) 优先使用显式版本，再使用配置对象读取时的版本。ctx.revision(module, original) 可锁定原始表单对象的版本。重新构造 payload 时由编辑器保存并传入读取时的版本。已打开的 MQTT 目标发生变化时必须先单独保存，禁止在同次请求执行清理。
 - 设备批量操作允许附带 expected，以逻辑设备键映射到编辑开始时的设备版本。设备模块生成不含个人信息的版本串，只在档案字段或成员关系变化时改变，普通采样不改变版本。任意目标版本不符时，以 device_changed 拒绝整个批次。既有无版本脚本仍可直接提交。写入已在内存生效但状态未写入时返回 state_not_saved，页面主动重读并提示风险。
 - devices.list 允许 limit 和 offset 分页，省略时保留全部设备的读法。分页时返回 total，列表编辑器不依赖一次响应容纳所有设备的完整长备注。响应过大必须明确报错。设备页不得静默丢弃草稿。

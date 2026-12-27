@@ -89,7 +89,6 @@
 |---|---|---|---|---|
 | High | `daemon/quality_probe.go` ICMP 接收 | 原始 IPv4 回包含首部时长 44 字节，固定 24 字节判断拒绝有效应答 | 用 ReadFromIP 读取并校验来源及载荷 | `68b0b77`、`TestQualityReply`，源码、报文和 J21 无外网卡 Linux 客机双栈 ICMP 断开与恢复均已验证 |
 | High | `daemon/quality_probe.go` 代理建连 | 代理接受 CONNECT 后静默，探测一秒返回，1.5 秒连接仍未释放 | 拨号和连接共享截止时间，取消时关闭连接 | `68b0b77`、`TestQualityConnectCancel` |
-| High | `daemon/quality_speed.go` 上传窗口 | 服务端收完上传再延迟应答，传输结束后完成的延迟探测仍算满载 | 用 WroteRequest 截断传输窗口，独立判断响应状态 | `68b0b77`、`TestQualityUploadWait` |
 | Medium | `daemon/quality_probe.go` DNS 答案解析 | 问题匹配但唯一地址记录属于无关名称，探测误报成功 | 核对答案名称和有效别名链 | `TestQualityUnrelatedDNS` |
 | Medium | `daemon/quality_probe.go` tick、publish | 离线样本过期后摘要已未知，共享信号仍可触发告警 | 定时刷新信号，即使主动探测关闭也移除过期值 | `dab7f26` 第 392 行在开关判断前发布，原例间隔 301 秒 |
 | Medium | `daemon/quality_probe.go` 连续阈值 | 配置十秒间隔，相隔九百秒的两次成功仍触发连续恢复 | 超出有效间隔后重新累计 | `TestQualityScheduleGap` |

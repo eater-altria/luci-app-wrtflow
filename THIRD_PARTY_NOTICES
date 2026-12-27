@@ -1,3 +1,10 @@
+Ookla Speedtest CLI (optional external software)
+
+WRTFlow packages do not include Speedtest CLI. Users who choose to
+install it separately should review Ookla's license and privacy terms
+at https://www.speedtest.net/apps/cli before proceeding.
+
+
 Go runtime, standard library and golang.org/x/net
 
 Copyright 2009 The Go Authors.

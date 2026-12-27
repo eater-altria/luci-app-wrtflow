@@ -37,6 +37,7 @@ func (out *qualityExtraPoints) UnmarshalJSON(raw []byte) error {
 }
 
 type qualityExtra struct {
+	Ookla       []qualitySpeed     `json:"ookla,omitempty"`
 	Series      map[string]uint32  `json:"series,omitempty"`
 	Omitted     qualityExtraPoints `json:"omitted,omitempty"`
 	RedialTypes []string           `json:"redialTypes,omitempty"`
@@ -60,6 +61,17 @@ func qualityVisible(p qualityPoint, latest map[string]qualitySeries) bool {
 func splitQualityState(in qualityHistory) (base qualityHistory, evidence any) {
 	base = in
 	var extra qualityExtra
+	// Existing results always precede new CLI measurements. Keep the base
+	// readable by versions with a strict schema and smaller byte counters.
+	base.Speeds = slices.Clone(in.Speeds)
+	for i, s := range base.Speeds {
+		if s.Source == "ookla" {
+			extra.Ookla = base.Speeds[i:]
+			base.Speeds = base.Speeds[:i:i]
+			break
+		}
+		base.Speeds[i].Source = ""
+	}
 	latest := qualityLatest(in.Points)
 	base.Points = nil
 	for i, p := range in.Points {
@@ -98,8 +110,8 @@ func splitQualityState(in qualityHistory) (base qualityHistory, evidence any) {
 		extra.PPPoE[i] = b.PPPoE
 		base.Redials[i].PPPoE = 0
 	}
-	if extra.Series == nil && extra.Omitted == nil && extra.RedialTypes == nil && extra.PPPoE == nil {
-		return in, nil
+	if extra.Series == nil && extra.Omitted == nil && extra.RedialTypes == nil && extra.PPPoE == nil && extra.Ookla == nil {
+		return base, nil
 	}
 	return base, extra
 }
@@ -157,14 +169,20 @@ func joinQualityState(base, evidence json.RawMessage) (json.RawMessage, error) {
 	if len(base) > maxModuleState || len(evidence) > maxModuleState || decodeArgs(base, &h) != nil || decodeArgs(evidence, &extra) != nil {
 		return nil, errInvalid
 	}
-	if len(extra.Series)+len(extra.Omitted)+len(extra.RedialTypes)+len(extra.PPPoE) == 0 {
+	if len(extra.Series)+len(extra.Omitted)+len(extra.RedialTypes)+len(extra.PPPoE)+len(extra.Ookla) == 0 {
 		return nil, errInvalid
 	}
-	if len(h.Changes) > 512 || len(h.Redials) > 3600 || len(h.Spans) > 4096 || len(h.Speeds) > 64 ||
+	if len(h.Changes) > 512 || len(h.Redials) > 3600 || len(h.Spans) > 4096 || len(h.Speeds)+len(extra.Ookla) > 64 ||
 		extra.RedialTypes != nil && len(extra.RedialTypes) != len(h.Changes) ||
 		extra.PPPoE != nil && len(extra.PPPoE) != len(h.Redials) {
 		return nil, errInvalid
 	}
+	for _, s := range extra.Ookla {
+		if s.Source != "ookla" {
+			return nil, errInvalid
+		}
+	}
+	h.Speeds = append(h.Speeds, extra.Ookla...)
 	// The last 512 changes and the rolling hour of redials expire
 	// independently. A rollback may also shorten either history. Match
 	// only by the original recovery second, including delayed confirmation.

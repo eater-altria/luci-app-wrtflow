@@ -62,7 +62,7 @@ func TestRevisionBindsMaskedSavesAndConfirmations(t *testing.T) {
 	if out := call("config.set", move, true); out.Error != "invalid_arguments" || read("integrations.summary") != second {
 		t.Fatal("cleanup retargeted an unseen broker")
 	}
-	for _, method := range []string{"quality.speed", "alerts.test", "alerts.ack", "alerts.mute"} {
+	for _, method := range []string{"quality.speedRun", "quality.speedInstall", "quality.speedServers", "quality.speedCancel", "alerts.test", "alerts.ack", "alerts.mute"} {
 		for _, args := range []string{`{}`, `{"revision":"stale"}`} {
 			if result := call(method, args, true); result.Error != "config_changed" {
 				t.Errorf("%s: accepted unversioned or stale action: %s", method, result.Error)

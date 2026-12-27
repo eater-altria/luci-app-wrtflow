@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -40,13 +39,13 @@ func TestQualityWAN(t *testing.T) {
 	}
 }
 func TestQualityValidation(t *testing.T) {
-	for _, s := range []string{`{"enabled":true}`, `{"interval":9}`, `{"timeout":9}`, `{"foo":1}`, `{"targets":[{"id":"a","kind":"http","url":"https://user:secret@localhost"}]}`, `{"targets":[{"id":"a","kind":"tcp","url":"localhost:80"}]}`, `{"speed":{"enabled":true}}`, `{"speed":{"minutes":59}}`} {
+	for _, s := range []string{`{"enabled":true}`, `{"interval":9}`, `{"timeout":9}`, `{"foo":1}`, `{"targets":[{"id":"a","kind":"http","url":"https://user:secret@localhost"}]}`, `{"targets":[{"id":"a","kind":"tcp","url":"localhost:80"}]}`} {
 		if _, e := qualityValidate([]byte(s)); e == nil {
 			t.Fatal(s)
 		}
 	}
 	c, e := qualityValidate([]byte("{}"))
-	if e != nil || c.(qualityConfig).Enabled || c.(qualityConfig).Speed.Enabled {
+	if e != nil || c.(qualityConfig).Enabled {
 		t.Fatal("defaults")
 	}
 }
@@ -79,15 +78,6 @@ func TestQualityLoopback(t *testing.T) {
 			t.Error("redirect followed")
 		case "/large":
 			w.Write(make([]byte, 65537))
-		case "/speed":
-			if r.Method == "POST" {
-				n, e := io.Copy(io.Discard, r.Body)
-				if e != nil || n != qualityLimit {
-					t.Error(n, e)
-				}
-			} else if r.Method == "GET" {
-				w.Write(make([]byte, qualityLimit))
-			}
 		default:
 			w.Write([]byte("ok"))
 		}
@@ -102,7 +92,7 @@ func TestQualityLoopback(t *testing.T) {
 		}
 	}
 	r := newRuntime(nil, nil)
-	raw := fmt.Sprintf(`{"enabled":true,"recover":1,"targets":[{"kind":"tcp","id":"a","url":%q},{"kind":"http","id":"b","url":"http://127.0.0.1:1/?secret=private","proxy":{"url":%q}}],"speed":{"enabled":true,"download":{"url":%q},"upload":{"url":%q}}}`, srv.Listener.Addr().String(), srv.URL, srv.URL+"/speed", srv.URL+"/speed")
+	raw := fmt.Sprintf(`{"enabled":true,"recover":1,"targets":[{"kind":"tcp","id":"a","url":%q},{"kind":"http","id":"b","url":"http://127.0.0.1:1/?secret=private","proxy":{"url":%q}}]}`, srv.Listener.Addr().String(), srv.URL)
 	v, e := qualityValidate([]byte(raw))
 	if e != nil {
 		t.Fatal(e)
@@ -113,27 +103,6 @@ func TestQualityLoopback(t *testing.T) {
 		if p.State != "up" {
 			t.Fatal(p)
 		}
-	}
-	if _, e = q.write(ctx, r, "speed", []byte("{}")); e != nil {
-		t.Fatal(e)
-	}
-	if _, e = q.write(ctx, r, "speed", []byte("{}")); e == nil {
-		t.Fatal("cooldown")
-	}
-	for {
-		q.Lock()
-		busy := q.running
-		q.Unlock()
-		if !busy {
-			break
-		}
-		if ctx.Err() != nil {
-			t.Fatal(ctx.Err())
-		}
-		time.Sleep(time.Millisecond)
-	}
-	if len(q.Speeds) != 1 || !q.Speeds[0].OK || q.Speeds[0].DownBytes != qualityLimit {
-		t.Fatal(q.Speeds)
 	}
 	b, _ := json.Marshal(q.probes)
 	if strings.Contains(string(b), "private") {
@@ -167,40 +136,6 @@ func TestQualityDNS(t *testing.T) {
 	}
 }
 
-func TestQualityScheduledFailure(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(503)
-	}))
-	defer srv.Close()
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	r := newRuntime(nil, nil)
-	c := qualityConfig{}
-	c.Speed.Enabled = true
-	c.Speed.Minutes = 60
-	c.Speed.Download.URL = srv.URL
-	c.Speed.Upload.URL = srv.URL
-	q := &qualityState{cfg: c}
-	q.tick(ctx, r)
-	for {
-		q.Lock()
-		done := !q.running
-		q.Unlock()
-		if done {
-			break
-		}
-		if ctx.Err() != nil {
-			t.Fatal(ctx.Err())
-		}
-		time.Sleep(time.Millisecond)
-	}
-	q.tick(ctx, r)
-	q.Lock()
-	defer q.Unlock()
-	if q.running || len(q.Speeds) != 1 || q.Speeds[0].OK || q.Speeds[0].Idle != nil || q.Speeds[0].Down != nil || q.Speeds[0].Up != nil {
-		t.Fatal(q.Speeds)
-	}
-}
 func TestQualityTimeout(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { <-r.Context().Done() }))
 	defer srv.Close()

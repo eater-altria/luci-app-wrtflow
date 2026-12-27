@@ -5,7 +5,7 @@
 | B | 上下行、并发、局域网、VLAN、多 WAN、IPv4/6、DNAT、回流、代理、本机、回绕、重置、重拨、时间跳变、断采 | Go fixture、计数器差分、规则审查和隔离系统 |
 | C | DHCP、睡眠、离线、未知、地址变动、合并拆分、标签、批量、敏感字段 | 状态转移、跨重启、详情与历史交叉验证 |
 | D | 同期对齐、闰年、跨月、时区、夏令时、缺测、95 分位、预测、导出 | 固定时间、已知样本、公式注入回归 |
-| E | 各类探测、双栈、代理、失败和恢复、重拨、断网、手动与定时测速 | 本地网络替身和可控时间 |
+| E | 各类探测、双栈、代理、失败和恢复、重拨、断网、Ookla CLI 安装校验、进度和结果、错误、取消、历史来源 | 本地网络与 CLI 替身、可控时间 |
 | F | 旧档、降采样、缺失覆盖、满盘、损坏、掉电、进程退出、外置盘断开、备份、校验、恢复 | 临时目录与故障注入，校验字节守恒和取舍 |
 | G | 阈值边界、组合、持续、静默、去重、冷却、恢复、通知失败、断网 | 确定性时钟、本地接收端、重启恢复 |
 | H | Prometheus、MQTT、HA、Nikki、InfluxDB、Webhook、ubus、认证、事件、秘密 | 协议替身、权限检查、输入范围与响应限制 |
@@ -51,7 +51,7 @@ sh tools/verify.sh bench
 | backend | 启用 `wrtflow_integration` 与竞态检测，核对 `.work/checks/go.list` 和 `go.jsonl`。仅有 6 个依赖缩限的用例允许首次跳过。改用 Go overlay 跑齐容量、冲突中断和版本保护。另跑质量、网络、传输及 HTTP 负例 |
 | browser | 原版网页、功能模块、外壳交互、全平台布局、实际写入、跨标签和首屏判定。`.work/platform/` 下的 `matrix.json`、`contrast.json`、`actions.json` 和截图供复核。合成样本由本地 Go 服务提供 |
 | package | 两种架构各构建两次 APK 和 IPK 并比较哈希。测试真实包管理器的安装、升级、配置保留和卸载。最后重新构建 ARM64，`build/arch` 必须为 `aarch64_generic`。`.work/checks/current.sha256` 绑定两份 APK 和网络测试用守护程序 |
-| router | 检查两套固件、两个旧包、两个新包与 ARM64 程序。两架构在 256 MiB 下跑新装、带历史升级、重启、挂载和回退。ARM64 另测 LuCI、会话和回环探测。四机双栈、VLAN、DNAT、排除规则及三机 PPPoE 每台使用 384 MiB。`--speed` 只在无网卡客机执行 |
+| router | 检查两套固件、两个旧包、两个新包与 ARM64 程序。两架构在 256 MiB 下跑新装、带历史升级、重启、挂载和回退。ARM64 另测 LuCI、会话和回环探测。四机双栈、VLAN、DNAT、排除规则及三机 PPPoE 每台使用 384 MiB |
 | minor | 先提供摘要固定的 r1 双架构包。另设 `R2_DIR` 增加 r2 两条链。逐次核验 v1、前版、当前版、插件重启与回退。核对 WAN、地址观测连续起点、主档和扩展证据 |
 | ha | 预装 Home Assistant Core、MQTT 集成及其全部依赖的独立 Python 虚拟环境，另需 Mosquitto 和 mosquitto_passwd。Paho MQTT 必须支持 v2 回调。测试时禁止在线安装依赖。使用合成账号和临时目录，仅连接回环。检查独立实体和设备、遗嘱、版本更新、定时发布、部分撤销和完整清理 |
 | bench | 固定查询、空闲写、活动写、每 15 分钟保存和四档规模。保存 `.work/checks/scale.jsonl` 和 `.work/browser-benchmark.json`，确认四档恢复成功和全部已发起的页面均有结果 |
@@ -60,12 +60,12 @@ sh tools/verify.sh bench
 
 ### 验收范围
 
-单独运行 `minor` 前先跑 `sh tools/verify.sh package`，保留两份当前 APK、摘要和 ARM64 程序，准备固件及 v1 包。下例还需将 r1 和 r2 原包放入指定目录。运行 `all` 时设置相同变量即可纳入这些场景。
+单独运行 `minor` 前先跑 `sh tools/verify.sh package`，保留两份当前 APK、摘要和 ARM64 程序，准备固件及 v1 包。下例还需将 2.0.0-r1、2.0.0-r2 和 2.0.3-r1 原包放入指定目录。运行 `all` 时设置相同变量即可纳入这些场景。
 
 `ha` 本次使用 Home Assistant Core 2026.12.3 和 Paho MQTT 2.2.0。macOS 需有 `/usr/bin/sandbox-exec`。Linux 可在仅有回环接口的容器内执行，或启用用户和网络命名空间并安装 `unshare` 与 iproute2。不要移除脚本的网络隔离。只做 PPPoE 固件、发现握手和交叉编译预检时，将 `--run` 换成 `--check`。
 
 ```sh
-R1_DIR=dist R2_DIR=dist/2.0.0-r2 sh tools/verify.sh minor
+R1_DIR=dist R2_DIR=dist/2.0.0-r2 V203_DIR=dist/2.0.3-r1 sh tools/verify.sh minor
 HA_PYTHON=/path/to/ha-venv/bin/python sh tools/verify.sh ha
 python3 -B tests/router-pppoe.py --run --images .work/vm --daemon build/wrtflow
 ```

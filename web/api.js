@@ -66,7 +66,9 @@ export async function connect(signal) {
     if (!writable) throw new Error('forbidden')
     if (
       method === 'integrations.confirmCleanup' ||
-      method === 'quality.speed' ||
+      ['quality.speedInstall', 'quality.speedServers', 'quality.speedRun', 'quality.speedCancel'].includes(
+        method
+      ) ||
       method.startsWith('alerts.') ||
       method.startsWith('storage.')
     ) {

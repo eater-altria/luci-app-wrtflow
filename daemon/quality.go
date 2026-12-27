@@ -27,18 +27,14 @@ type qualityTarget struct {
 	Proxy  qualityEndpoint `json:"proxy"`
 }
 type qualityConfig struct {
-	Enabled  bool            `json:"enabled"`
-	Interval int             `json:"interval"`
-	Timeout  int             `json:"timeout"`
-	Fail     int             `json:"fail"`
-	Recover  int             `json:"recover"`
-	Targets  []qualityTarget `json:"targets"`
-	Speed    struct {
-		Enabled  bool            `json:"enabled"`
-		Minutes  int             `json:"minutes"`
-		Download qualityEndpoint `json:"download"`
-		Upload   qualityEndpoint `json:"upload"`
-	} `json:"speed"`
+	Enabled      bool            `json:"enabled"`
+	Interval     int             `json:"interval"`
+	Timeout      int             `json:"timeout"`
+	Fail         int             `json:"fail"`
+	Recover      int             `json:"recover"`
+	Targets      []qualityTarget `json:"targets"`
+	Schedule     *speedSchedule  `json:"schedule,omitempty"`
+	scheduleZone *time.Location
 }
 
 func qualityValidate(raw json.RawMessage) (any, error) { return qualityValidateTargets(raw, nil) }
@@ -46,6 +42,13 @@ func qualityValidateTargets(raw json.RawMessage, prior []qualityTarget) (any, er
 	c := qualityConfig{Interval: 60, Timeout: 4, Fail: 3, Recover: 2}
 	if decodeArgs(raw, &c) != nil || c.Interval < 10 || c.Interval > 3600 || c.Timeout < 1 || c.Timeout > 8 || c.Fail < 1 || c.Fail > 10 || c.Recover < 1 || c.Recover > 10 || len(c.Targets) > 8 || c.Enabled && len(c.Targets) == 0 {
 		return nil, errInvalid
+	}
+	if c.Schedule != nil {
+		var err error
+		c.scheduleZone, err = c.Schedule.validate()
+		if err != nil {
+			return nil, err
+		}
 	}
 	seen := map[string]bool{}
 	for i, t := range c.Targets {
@@ -65,15 +68,6 @@ func qualityValidateTargets(raw json.RawMessage, prior []qualityTarget) (any, er
 		}
 		seen[t.ID] = true
 	}
-	s := c.Speed
-	if s.Minutes != 0 && (s.Minutes < 60 || s.Minutes > 10080) {
-		return nil, errInvalid
-	}
-	for _, u := range []string{s.Download.URL, s.Upload.URL} {
-		if (s.Enabled || u != "") && !qualityURL(u, false) {
-			return nil, errInvalid
-		}
-	}
 	return c, nil
 }
 
@@ -91,14 +85,23 @@ type qualityChange struct {
 	RedialType string `json:"redialType,omitempty"`
 }
 type qualitySpeed struct {
-	At        int64    `json:"at"`
-	DownBytes int64    `json:"downBytes"`
-	UpBytes   int64    `json:"upBytes"`
-	Down      *float64 `json:"down"`
-	Up        *float64 `json:"up"`
-	Idle      *float64 `json:"idle"`
-	Loaded    *float64 `json:"loaded"`
-	OK        bool     `json:"ok"`
+	Scheduled  bool     `json:"scheduled,omitempty"`
+	Source     string   `json:"source,omitempty"`
+	WAN        string   `json:"wan,omitempty"`
+	Server     string   `json:"server,omitempty"`
+	ServerID   int      `json:"serverId,omitempty"`
+	DownLoaded *float64 `json:"downLoaded,omitempty"`
+	UpLoaded   *float64 `json:"upLoaded,omitempty"`
+	Jitter     *float64 `json:"jitter,omitempty"`
+	Loss       *float64 `json:"loss,omitempty"`
+	At         int64    `json:"at"`
+	DownBytes  int64    `json:"downBytes"`
+	UpBytes    int64    `json:"upBytes"`
+	Down       *float64 `json:"down"`
+	Up         *float64 `json:"up"`
+	Idle       *float64 `json:"idle"`
+	Loaded     *float64 `json:"loaded"`
+	OK         bool     `json:"ok"`
 }
 
 // A bucket counts all interfaces that redialed in one sample second.
@@ -139,20 +142,24 @@ type qualityWANBaseline struct {
 type qualityState struct {
 	sync.Mutex
 	qualityHistory
-	sessions                    map[string]*qualitySession
-	sequence                    uint32
-	prev                        map[string]qualityWANBaseline
-	incident                    bool // The observation at q.at began a confirmed outage.
-	at                          int64
-	wan                         string
-	cfg                         qualityConfig
-	probes                      []qualityProbe
-	running                     bool
-	generation, speedGeneration int
-	cancel                      context.CancelFunc
-	lifecycle                   context.Context
-	stopSpeed                   context.CancelFunc
-	lastSpeed, lastProbe        int64
+	sessions                 map[string]*qualitySession
+	sequence                 uint32
+	prev                     map[string]qualityWANBaseline
+	incident                 bool // The observation at q.at began a confirmed outage.
+	at                       int64
+	wan                      string
+	cfg                      qualityConfig
+	probes                   []qualityProbe
+	speed                    speedStatus
+	nextRun                  int64
+	scheduleError            string
+	lastInstall, lastServers time.Time
+	generation               int
+	cancel                   context.CancelFunc
+	lifecycle                context.Context
+	speedWorkers             sync.WaitGroup
+	stopSpeed                context.CancelFunc
+	lastSpeed, lastProbe     int64
 }
 
 func newQuality() Module { return new(qualityState).module() }
@@ -163,16 +170,14 @@ func (q *qualityState) module() Module {
 		prior := slices.Clone(q.cfg.Targets)
 		q.Unlock()
 		return qualityValidateTargets(raw, prior)
-	}, Apply: func(r *Runtime, v any) {
+	}, CheckChange: checkSpeedSchedule, Apply: func(r *Runtime, v any) {
 		q.Lock()
 		defer q.Unlock()
 		next := v.(qualityConfig)
 		old := q.cfg
-		if old.Speed != next.Speed {
-			q.speedGeneration++
-			if q.stopSpeed != nil {
-				q.stopSpeed()
-			}
+		if !sameSchedule(old.Schedule, next.Schedule) {
+			q.nextRun = next.nextSpeedRun(r.now().Unix())
+			q.scheduleError = ""
 		}
 		timing := old.Interval != next.Interval || old.Timeout != next.Timeout || old.Fail != next.Fail || old.Recover != next.Recover
 		if timing || old.Enabled != next.Enabled || !slices.Equal(old.Targets, next.Targets) {
@@ -251,21 +256,9 @@ func (q *qualityState) restore(raw json.RawMessage) error {
 	}
 	last := h.LastSpeed
 	for i, s := range h.Speeds {
-		if s.At <= 0 || s.DownBytes < 0 || s.UpBytes < 0 || s.DownBytes > qualityLimit || s.UpBytes > qualityLimit {
+		if !s.normalize() {
 			return errInvalid
 		}
-		for _, v := range []*float64{s.Down, s.Up, s.Idle, s.Loaded} {
-			if v != nil && *v < 0 {
-				return errInvalid
-			}
-		}
-		if s.DownBytes < qualityMinDownload || s.Down != nil && *s.Down == 0 {
-			s.Down = nil
-		}
-		if s.UpBytes != qualityLimit || s.Up != nil && *s.Up == 0 {
-			s.Up = nil
-		}
-		s.OK = s.OK && s.Down != nil && s.Up != nil
 		h.Speeds[i] = s
 		last = max(last, s.At)
 	}
@@ -543,6 +536,18 @@ type qualityDay struct {
 
 func qualityFloat(v float64) *float64 { return &v }
 func (q *qualityState) read(ctx context.Context, r *Runtime, op string, raw json.RawMessage) (any, error) {
+	if op == "speedStatus" {
+		if decodeArgs(raw, &struct{}{}) != nil {
+			return nil, errInvalid
+		}
+		if err := queryLock(ctx, q); err != nil {
+			return nil, err
+		}
+		speed := q.speedSnapshot(r, r.now().Unix())
+		q.Unlock()
+		speed.State, speed.Arch = ooklaStatus()
+		return speed, nil
+	}
 	if op != "summary" {
 		return nil, errMethod
 	}
@@ -594,8 +599,9 @@ func (q *qualityState) read(ctx context.Context, r *Runtime, op string, raw json
 	}
 	spans := slices.Clone(q.Spans)
 	points := slices.Clone(q.Points)
-	lastSpeed, running := q.lastSpeed, q.running
+	lastSpeed, speed := q.lastSpeed, q.speedSnapshot(r, now)
 	q.Unlock()
+	speed.State, speed.Arch = ooklaStatus()
 
 	for start := a.From; start < a.To; {
 		if err := ctx.Err(); err != nil {
@@ -643,22 +649,5 @@ func (q *qualityState) read(ctx context.Context, r *Runtime, op string, raw json
 		start = end
 	}
 	bins, events, oldest := qualityArchive(points, a.From, a.To)
-	return map[string]any{"publicChanges": qualityPublicHistory(points, a.From, a.To), "probeHistory": bins, "probeEvents": events, "probeOldest": oldest, "lastSpeed": lastSpeed, "days": days, "changes": changes, "speeds": speeds, "running": running, "wan": wan, "probes": probes, "issues": issues}, nil
-}
-func (q *qualityState) write(ctx context.Context, r *Runtime, op string, raw json.RawMessage) (any, error) {
-	if op != "speed" {
-		return nil, errMethod
-	}
-	if decodeArgs(raw, &struct{}{}) != nil {
-		return nil, errInvalid
-	}
-	q.Lock()
-	defer q.Unlock()
-	if !q.cfg.Speed.Enabled {
-		return nil, errors.New("speed_disabled")
-	}
-	if !q.startSpeed(q.lifecycle, r, r.now().Unix()) {
-		return nil, errors.New("speed_busy")
-	}
-	return map[string]bool{"running": true}, nil
+	return map[string]any{"publicChanges": qualityPublicHistory(points, a.From, a.To), "probeHistory": bins, "probeEvents": events, "probeOldest": oldest, "lastSpeed": lastSpeed, "days": days, "changes": changes, "speeds": speeds, "running": speed.Job == "run", "speedtest": speed, "wan": wan, "probes": probes, "issues": issues}, nil
 }

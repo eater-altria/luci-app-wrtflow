@@ -64,7 +64,15 @@ test('configuration revisions belong to one page and cannot move with a stale re
   oldEditor.mqtt = { cleanup: true }
   await api.save('integrations', oldEditor)
   assert.equal(commands.at(-1)[1].revision, first)
-  for (const method of ['quality.speed', 'alerts.test', 'alerts.mute', 'alerts.ack']) {
+  for (const method of [
+    'quality.speedRun',
+    'quality.speedInstall',
+    'quality.speedServers',
+    'quality.speedCancel',
+    'alerts.test',
+    'alerts.mute',
+    'alerts.ack'
+  ]) {
     const module = method.split('.')[0]
     const config = await api.config(module)
     await api.write(method)

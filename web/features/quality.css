@@ -114,9 +114,6 @@
   .wq .wq-admin form > .wq-fields:first-of-type {
     grid-template-columns: repeat(4, minmax(0, 1fr));
   }
-  .wq .wq-admin form > .wq-fields:last-of-type {
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-  }
 }
 @container (min-width: 1024px) {
   .wq .wq-report {
@@ -128,18 +125,6 @@
   .wq .wq-report > section:nth-last-child(-n + 2) {
     grid-column: span 3;
   }
-}
-.wq .wq-admin > button:first-child {
-  display: block;
-  width: auto;
-  margin: 0 0 12px auto;
-  padding-inline: 20px;
-  background: var(--bg-cell);
-  box-shadow: var(--cell-shadow);
-}
-.wq .wq-admin > button:first-child:disabled {
-  color: var(--label-2);
-  opacity: 1;
 }
 .wq .wq-stats {
   display: grid;
@@ -248,4 +233,197 @@
 }
 .wq .wq-latency .wq-range span {
   max-width: 48%;
+}
+
+.wq .wq-speedtest {
+  max-height: none;
+  overflow: visible;
+}
+.wq .wq-heading,
+.wq .wq-curve figcaption {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.wq .wq-heading h3 {
+  margin-bottom: 4px;
+}
+.wq .wq-heading small,
+.wq .wq-curve small,
+.wq .wq-speedtest [role="status"] {
+  color: var(--muted);
+}
+.wq .wq-speedtest [role="alert"]:not(:empty) {
+  margin-top: 12px;
+  padding: 10px;
+  border-radius: var(--radius-sm);
+  background: var(--warning-bg);
+  color: var(--warning);
+}
+.wq .wq-controls:not([hidden]) {
+  padding-top: 12px;
+  margin-top: 14px;
+  border-top: 1px solid var(--line);
+}
+.wq .wq-choice:not([hidden]),
+.wq .wq-live {
+  display: grid;
+  align-items: end;
+  gap: 12px;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 208px), 1fr));
+}
+.wq .wq-choice label:not([hidden]),
+.wq .wq-choice button {
+  margin: 0;
+  min-width: 0;
+}
+.wq .wq-speedtest .wq-toggle input {
+  flex: none;
+}
+.wq .wq-speedtest a {
+  color: var(--accent-text);
+}
+.wq .wq-speedtest button {
+  background: var(--chip);
+  color: var(--selection-text);
+  font-weight: 600;
+  margin: 8px 0 0;
+}
+.wq .wq-speedtest button[data-action="Run"],
+.wq .wq-speedtest button[data-action="Install"] {
+  color: white;
+  background: var(--accent-fill);
+}
+.wq .wq-speedtest button[data-action="Cancel"] {
+  color: var(--danger);
+}
+.wq .wq-speedtest .wq-choice button {
+  margin: 0;
+}
+.wq .wq-speedtest .wq-choice select,
+.wq .wq-speedtest .wq-choice input {
+  background: var(--chip);
+  min-width: 44px;
+}
+.wq .wq-speedtest .wq-choice label {
+  grid-template-columns: minmax(0, 1fr);
+}
+.wq .wq-live {
+  align-items: center;
+  gap: 24px;
+  margin-top: 16px;
+  grid-template-columns: minmax(0, 1fr);
+}
+@container (min-width: 565px) {
+  .wq .wq-live {
+    grid-template-columns: 200px minmax(0, 1fr);
+  }
+  .wq .wq-live > div:last-child {
+    grid-column: 1 / -1;
+  }
+  .wq .wq-speedtest button:not(.wq-choice button) {
+    width: auto;
+    min-width: 148px;
+    padding-inline: 18px;
+  }
+}
+@container (min-width: 920px) {
+  .wq .wq-live {
+    grid-template-columns: 220px minmax(0, 1fr) minmax(300px, 0.9fr);
+  }
+  .wq .wq-live > div:last-child {
+    grid-column: auto;
+  }
+}
+.wq .wq-dial {
+  position: relative;
+  width: min(100%, 220px);
+  margin: auto;
+  color: var(--muted);
+  text-align: center;
+  font-size: var(--text-footnote);
+}
+.wq .wq-dial svg {
+  display: block;
+  stroke: var(--track);
+  fill: none;
+  stroke-width: 11;
+  stroke-linecap: round;
+}
+.wq .wq-dial .wq-ticks {
+  stroke: var(--fine);
+  stroke-width: 4;
+  stroke-linecap: butt;
+}
+.wq .wq-dial div {
+  position: absolute;
+  inset: auto 0 20px;
+}
+.wq .wq-dial strong {
+  display: block;
+  font-size: var(--text-title-1);
+  color: var(--ink);
+  line-height: 1.2;
+}
+.wq .wq-dial small {
+  float: left;
+  padding: 0 12px;
+  font-size: inherit;
+}
+.wq .wq-dial small:last-child {
+  float: right;
+}
+.wq .wq-curve {
+  margin: 0;
+}
+.wq .wq-curve svg {
+  display: block;
+  width: 100%;
+  height: 84px;
+  margin: 6px 0;
+  fill: none;
+}
+.wq .wq-curve polyline,
+.wq .wq-curve circle {
+  vector-effect: non-scaling-stroke;
+  stroke-width: 2.5;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.wq .wq-down {
+  stroke: var(--download);
+}
+.wq .wq-up {
+  stroke: var(--upload);
+}
+.wq .wq-curve .wq-range span:first-child {
+  color: var(--download-text);
+}
+.wq .wq-curve .wq-range span:last-child {
+  color: var(--upload-text);
+}
+.wq .wq-plan {
+  border-top: 1px solid var(--line);
+  margin-top: 12px;
+  padding-top: 4px;
+}
+.wq .wq-plan summary {
+  line-height: 1.5;
+  padding-block: 12px;
+}
+.wq .wq-plan button {
+  background: var(--accent-fill);
+  color: white;
+}
+.wq .wq-plan [role="status"] {
+  margin-top: 8px;
+}
+.wq .wq-speedtest .wq-skipped {
+  color: var(--warning);
+}
+.wq .wq-next-run:empty,
+.wq .wq-skipped:empty {
+  display: none;
 }

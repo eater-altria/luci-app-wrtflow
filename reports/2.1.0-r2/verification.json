@@ -1,0 +1,72 @@
+{
+  "version": "2.1.0-r2",
+  "date": "2026-12-27",
+  "packages": {
+    "luci-app-wrtflow-2.1.0-r2.aarch64_generic.apk": {
+      "bytes": 3496090,
+      "sha256": "8d178379fb0f7d0132a57e7af7956b5c91fd01ab2965f20f360bc982c2ad7203"
+    },
+    "luci-app-wrtflow-2.1.0-r2.x86_64.apk": {
+      "bytes": 3848470,
+      "sha256": "b8d0f71d10c29c0e316f9677818dad9be85c7bce5478f63e0c823d178eaedf15"
+    },
+    "luci-app-wrtflow_2.1.0-r2_aarch64_generic.ipk": {
+      "bytes": 3490574,
+      "sha256": "0d44b3d258f3a70eb8246e2b21bd810e7d2e162a385d0037b3f4983d4c589e8e"
+    },
+    "luci-app-wrtflow_2.1.0-r2_x86_64.ipk": {
+      "bytes": 3843438,
+      "sha256": "72ee8e617633f43bd849814bbd8ad09e9de3601caf2bdc5e176b8cb924fa9fb1"
+    }
+  },
+  "buildsCompared": 2,
+  "daemon": {
+    "aarch64_generic": {
+      "bytes": 8388734,
+      "sha256": "949a95106899aba4c7c78967a7d5a9e10235a756b09c618d663155448b846b9f"
+    },
+    "x86_64": {
+      "bytes": 9117822,
+      "sha256": "596a8f8994a8b0932f5d31fdb7110ab1bac642fce89c8f533a2bf325c158d2f2"
+    }
+  },
+  "html": {
+    "bytes": 376647,
+    "sha256": "5d189902c42086f2b18fb72f197b4a167e11c9d68d6b11b2410152eb84ebc24f"
+  },
+  "goRace": {
+    "topLevel": 646,
+    "boundaryOverlay": 12
+  },
+  "browser": {
+    "unit": 24,
+    "features": 130,
+    "preferencesAndCharts": 50,
+    "layouts": 304,
+    "issues": 0
+  },
+  "upgradeAndRollback": {
+    "aarch64_generic": [
+      "2.0.3-r1",
+      "2.1.0-r1"
+    ],
+    "x86_64": [
+      "2.0.3-r1"
+    ]
+  },
+  "cli": {
+    "bundled": false,
+    "liveInternetTest": false,
+    "guestFixturePassed": true,
+    "schedule": [
+      "once",
+      "daily",
+      "every6Hours",
+      "disable"
+    ]
+  },
+  "notifications": {
+    "dispatchFixture": true,
+    "externalDeliveryTest": false
+  }
+}

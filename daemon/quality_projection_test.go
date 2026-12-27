@@ -204,7 +204,7 @@ func projectionFull(public bool) qualityHistory {
 	}
 	v := qualityFloat(123456.123456789)
 	for i := int64(0); i < 64; i++ {
-		h.Speeds = append(h.Speeds, qualitySpeed{at + i, qualityLimit, qualityLimit, v, v, v, v, true})
+		h.Speeds = append(h.Speeds, legacySample(at+i, v))
 	}
 	for i := int64(0); i < qualityPointLimit; i++ {
 		p := qualityPoint{qualitySeries: qualitySeries{strings.Repeat("q", 24), "http", "direct", ^uint32(0)}, At: at + i, Micros: 86400e6, State: "down", Prior: "down", Evidence: 255, Fresh: true}

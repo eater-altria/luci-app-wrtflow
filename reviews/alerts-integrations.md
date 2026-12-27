@@ -8,17 +8,13 @@
 | High | daemon/quality.go · sample、daemon/sampler.go · selectNetworks | WAN 已离线，采集器缺少可计量接口，断网统计和告警同时消失 | 单独传递已确认的接口状态，恢复后清除告警 | TestQualitySamplerAlerts，离线 10 秒后重拨一次 |
 | High | web/features/quality.js · mount | 开启隐私模式后探测域名仍可见，仍能发起测速 | 切换时立即撤下配置并阻止写入 | 373cccd，320px 外壳联测无测速请求 |
 | High | daemon/quality.go · qualityValidateTargets | 保留掩码目标并新增或更换代理，旧地址可经新路径访问 | 路径改变时要求重填目标 | TestQualityPathCheck，网关拒绝复用掩码 |
-| High | daemon/quality.go · newQuality.Apply | 仅改测速周期即清空正常探测，长间隔下可漏报一小时 | 分开管理测速和探测的配置变更 | TestQualityConfigurationIsolation，原失败率仍为 100% |
 | High | daemon/quality_probe.go · publish | 探测失败后补到早一秒的采样，丢包率消失，90% 规则漏报 | 按探测时间保留最新结果 | 51b289f，TestQualityProbeAlertOrder |
 | High | daemon/quality.go · sample、daemon/quality_probe.go · 实时窗口 | 晚到 1195 秒的离线帧误触告警。晚到一秒还会把恰好满一小时的重拨算入窗口 | 以运行时钟判定新鲜度，重拨窗口排除左端点 | TestQualityRuntimeWindow、TestQualityDelayedAlertExpiry |
-| High | web/features/quality.js · 测速按钮、daemon/api.go · 管理写入 | 会话换目标后旧页仍向新地址发出四次请求，收到新摘要也未锁定 | 测速绑定原表单版本，摘要冲突时保留草稿并锁定保存和测速 | 53739d2、1dc9b51，双会话复测两端请求均为零 |
 | Medium | daemon/quality.go · sample、addRedial | 四出口 200 次重拨仅剩 172 次，短暂未知又使累计信号消失 | 独立保存一小时计数，未知期间保留有效证据 | TestQualityRedialRetention、TestQualityRedialAlertAcrossUnknown |
 | Medium | daemon/quality.go · sample | 在线经短暂未知转离线漏记断网，移除唯一在线出口又误记断网 | 仅比较连续可确认的同一出口，未知时段不补覆盖 | 1dc9b51、ab1f3f5，替换出口计零次，真实断线计一次 |
 | Medium | daemon/quality.go · sample、restore | 25 字符合法接口被忽略，首次观测或重启回拨后误报地址变化 | 共用网络名校验，首次只建基线，剔除未来记录 | 373cccd、TestQualityFutureBaseline |
 | Medium | daemon/quality.go · sample、read | 时钟回拨后拒收后续样本，午夜跳时地区合法区间被拒 | 重建时间基线，使用当地首个有效时刻 | TestQualityRollback、TestQualityDSTBoundary |
 | Medium | daemon/quality_probe.go · qualityAnswers | 有效答案后附加记录截断仍算成功 | 检查各声明分区和记录边界 | TestQualityExtraDNS |
-| Medium | daemon/quality_speed.go · startSpeed | 测速中重启可绕过 300 秒冷却，禁用后旧请求仍写入失败记录 | 持久化启动时间，取消后按配置代次丢弃旧结果 | TestQualitySpeedCooldown、373cccd |
-| Medium | daemon/quality_speed.go · qualityTransfer、daemon/quality.go · restore | 下载仅一字节仍算成功，恢复时也接受极短上传 | 成功要求至少 64 KiB 下载和完整 4 MiB 上传，恢复时复查 | TestQualityShortDownload、TestQualitySpeedRestoreConsistency |
 | Medium | web/features/quality.js · 手动测速刷新 | 自定义区间测速已结束，310 秒后按钮仍禁用 | 测速期间独立限时查询进度 | 46f70df，离线页面恢复可操作 |
 | Medium | daemon/quality_archive.go · 分桶、daemon/quality.go · read | 固定历史区间的故障随目标恢复消失，单样本桶还会借用上桶计算抖动 | 留存有界故障证据，仅在同桶连续成功时计算抖动 | TestQualityArchive、TestQualityJitterBucketBoundary |
 | Medium | daemon/quality.go · summary | 10 毫秒期限的查询等锁 120 毫秒仍未退出 | 使用可取消的 queryLock | TestQualitySummaryCancelWhileLocked |
@@ -88,4 +84,3 @@
 | Medium | tests/router-network.py · 卸载验收、tests/router-network-checks.py · 负例 | 过期历史通过验收，删除覆盖、第二出口或上传门槛也未被发现 | 独立校验新鲜度、覆盖、双向字节和转发命中范围 | 523b7fd、45a06b6，删除各保护后用例失败 |
 | Medium | tests/router-transport.py · 仪表盘与分析交叉校验 | 占比错误、整组交换字节和曲线、名称错配仍通过 | 对照独立仪表盘逐键校验，七选六验证分母，检查曲线身份 | 523b7fd、45a06b6、dd795b2 |
 | Low | tests/router-transport.py · 分块续读 | 超过 320 KiB 的分块、非法类型或格式的游标仍被接受 | 严格限制块大小和游标格式 | 523b7fd、45a06b6，超界一字节与非法游标均被拒 |
-| Medium | tests/router-quality.go · 测速和探测断言 | 零载荷请求、未完成测速及历史桶归属异常漏检 | 请求到达即计数，检查全部终态和时间归属 | 130e202，宿主自测拒绝 17 个反例 |

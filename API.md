@@ -121,7 +121,7 @@ printf '%s\n' '{"version":1,"method":"quality.summary","args":{}}' | /usr/sbin/w
 | 历史与计量 | `history.query`、`history.dashboard`、`traffic.services`、`traffic.diagnostics` | — |
 | 设备 | `devices.list`、`devices.detail` | `devices.update`、`devices.merge`、`devices.split` |
 | 分析 | `analytics.report` | — |
-| 质量 | `quality.summary` | `quality.speed` |
+| 质量 | `quality.summary`、`quality.speedStatus` | `quality.speedInstall`、`quality.speedServers`、`quality.speedRun`、`quality.speedCancel` |
 | 告警 | `alerts.status`、`alerts.history` | `alerts.ack`、`alerts.mute`、`alerts.test` |
 | 存储 | `storage.status` | `storage.backup`、`storage.restore`、`storage.delete`、`storage.maintain` |
 | 集成 | `integrations.summary`、`integrations.metrics` | `integrations.confirmCleanup` |
@@ -144,7 +144,7 @@ printf '%s\n' '{"version":1,"method":"quality.summary","args":{}}' | /usr/sbin/w
 | 请求 | 版本来源和校验 |
 | --- | --- |
 | `config.set` | 所有模块都建议传入原版本，提交非空旧版本会被直接拒绝。为兼容旧脚本，部分写入仍允许省略版本，但这样无法防止并发覆盖；不过 `quality`、`alerts`、`integrations` 在回传掩码凭据或开启 MQTT 清理时必须带版本 |
-| `quality.speed`、`alerts.ack`、`alerts.mute`、`alerts.test`、`integrations.confirmCleanup` | 必须传对应模块的 `revision`。服务端在管理锁内先验版本再执行，缺失、空值或不匹配都会返回 `config_changed` |
+| `quality.speedInstall`、`quality.speedServers`、`quality.speedRun`、`quality.speedCancel`、`alerts.ack`、`alerts.mute`、`alerts.test`、`integrations.confirmCleanup` | 必须传对应模块的 `revision`。服务端在管理锁内先验版本再执行，缺失、空值或不匹配都会返回 `config_changed` |
 | 全部 `storage.*` 写请求 | 为兼容旧脚本允许省略版本，但只要传了就必须匹配，建议始终带上查看备份清单时的版本；恢复和删除还会额外校验文件引用 `ref` |
 | `devices.update`、`devices.merge`、`devices.split` | 使用每个主档案对应的 `expected` 映射，设备模块的配置版本不能用来替代档案版本 |
 | `traffic` 配置 | 需要同时提交平台字符串版本和 `config.revision` 数字版本，后者按自身规则独立递增 |
@@ -375,14 +375,14 @@ const services = await read('traffic.services', { from, to })
 
 [质量契约](contracts/quality.md)把被动 WAN 状态监测、主动网络探测和独立授权的测速分成三条清晰边界：
 
-- `quality.summary` 接收 `{from?,to?,zone?}`：省略 `to` 默认当前时间，省略 `from` 或传 0 默认往前推 24 小时，`zone` 默认 UTC（最长 80 字节）。要求起点为正、跨度最多 93 天且 `to ≤ 253402300799`。返回 `revision,days,changes,publicChanges,speeds,running,lastSpeed,wan,probes,issues,probeHistory,probeEvents,probeOldest`。其中 `wan` 为 `up`、`down` 或空串；`days` 每项为 `date,covered,offline,longest,count,onlinePct`（采样间隙超过 300 秒就不连续计时）；`changes` 每项含 `at,name,kind,address` 及可选 `redialType`。注意 `wan.ip` 只反映路由器接口地址变化，不能拿来当 NAT 后的公网 IP。
+- `quality.summary` 接收 `{from?,to?,zone?}`：省略 `to` 默认当前时间，省略 `from` 或传 0 默认往前推 24 小时，`zone` 默认 UTC（最长 80 字节）。要求起点为正、跨度最多 93 天且 `to ≤ 253402300799`。返回 `revision,days,changes,publicChanges,speeds,running,lastSpeed,speedtest,wan,probes,issues,probeHistory,probeEvents,probeOldest`。其中 `wan` 为 `up`、`down` 或空串；`days` 每项为 `date,covered,offline,longest,count,onlinePct`（采样间隙超过 300 秒就不连续计时）；`changes` 每项含 `at,name,kind,address` 及可选 `redialType`。注意 `wan.ip` 只反映路由器接口地址变化，不能拿来当 NAT 后的公网 IP。
 - `wan.redial` 记录接口重连，其中 `redialType` 为 `pppoe` 表示已确认的 PPPoE 重拨，`other` 表示普通重连，省略代表分类未知。承载恢复时可能先记一条普通重连，等拿到新会话运行时长后再补标为 `pppoe`，客户端注意不要把同一条记录算重。
 - 系统 `signals` 里的 `quality.redials` 统计最近 1 小时 `(now−3600,now]` 的接口重连次数，`quality.pppoeRedials` 只统计其中已确认的 PPPoE 重拨次数（多出口同一秒发生分别计数）。这两个实时信号独立于查询区间和 `changes` 留存上限：缺键表示未知，为 0 只代表窗口内没记录到，不能证明缺测时段一定没重拨。
-- `probes` 为各探测目标的实时结果，含 `id,kind,path,state,family,ipv6,at,samples,rtt,jitter,lossPct,dns,connect,response` 及可选 `series,publicFamily`。`family` 取 `ipv4`、`ipv6` 或 `unknown`，只认目标里显式指定的地址族（域名不能因为 `ipv6=false` 就反推成 IPv4）。每个目标统计最近 20 次样本，还没攒够判定次数时 `state` 为空；`issues` 为诊断提示数组。状态变化最多留 512 条，测速记录最多留 64 条。`speeds` 每项含 `at,ok,down,up,idle,loaded,downBytes,upBytes`，速率单位为 Mbps，后两个字段为 HTTP 载荷字节数。
+- `probes` 为各探测目标的实时结果，含 `id,kind,path,state,family,ipv6,at,samples,rtt,jitter,lossPct,dns,connect,response` 及可选 `series,publicFamily`。`family` 取 `ipv4`、`ipv6` 或 `unknown`，只认目标里显式指定的地址族（域名不能因为 `ipv6=false` 就反推成 IPv4）。每个目标统计最近 20 次样本，还没攒够判定次数时 `state` 为空；`issues` 为诊断提示数组。状态变化最多留 512 条。
 - `probeOldest` 是当前保留的最早探测时间秒（无记录为 0），系统最多保留最近 2048 次单目标观测。`probeHistory` 会把查询区间切成最多 96 个时段，再按目标、协议、路径和序列分组返回 `from,to,id,kind,path,samples,rtt,jitter,lossPct`（无观测时段省略）；`rtt` 取成功样本均值，`jitter` 取同桶相邻成功样本的 RTT 绝对差均值，缺测为 `null`。
 - `probeEvents` 每项含 `at,id,kind,path,state,event,issues`，`event` 为 `down`、`recovered` 或 `observed`（表示区间开头已有异常或诊断线索变化），`issues` 仅作排障参考。实时探测超过两个周期没更新就会过期；`direct` 只代表未显式配代理；只有显式指定 IPv6 目标才算 IPv6 连通证据。
 - `probes`、`probeHistory` 和 `probeEvents` 都按 `(id, kind, path, series)` 唯一区分。`series` 是保留历史里的序列号，只要改了目标端点或代理设置就可能递增——不要把省略了 `series` 的旧记录和新序列混在一起，也不要只按显示 `id` 合并。
-- `quality.speed`（写）接收 `{revision}`，启动成功返回 `{running:true}`。两次测速至少间隔 300 秒，未启用或正在测速时分别返回 `speed_disabled` 和 `speed_busy`，测速结果通过后续 `quality.summary` 和 `speed.complete` 事件查看。单方向最多传输 4 MiB、单次全程最多 30 秒，产生的流量会计入 WAN 统计。`lastSpeed` 是最近一次启动的时间秒（0 表示无记录）。不能单凭 `running=false` 就判断测速成功：下载不足 64 KiB 或上传未完整发完 4 MiB 时对应速率为空；`idle` 和 `loaded` 是用 HEAD 请求测得的空载与传输期响应时间（缺测为 `null`），且上传字节数只代表本机已发出，不保证对端全部收妥。
+- `speedtest` 是当前[测速任务](#ookla-测速任务)的状态。`running` 仅表示正在测速，`lastSpeed` 是最近一次测速启动的 Unix 秒，0 代表无记录。`speeds` 按启动时间筛选所选区间内的记录，系统总共保留最近 64 次。
 
 `quality` 模块默认关闭所有主动探测。打开 `enabled` 后须配置 1–8 个 `targets`：`interval` 为 10–3600 秒（默认 60），`timeout` 为 1–8 秒（默认 4），`fail` 与 `recover` 阈值各为 1–10 次（默认 3 和 2）。每个目标包含唯一 `id`（1–24 位字母、数字、短横线或下划线）、`kind` 和 `url`：`icmp` 填 IP，`tcp` 和 `dns` 填 IP 加端口（`dns` 另填待查询的 `domain`，查 A 记录），`http` 填 HTTP(S) 地址，可选 `proxy.url` 指定 HTTP 正向代理（代理地址不能带路径或查询串）。所有地址都禁止内嵌用户名、密码或 `#fragment`。`http` 探测不跟随重定向，GET 响应要求 2xx 且正文不超过 64 KiB。如果想给同一个 HTTP 目标换代理同时保留原脱敏 URL，必须重新填入明文 URL，并在目标的 `secret` 字段里传入同样的明文 URL 做一次性确认（服务端校验后会自动移除该字段）。
 
@@ -394,19 +394,61 @@ const services = await read('traffic.services', { from, to })
 
 `publicChanges` 返回查询区间内最近最多 128 条变化标记，结构为 `{at,id,series,kind}`，`kind` 为 `baseline4`、`baseline6`、`changed4` 或 `changed6`。为了隐私安全，标记和变化事件都不包含实测公网 IP；对接缺少该字段的旧响应时，也不要从 `wan.ip` 反推补齐。
 
-#### 测速配置
+#### Ookla 测速任务
 
-`speed.enabled` 独立控制测速开关。启用后必须同时配好 `speed.download.url`（需支持 GET/HEAD）和 `speed.upload.url`（需支持 POST）。`speed.minutes` 设为 0 表示仅手动触发，设为 60–10080 则按分钟定时运行。
+只使用 Ookla 官方 Speedtest CLI。安装、查节点与测速需要管理权限及用户明确同意。请先向用户展示官方许可、使用条款、隐私政策、GDPR 数据处理及大流量提示，得到同意后再提交 `accept:true`。只读查询不会触发安装、节点请求或测速。四种写请求均需使用 `quality.summary` 或 `config.get` 取得的质量模块版本。
+
+| 方法 | 参数 | 成功响应与限制 |
+| --- | --- | --- |
+| `quality.speedStatus` | `{}` | 直接返回与 `quality.summary.speedtest` 同结构的状态对象 |
+| `quality.speedInstall`（写） | `{revision,accept:true}` | `{id}`，安装最长 90 秒 |
+| `quality.speedServers`（写） | `{revision,accept:true,wan}` | `{id}`，查询最长 30 秒 |
+| `quality.speedRun`（写） | `{revision,accept:true,wan,serverId}` | `{id}`，测速最长 120 秒 |
+| `quality.speedCancel`（写） | `{revision,id}` | `{id}`，仅取消匹配的任务 |
+
+`wan` 传空串使用系统路由，指定出口时传 `wans` 中的名称。`serverId` 为 0 时由 CLI 选点，也可传 1–2147483647 的节点 ID。任务串行执行，安装和节点查询各自至少间隔 10 秒，两次测速启动至少间隔 300 秒。写入返回 `id` 仅表明请求已受理。请按任务编号跟踪状态，避免把别的会话启动的任务当成本次结果。
+
+| 状态字段 | 读法 |
+| --- | --- |
+| `arch,state` | 架构与 CLI 状态。`ready` 可用，`missing` 未安装，`invalid` 文件校验未通过，`unsupported` 当前平台暂不支持 |
+| `id,job,error,cooldown` | 任务编号，阶段 `install`、`servers` 或 `run`，错误及建议，测速冷却剩余秒数。`job` 为空表示无在途任务 |
+| `nextRun,scheduled,scheduleError` | 下次计划运行的 Unix 秒（0 表示已关闭或一次性计划已到期）、当前任务是否由计划发起、上次跳过原因 |
+| `wans,wan,serverId` | 可选出口名称数组、本次出口与节点 ID |
+| `serversWan,servers` | 列表对应的出口和最多 32 个节点。每项含 `id,name,location,country`。切换出口后请重新查询 |
+| `samples` | 最近最多 240 个进度点。`phase` 取 `ping`、`download` 或 `upload`，`progress` 为阶段进度 0–1。速率见 `down,up`，延迟见 `idle,downLoaded,upLoaded` |
+| `result` | 本次测速结果或 `null`。任务结束后核对 `error` 和非空结果的 `ok`，避免把任务结束误判为测速成功 |
+
+`result` 与 `speeds` 的记录含 `at,source,ok,down,up,idle,loaded,downBytes,upBytes`。`source` 为 `legacy`（升级前历史）或 `ookla`。`scheduled` 为真表示定时测速。可选字段含 `wan,server,serverId,downLoaded,upLoaded,jitter,loss`。上下行速率以 Mbps 计，字节数以 B 计，`loss` 以百分数计。空载延迟 `idle`、下载与上传负载延迟 `downLoaded,upLoaded` 及抖动 `jitter` 均以 ms 计。Ookla 的 `loaded` 取已报告的下载与上传负载延迟中较大的一项。缺失指标留空，不推算旧记录中没有的数值。
+
+测速成功或失败会记录历史并发布 `speed.complete`，消息分别为 `complete` 或 `incomplete`。取消后不新增历史和完成事件，已启动的测速仍计入冷却。安装与获取节点的结果请直接查任务状态。要通过已有通知渠道上报结果，请配置[单事件规则](#测速结果上报)。
 
 ```js
-const quality = await read('quality.summary', { from, to, zone })
-async function startSpeed(checked) {
-  if (checked.running || !checked.revision) throw Error('请重新核对测速状态')
-  return manage('quality.speed', { revision: checked.revision })
+const quality = await read('quality.summary')
+async function runOokla(checked, accepted, wan = '', serverId = 0) {
+  if (accepted !== true || !checked.revision || checked.speedtest.state !== 'ready' ||
+      checked.speedtest.job || checked.speedtest.cooldown > 0) throw Error('请重新核对授权与测速状态')
+  return manage('quality.speedRun', { revision: checked.revision, accept: accepted, wan, serverId })
 }
 ```
 
-发起测速前请确认配置好的测速地址和流量资费。启动后可以每 2 秒轮询一次 `quality.summary`（比如最多查 18 次）；查询历史区间要覆盖测速启动时刻才能看到新记录，未确认结束前不要重复发起。
+启动后可每秒查询一次 `quality.speedStatus`。任务结束、编号变更或页面退出时停止轮询。连接中断时先查任务和历史，再决定下一步。不要自动重发写入。
+
+#### 定时测速
+
+使用 `config.get` 读取 `quality` 模块的完整配置和 `revision`，保留探测设置，修改 `config.schedule` 后通过 `config.set` 提交完整配置和原版本。**关闭计划时省略 `schedule`，不要传 `null`。** 只改探测时请保留已读取的计划。计划需要独立授权，保存时不会自动安装 CLI，也不会恢复升级前的旧计划。
+
+`schedule` 支持以下两种格式。仅在用户授权后提交 `accept:true`。`zone` 为 IANA 时区，页面使用浏览器时区。`wan` 和 `serverId` 与手动测速相同。
+
+- **仅一次** 使用 `{accept:true,at,zone,wan,serverId}`。`at` 为未来的 Unix 秒，页面精确到分钟，不传 `time` 或 `everyHours`。计划到期后 `nextRun` 为 0。
+- **定期** 使用 `{accept:true,time,everyHours,zone,wan,serverId}`，不传 `at`。`time` 为 24 小时制 `HH:mm`，`everyHours` 可取 1、2、3、4、6、8、12 或 24。填 24 表示每天执行一次。
+
+例如，以下计划每天按上海时间在 `03:00`、`09:00`、`15:00` 和 `21:00` 执行。
+
+```json
+{"accept":true,"time":"03:00","everyHours":6,"zone":"Asia/Shanghai","wan":"","serverId":0}
+```
+
+手动与定时测速共用一个任务和冷却限制。任务忙、冷却中、CLI 不可用或指定出口不可用时跳过本次，不自动切换出口或补跑。通过 `quality.speedStatus` 或 `quality.summary` 中的 `speedtest` 查看下次运行时间与跳过原因。关闭计划不影响手动测速。
 
 ### 告警和通知
 
@@ -441,7 +483,7 @@ async function muteRule(id, seconds) {
 `alerts` 配置包含 `maskDevices`（默认 `false`）、`zone`（默认 `Local`）、`quiet`、`rules` 和 `channels`，默认不带任何规则和渠道。免打扰时段 `quiet` 格式为 `HH:MM-HH:MM`（起止不能相同，支持跨午夜如 `22:00-06:00`，留空关闭）。单条规则必须先启用才能静默，启用后即使还没触发也可以预先静默。打开 `maskDevices` 会在通知正文以及 `alert.open`/`alert.recover` 事件里隐藏设备 MAC，但本地历史、原始发现事件、规则名和组名里仍可能带有身份信息。
 
 - 最多 32 条规则，结构为 `{id,name,enabled,level,target,any,count,duration,cooldown,conditions}`。`name` 非空且最长 96 字节，`id` 唯一（1–32 位字母、数字、短横线或下划线），`level` 同事件级别，`target` 取 `wan`、设备键或组键，`any` 默认 `false`。`count`（连续命中次数）1–720，`duration`（持续秒数）0–86400，`cooldown`（冷却秒数）0–604800。
-- 每条规则含 1–6 个 `{metric,threshold,direction?,window?}` 条件，统一按“大于等于正阈值”触发（阈值上限 10¹⁸，百分比信号上限 100）。支持的指标：`quality.wanDown`、`quality.ipv6Down`、`quality.dnsDown`、`quality.lossPct`、`quality.redials`、`quality.pppoeRedials`、`quality.rtt`、`quality.jitter`、`system.storeFailed`、`system.collectorFailed`、`system.storagePct`、`offline`、`device.new`、`wan.ip`、`quality.publicIPChanged`、`rate`、`bytes`、`deviation`。布尔和事件类指标阈值填 1；纯全局条件配 `wan`，`offline` 指定具体设备，事件类条件须单独成规则并固定设 `target="wan"`、`count=1`、`duration=0`。
+- 每条规则含 1–6 个 `{metric,threshold,direction?,window?}` 条件，统一按“大于等于正阈值”触发（阈值上限 10¹⁸，百分比信号上限 100）。支持的指标：`quality.wanDown`、`quality.ipv6Down`、`quality.dnsDown`、`quality.lossPct`、`quality.redials`、`quality.pppoeRedials`、`quality.rtt`、`quality.jitter`、`system.storeFailed`、`system.collectorFailed`、`system.storagePct`、`offline`、`device.new`、`wan.ip`、`quality.publicIPChanged`、`speed.complete`、`rate`、`bytes`、`deviation`。布尔和事件类指标阈值填 1；纯全局条件配 `wan`，`offline` 指定具体设备，事件类条件须单独成规则并固定设 `target="wan"`、`count=1`、`duration=0`。
 - 监测公网 IP 变化选 `quality.publicIPChanged` 单事件规则，监测接口 IP 变化仍选 `wan.ip`；只监测 PPPoE 重拨选 `quality.pppoeRedials`（阈值为最近 1 小时次数，不需要传 `direction` 或 `window`）。
 - `rate`、`bytes` 和 `deviation` 必须传 `direction`（`down`、`up` 或 `total`），阈值单位分别为 B/s、B 和百分比。`bytes` 还须传 `window`（`day`、`week`、`month`、`24h` 或 `30d`）。`deviation` 对比连续两个小时的均速，要求两个窗口覆盖率均不低于 90% 且基线为正。带历史条件的规则每分钟评估一次，其余按采样或事件触发；数据未知会打断连续命中，但不会清除已经激活的告警。
 - `alerts.status.states[id].baselines` 按规则里 `deviation` 条件的顺序返回最近一次评估详情，含 `direction,currentSeconds,previousSeconds` 以及可选 `currentRate,previousRate,changePct,reason`。两段时间分别是评估时刻前最近 1 小时和再前 1 小时，各自按实际覆盖秒数算均速（B/s），增幅公式为 `(currentRate - previousRate) / previousRate × 100`。若任一段覆盖不足 3240 秒、前一段均速为 0 或目标不可用，`reason` 分别返回 `coverage`、`zero_base`、`target`；缺少 `changePct` 时不要显示成 0%。该数组仅驻留内存，不随告警历史持久化。
@@ -452,6 +494,16 @@ async function muteRule(id, seconds) {
 ```json
 {"id":"wan_down_rate","name":"下载速率","enabled":false,"level":"warning","target":"wan","any":false,"count":3,"duration":0,"cooldown":600,"conditions":[{"metric":"rate","direction":"down","threshold":1048576}]}
 ```
+
+#### 测速结果上报
+
+`speed.complete` 为单事件规则。下例是 `alerts` 模块 `rules` 数组的一项，默认不会添加。通过 `config.set` 保存时请保留其他规则和已配置的通知渠道。
+
+```json
+{"id":"speed_report","name":"测速结果上报","enabled":true,"level":"info","target":"wan","any":false,"count":1,"duration":0,"cooldown":0,"conditions":[{"metric":"speed.complete","threshold":1}]}
+```
+
+手动和定时测速成功或失败都触发，取消或跳过不触发。原始事件的 `message` 保持为 `complete` 或 `incomplete`。成功通知包含下载和上传速率、空载延迟及有值的抖动和丢包率。结果摘要不含 IP、节点或结果链接。`cooldown:0` 允许每次上报，投递仍受已启用渠道、静默和免打扰限制。
 
 ### 存储和备份
 
@@ -539,7 +591,9 @@ async function confirmReviewedScope(editor, checked) {
 | `config_write_failed`、`config_sync_uncertain` | 前者说明新配置没有发布成功；后者说明新配置已生效但目录同步失败，建议重新读取并在重启后复核 |
 | `state_not_saved` | 业务变更已在内存中生效，只是状态快照落盘失败。请重新读取对应状态并提示重启可能丢状态（设备操作还要刷新历史排行），切勿重发通知、重复测速或再做一次合并 |
 | `response_limit`、`analytics_limit` | 改用分页、缩短时间范围或减少分析目标数量，不要强行消费截断的半份结果 |
-| `speed_disabled`、`speed_busy`、`queue_full`、`clock_unstable` | 按错误分别检查测速开关、冷却与运行状态、通知队列或系统校时，排除原因后再重新确认操作 |
+| `speed_busy`、`speed_cooldown` | 检查在途任务、取消编号、安装和节点查询间隔及测速冷却倒计时，确认状态后再试 |
+| `speed_wan`、`speed_unavailable`、`speed_consent` | 分别核对出口列表与线路、CLI 状态、用户授权。不要自动补充同意参数 |
+| `queue_full`、`clock_unstable` | 检查通知队列或系统校时，排除原因后再重新确认操作 |
 
 在浏览器控制台里用前文的 `read` 可以直接复现参数和时间校验错误（仅核对错误码，避免打印完整响应）：
 

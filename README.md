@@ -10,19 +10,21 @@ WRTFlow 运行在 OpenWrt 和 ImmortalWrt 路由器上，用来持续记录家�
 
 ## 下载与安装
 
-[WRTFlow v2.0.3](https://github.com/eater-altria/luci-app-wrtflow/releases/tag/v2.0.3) 当前软件包版本为 `2.0.3-r1`。由于安装包未签名，安装前请先对照 [SHA256SUMS](https://github.com/eater-altria/luci-app-wrtflow/releases/download/v2.0.3/SHA256SUMS) 核对校验值。
+在 **网络质量** 中可以使用 [Ookla Speedtest CLI](USER_GUIDE.md#使用-ookla-speedtest-cli-测速) 手动或[定时测速](USER_GUIDE.md#定时测速)，也可以通过[告警中心上报结果](USER_GUIDE.md#测速结果上报)。CLI 需单独安装，升级后可继续查看已有测速记录。
+
+[WRTFlow v2.1.0](https://github.com/eater-altria/luci-app-wrtflow/releases/tag/v2.1.0) 的发布包版本为 `2.1.0-r2`。由于安装包未签名，安装前请先对照 [SHA256SUMS](https://github.com/eater-altria/luci-app-wrtflow/releases/download/v2.1.0/SHA256SUMS) 核对校验值。
 
 | 处理器与固件架构 | 使用 apk 的固件 | 使用 opkg 的固件 |
 | --- | --- | --- |
-| ARM64 · `aarch64_generic` | [APK](https://github.com/eater-altria/luci-app-wrtflow/releases/download/v2.0.3/luci-app-wrtflow-2.0.3-r1.aarch64_generic.apk) | [IPK](https://github.com/eater-altria/luci-app-wrtflow/releases/download/v2.0.3/luci-app-wrtflow_2.0.3-r1_aarch64_generic.ipk) |
-| x86-64 · `x86_64` | [APK](https://github.com/eater-altria/luci-app-wrtflow/releases/download/v2.0.3/luci-app-wrtflow-2.0.3-r1.x86_64.apk) | [IPK](https://github.com/eater-altria/luci-app-wrtflow/releases/download/v2.0.3/luci-app-wrtflow_2.0.3-r1_x86_64.ipk) |
+| ARM64 · `aarch64_generic` | [APK](https://github.com/eater-altria/luci-app-wrtflow/releases/download/v2.1.0/luci-app-wrtflow-2.1.0-r2.aarch64_generic.apk) | [IPK](https://github.com/eater-altria/luci-app-wrtflow/releases/download/v2.1.0/luci-app-wrtflow_2.1.0-r2_aarch64_generic.ipk) |
+| x86-64 · `x86_64` | [APK](https://github.com/eater-altria/luci-app-wrtflow/releases/download/v2.1.0/luci-app-wrtflow-2.1.0-r2.x86_64.apk) | [IPK](https://github.com/eater-altria/luci-app-wrtflow/releases/download/v2.1.0/luci-app-wrtflow_2.1.0-r2_x86_64.ipk) |
 
 1. 先确认固件架构：apk 固件执行 `cat /etc/apk/arch`，opkg 固件执行 `opkg print-architecture`，严格按输出的完整架构名选包，不要强行跨架构安装。
 2. 安装前对照[安装与回滚指南](MIGRATION.md)检查依赖、剩余空间和校验值。如果你之前装过 1.x，务必先备份原安装包、配置和完整历史再覆盖升级——2.x 会原样保留 1.x 的旧数据，自己另建一套运行副本，升级前后两份采样不会自动合并。
 3. 装完后退出重新登录 LuCI，进入 **状态 → 流量监测**（也可以直接访问 `/cgi-bin/luci/admin/status/wrtflow`）。只读账户只能看数据，应用内管理和修改 LuCI 配置各自需要对应的写权限。
 4. 首次打开先去 **网络诊断** 确认逻辑 WAN、LAN 和实际出口没认错，至少等两次有效采样后再去 **网络接口** 对照数据。另外，在 **系统设置** 里填好宽带的上下行带宽，界面才会算出对应的利用率。
 
-默认标准档每 5 秒采样一次、每 15 分钟写盘保存一次。全新安装默认历史空间上限为 16 MiB（保留天数和容量上限哪个先到就按哪个清理），升级实例会继续沿用原有配置。路由器突然断电时，上次保存之后的这部分采样可能会丢。主动探测、大流量测速、外部通知和第三方集成默认都是关闭的，需要时再手动打开。
+默认标准档每 5 秒采样一次、每 15 分钟写盘保存一次。全新安装默认历史空间上限为 16 MiB（保留天数和容量上限哪个先到就按哪个清理），升级后保留原有存储设置。路由器突然断电时，上次保存之后的这部分采样可能会丢。主动探测、外部通知和第三方集成默认关闭。管理员可手动测速，或单独授权[定时测速](USER_GUIDE.md#定时测速)，指定时间测一次或按固定间隔重复。计划默认关闭。
 
 ## 去哪里看
 
@@ -33,6 +35,7 @@ WRTFlow 运行在 OpenWrt 和 ImmortalWrt 路由器上，用来持续记录家�
 | 公网流量去了哪里 | 看 **网络服务** 和 **网络诊断**。DNAT 公网入站和内网回流分开统计；外网对账只拿共同有采样的区间来比，正负差值都如实保留，不会把未知流量硬摊给某台设备 |
 | 为什么 PPPoE 比终端合计小 | 去 **网络诊断 → PPPoE 双层对照**，把同一时段里 PPP 会话口、底层承载口和采样覆盖放一起对比。默认按会话接口统计，只有确认底层承载口由这条线路独享时，才考虑[改用承载计量](USER_GUIDE.md#pppoe-两层对照与切换)；切换只影响之后的新汇总，不回算旧账 |
 | 断网是线路还是 DNS | 看 **网络质量** 和 **告警中心**。先翻被动的 WAN 事件，不够的话再配双栈探测目标、直连和代理路径，把失败率、延迟和告警时间线对照着看 |
+| 哪条宽带更快 | 在 **网络质量** 按提示安装官方 CLI，逐条选择 WAN 和同一测速节点，对比下载、上传和负载延迟。测速可能短时占满带宽，按量计费时请先确认余量 |
 | 如何备份、接入现有系统 | 在 **系统设置** 里管保留策略、挂载盘和备份；在 **外部集成** 里接 Prometheus、MQTT / Home Assistant、Nikki、InfluxDB 或事件 Webhook |
 
 终端、接口、代理、测速和端口转发统计的是同一批流量在不同位置经过的记录，**千万别把它们加起来去凑 WAN 总量**。路由器开启软件或硬件卸载后，部分流量会绕过统计规则，WRTFlow 不会自动帮你关闭加速。Nikki 页展示的是控制器里当前活跃的连接和节点信息，连接关闭后累计字节数可能会回落。完整的统计边界可以参考[已知限制](KNOWN_LIMITATIONS.md)。

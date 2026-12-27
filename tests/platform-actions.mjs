@@ -83,6 +83,46 @@ async function scenario(count, write, fn) {
   }
 }
 
+async function shortcuts(server, page) {
+  const p = await page()
+  const links = p.locator('#links button')
+  const keys = () => links.evaluateAll((buttons) => buttons.map((b) => b.dataset.target))
+  const routes = [...views.map(([view]) => view), 'interfaces/i:ppp-demo', 'devices/' + owner]
+  let expected
+  for (const route of routes) {
+    await p.goto('about:blank')
+    for (const reload of [false, true]) {
+      if (reload) await p.reload()
+      else await p.goto(server.base + '/#' + route)
+      await settle(p)
+      await links.first().waitFor({ state: 'visible', timeout: 4000 })
+      expected ??= await keys()
+      assert.ok(expected.includes('i:ppp-demo'))
+      assert.deepEqual(await keys(), expected, route + (reload ? ' reload' : ' direct'))
+    }
+  }
+  await p.goto('about:blank')
+  let reads = 0
+  p.on('request', (r) => {
+    if (mainData(r)) reads++
+  })
+  await p.goto(server.base + '/#quality')
+  await links.first().waitFor()
+  const label = await links.first().innerText()
+  await privacy(p)
+  assert.doesNotMatch(await links.first().innerText(), new RegExp(label))
+  await p.click('#navigation [data-view=services]')
+  await settle(p)
+  await privacy(p)
+  assert.equal(await links.first().innerText(), label)
+  assert.equal(reads, 1)
+  await links.first().click()
+  await p.waitForSelector('#dashboard[aria-busy=false]')
+  assert.equal(new URL(p.url()).hash, '#interfaces/' + expected[0])
+  await p.close()
+  pass('interface shortcuts on direct entry, reload, private display and navigation')
+}
+
 async function devices(server, page) {
   const p = await page()
   const [first] = await Promise.all([p.waitForResponse(mainData), p.goto(server.base + '/#devices')])
@@ -317,6 +357,7 @@ async function backups(server, page) {
 
 try {
   await scenario(10, true, async (...args) => {
+    await shortcuts(...args)
     await devices(...args)
     await recover(...args)
   })

@@ -203,7 +203,7 @@ func TestQualityR2Budget(t *testing.T) {
 	}
 	v := qualityFloat(123456.123456789)
 	for i := int64(0); i < 64; i++ {
-		h.Speeds = append(h.Speeds, qualitySpeed{base + i, qualityLimit, qualityLimit, v, v, v, v, true})
+		h.Speeds = append(h.Speeds, legacySample(base+i, v))
 	}
 	for i := int64(0); i < qualityPointLimit; i++ {
 		h.Points = append(h.Points, qualityPoint{qualitySeries: qualitySeries{ID: strings.Repeat("d", 24), Kind: "publicip", Path: "direct", Series: 1000000000}, At: base + i, Micros: 86400e6, State: "down", Prior: "down", Evidence: 255, Public: "baseline6", Fresh: true})

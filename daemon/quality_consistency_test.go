@@ -51,7 +51,7 @@ func TestQualitySummaryCancelWhileLocked(t *testing.T) {
 }
 
 func TestQualitySpeedRestoreConsistency(t *testing.T) {
-	good := qualitySpeed{At: 1234, DownBytes: qualityMinDownload, UpBytes: qualityLimit, Down: qualityFloat(5), Up: qualityFloat(4), OK: true}
+	good := qualitySpeed{At: 1234, DownBytes: 64 << 10, UpBytes: 4 << 20, Down: qualityFloat(5), Up: qualityFloat(4), OK: true}
 	for _, tc := range []struct {
 		name         string
 		change       func(*qualitySpeed)

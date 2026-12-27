@@ -67,7 +67,6 @@ routers() {
     python3 tests/router-pppoe.py --run --images .work/vm --daemon build/wrtflow
     python3 tests/router-reconcile.py --run --images .work/vm --daemon build/wrtflow
     python3 tests/router-quality.py --vm-dir .work/vm
-    python3 tests/router-quality.py --vm-dir .work/vm --speed
     python3 tests/router-lifecycle.py --arch x86_64 --ram 256
     python3 tests/router-lifecycle.py --arch x86_64 --ram 256 --upgrade --reboot \
         --previous "$previous/luci-app-wrtflow-1.1.0-r3.x86_64.apk"
@@ -89,6 +88,8 @@ minor() {
     if [ -n "${PATCH1_DIR:-}" ]; then minor_pair 2.0.1-r1 "$PATCH1_DIR"; fi
     if [ -n "${PATCH2_DIR:-}" ]; then minor_pair 2.0.1-r2 "$PATCH2_DIR"; fi
     if [ -n "${PATCH3_DIR:-}" ]; then minor_pair 2.0.1-r3 "$PATCH3_DIR"; fi
+    if [ -n "${V210_DIR:-}" ]; then minor_pair 2.1.0-r1 "$V210_DIR"; fi
+    if [ -n "${V203_DIR:-}" ]; then minor_pair 2.0.3-r1 "$V203_DIR"; fi
     if [ -n "${V202_DIR:-}" ]; then minor_pair 2.0.2-r1 "$V202_DIR"; fi
 }
 
@@ -117,7 +118,7 @@ case "${1:-host}" in
     bench) benchmarks ;;
     all)
         backend; browser; packages; routers
-        if [ -n "${R1_DIR:-}${R2_DIR:-}${PATCH1_DIR:-}${PATCH2_DIR:-}${PATCH3_DIR:-}${V202_DIR:-}" ]; then minor; fi
+        if [ -n "${R1_DIR:-}${R2_DIR:-}${PATCH1_DIR:-}${PATCH2_DIR:-}${PATCH3_DIR:-}${V202_DIR:-}${V203_DIR:-}${V210_DIR:-}" ]; then minor; fi
         if [ -n "${HA_PYTHON:-}" ]; then ha; fi
         benchmarks ;;
     *) echo "Usage: $0 [host|backend|browser|package|legacy|router|minor|ha|bench|all]" >&2; exit 2 ;;

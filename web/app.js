@@ -44,6 +44,8 @@ const s = {
   paused: false
 }
 let data = null,
+  shortcuts = null,
+  shortcutRequest,
   historyEvents = null,
   controller,
   timer,
@@ -76,6 +78,8 @@ function expireSession() {
   clearTimeout(toastTimer)
   controller?.abort()
   controller = null
+  shortcutRequest?.abort()
+  shortcuts = null
   Object.assign(s, {
     page: null,
     info: null,
@@ -480,7 +484,7 @@ function syncState() {
 
 function render() {
   const shown = displayData(s, data)
-  nav(s, shown)
+  nav(s, shown ?? displayData(s, shortcuts))
   syncState()
   if (!data || s.external) return
   s.events = s.privacy ? [] : (historyEvents ?? s.info?.events ?? [])
@@ -506,6 +510,42 @@ function schedule() {
   timer = setTimeout(() => load(false), period)
 }
 
+async function readDashboard(from, to, target, signal) {
+  const params = new URLSearchParams({ from, to, target })
+  const path = location.pathname.replace(/\/+$/, '') + '/data?' + params.toString()
+  const response = await fetch(path, { cache: 'no-store', credentials: 'same-origin', signal })
+  if ([401, 403].includes(response.status) || response.redirected) throw new Error('session')
+  if (!response.headers.get('content-type')?.includes('application/json')) throw new Error('network')
+  const next = await response.json()
+  if (next.error) throw new Error(next.error)
+  if (!response.ok || !Array.isArray(next.series) || !Array.isArray(next.rows) || next.target !== target)
+    throw new Error('network')
+  return next
+}
+
+// A direct feature URL has no dashboard yet. Share one read across feature
+// switches without changing the active range, chart, export or feature context.
+async function loadShortcuts() {
+  if (data || shortcuts || shortcutRequest) return
+  const request = (shortcutRequest = new AbortController())
+  const timeout = setTimeout(() => request.abort(), 9000)
+  try {
+    const snapshot = await readDashboard(-600, 0, 'wan', request.signal)
+    if (request.signal.aborted || data || !s.external) return
+    const rows = interfaces(snapshot)
+    if (!rows.length) return
+    const { router, wan, lan } = snapshot
+    shortcuts = { router, wan, lan, rows }
+    nav(s, displayData(s, shortcuts))
+  } catch (err) {
+    // A transient failure can retry on the next feature refresh.
+    if (!request.signal.aborted && err.message === 'session') expireSession()
+  } finally {
+    clearTimeout(timeout)
+    if (shortcutRequest === request) shortcutRequest = null
+  }
+}
+
 async function load(interactive = true, explicitRange = false, preempt = explicitRange) {
   if (failure === 'session') return
   clearTimeout(timer)
@@ -514,6 +554,7 @@ async function load(interactive = true, explicitRange = false, preempt = explici
   if (interactive) $('skeleton').hidden = false
   if (s.external) {
     failure = false
+    void loadShortcuts()
     const context = ctx()
     context.explicitRange = explicitRange
     if (s.view === 'analytics') {
@@ -537,6 +578,8 @@ async function load(interactive = true, explicitRange = false, preempt = explici
     }
     return
   }
+  shortcutRequest?.abort()
+  shortcutRequest = null
   const info =
     s.view === 'overview'
       ? readAPI('system.summary', { zone }, request.signal).catch((err) => {
@@ -547,34 +590,18 @@ async function load(interactive = true, explicitRange = false, preempt = explici
   const version = historyVersion
   const timeout = setTimeout(() => request.abort(), 9000)
   const [from, to] = (s.paused && s.bounds) || datesFor(s.range, currentTime(), s.custom)
-  const params = new URLSearchParams({ from, to, target: s.target })
-  const path = location.pathname.replace(/\/+$/, '') + '/data?' + params.toString()
   if (interactive) {
     container.setAttribute('aria-busy', 'true')
     document.querySelector('.export').disabled = true
     $('error').hidden = true
   }
   try {
-    const response = await fetch(path, {
-      cache: 'no-store',
-      credentials: 'same-origin',
-      signal: request.signal
-    })
-    if ([401, 403].includes(response.status) || response.redirected) throw new Error('session')
-    if (!response.headers.get('content-type')?.includes('application/json')) throw new Error('network')
     // Keep chart annotations out of traffic exports and feature contexts.
-    const { events, ...next } = await response.json()
-    if (next.error) throw new Error(next.error)
-    if (
-      !response.ok ||
-      !Array.isArray(next.series) ||
-      !Array.isArray(next.rows) ||
-      next.target !== s.target
-    )
-      throw new Error('network')
+    const { events, ...next } = await readDashboard(from, to, s.target, request.signal)
     if (request !== controller || version !== historyVersion) return
     historyEvents = Array.isArray(events) ? events.map(overviewEvent) : null
     data = next
+    shortcuts = null
     confirmedVersion = version
     s.historyDirty = false
     // Relative presets resolve against the last collected frame, not wall time.
@@ -680,7 +707,7 @@ function route() {
   s.sort = 'all'
   s.asc = false
   s.lines = { down: true, up: true }
-  nav(s, displayData(s, data))
+  nav(s, displayData(s, data ?? shortcuts))
   syncState()
   window.scrollTo({ top: 0, behavior: 'instant' })
   load()

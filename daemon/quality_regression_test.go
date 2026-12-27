@@ -68,28 +68,6 @@ func TestQualityConnectCancel(t *testing.T) {
 		c.Close()
 	}
 }
-func TestQualityUploadWait(t *testing.T) {
-	received := make(chan struct{})
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == "POST" {
-			io.Copy(io.Discard, r.Body)
-			close(received)
-			time.Sleep(300 * time.Millisecond)
-		} else {
-			<-received
-			time.Sleep(50 * time.Millisecond)
-		}
-	}))
-	defer srv.Close()
-	c := qualityConfig{}
-	c.Speed.Download.URL = srv.URL
-	c.Speed.Upload.URL = srv.URL
-	var s qualitySpeed
-	qualityTransfer(context.Background(), c, &s, true)
-	if s.Loaded != nil || s.Up == nil || *s.Up < 120 {
-		t.Error("post processing counted", s.Loaded, s.Up)
-	}
-}
 func TestQualityUnrelatedDNS(t *testing.T) {
 	conn, e := net.ListenPacket("udp", "127.0.0.1:0")
 	if e != nil {
@@ -187,30 +165,6 @@ func TestQualityAliases(t *testing.T) {
 	b[45] = 42
 	if qualityAnswers(b, pos, "example.test") {
 		t.Error("cyclic pointer")
-	}
-}
-func TestQualityEarlyResponse(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == "HEAD" {
-			return
-		}
-		conn, buf, err := w.(http.Hijacker).Hijack()
-		if err != nil {
-			t.Error(err)
-			return
-		}
-		defer conn.Close()
-		buf.WriteString("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-		buf.Flush()
-	}))
-	defer srv.Close()
-	c := qualityConfig{}
-	c.Speed.Upload.URL = srv.URL
-	c.Speed.Download.URL = srv.URL
-	var s qualitySpeed
-	qualityTransfer(context.Background(), c, &s, true)
-	if s.Up != nil || s.Loaded != nil {
-		t.Error("early response accepted")
 	}
 }
 func TestQualityDualStack(t *testing.T) {

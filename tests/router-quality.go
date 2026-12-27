@@ -13,7 +13,6 @@ import (
 	"net"
 	"net/http"
 	"net/http/cookiejar"
-	"net/http/httptest"
 	"net/url"
 	"os"
 	"os/exec"
@@ -25,24 +24,13 @@ import (
 
 type object = map[string]any
 
-const size = 4 << 20
 const httpAddr = "127.0.0.1:18600"
 const tcpAddr = "127.0.0.1:18601"
 const dnsAddr = "127.0.0.1:18602"
 const base = "http://" + httpAddr
 
 var disabled atomic.Bool
-var downloaded, uploaded atomic.Int64
-var heads, gets, posts, other atomic.Int64
 var targets = []string{"v4", "v6", "dns", "tcp", "web"}
-
-func requests() [4]int64 {
-	return [4]int64{heads.Load(), gets.Load(), posts.Load(), other.Load()}
-}
-
-func checkIdle() {
-	check(requests() == [4]int64{} && downloaded.Load() == 0 && uploaded.Load() == 0, "unexpected speed requests HEAD/GET/POST/other=%v payload=%d/%d", requests(), downloaded.Load(), uploaded.Load())
-}
 
 func check(ok bool, format string, args ...any) {
 	if !ok {
@@ -132,7 +120,7 @@ func (l *luci) verify(revision string) {
 }
 
 func (l *luci) speed(args object, expected string) {
-	raw, err := json.Marshal(object{"version": 1, "method": "quality.speed", "args": args})
+	raw, err := json.Marshal(object{"version": 1, "method": "quality.speedRun", "args": args})
 	must(err)
 	var reply struct {
 		Version int
@@ -187,49 +175,15 @@ func dns() net.PacketConn {
 }
 
 func handle(w http.ResponseWriter, r *http.Request) {
-	// Count every attempt before any early return, even a failed or empty request.
-	switch r.Method + " " + r.URL.Path {
-	case "HEAD /download":
-		heads.Add(1)
-	case "GET /download":
-		gets.Add(1)
-	case "POST /upload":
-		posts.Add(1)
-	case "GET /ping":
-	default:
-		other.Add(1)
-	}
 	if disabled.Load() {
 		w.WriteHeader(503)
 		return
 	}
-	switch r.Method + " " + r.URL.Path {
-	case "GET /ping":
-		io.WriteString(w, "ok")
-	case "HEAD /download":
-		w.WriteHeader(200)
-	case "GET /download":
-		w.Header().Set("Content-Length", fmt.Sprint(size))
-		chunk := make([]byte, 32768)
-		for i := 0; i < size/len(chunk); i++ {
-			time.Sleep(3 * time.Millisecond)
-			n, err := w.Write(chunk)
-			downloaded.Add(int64(n))
-			if err != nil {
-				return
-			}
-		}
-	case "POST /upload":
-		n, err := io.Copy(io.Discard, io.LimitReader(r.Body, size+1))
-		uploaded.Add(n)
-		if err != nil || n != size {
-			w.WriteHeader(400)
-			return
-		}
-		w.WriteHeader(204)
-	default:
+	if r.Method != "GET" || r.URL.Path != "/ping" {
 		w.WriteHeader(404)
+		return
 	}
+	io.WriteString(w, "ok")
 }
 
 type probe struct {
@@ -239,11 +193,6 @@ type probe struct {
 	RTT, Jitter, DNS, Connect, Response *float64
 	LossPct                             float64
 	IPv6                                bool
-}
-type speed struct {
-	OK                     bool
-	UpBytes, DownBytes     int64
-	Up, Down, Idle, Loaded *float64
 }
 type bin struct {
 	ID       string
@@ -261,7 +210,7 @@ type summary struct {
 	ProbeHistory []bin
 	ProbeEvents  []transition
 	Probes       []probe
-	Speeds       []speed
+	Speeds       []json.RawMessage
 	Running      bool
 	Issues       []string
 }
@@ -341,7 +290,6 @@ func round(n, losses int, state string) int64 {
 		value, ok := status.Signals[k]
 		check((n == 1 && !ok) || (n > 1 && ok && ((state == "down" && value == 1) || (state == "up" && value == 0))), "wrong %s at %d: %v", k, n, status.Signals)
 	}
-	checkIdle()
 	return s.Probes[0].At
 }
 
@@ -408,18 +356,6 @@ func events() []event {
 	return log.Events
 }
 
-func manual(l *luci, revision string) [4]int64 {
-	l.speed(object{"revision": revision}, "")
-	s := waitFor(35*time.Second, func(s summary) bool { return !s.Running && len(s.Speeds) > 0 })
-	v := s.Speeds[0]
-	check(len(s.Speeds) == 1 && v.OK && v.DownBytes == size && v.UpBytes == size && downloaded.Load() == size && uploaded.Load() == size && v.Up != nil && v.Down != nil && *v.Up > 0 && *v.Down > 0 && valid(v.Idle) && valid(v.Loaded), "invalid speed result %+v", v)
-	counts := requests()
-	check((counts[0] == 2 || counts[0] == 3) && counts[1] == 1 && counts[2] == 1 && counts[3] == 0, "unexpected manual requests %v", counts)
-	call("manage", "quality.speed", object{"revision": revision}, "speed_busy", nil)
-	check(requests() == counts, "cooldown generated traffic")
-	fmt.Printf("speed down=%s up=%s Mbps idle=%s loaded=%s ms payload=%d/%d B cooldown=ok\n", show(v.Down), show(v.Up), show(v.Idle), show(v.Loaded), v.DownBytes, v.UpBytes)
-	return counts
-}
 func main() {
 	if len(os.Args) == 2 && os.Args[1] == "--self-test" {
 		selfTest()
@@ -452,30 +388,33 @@ func main() {
 	defer l.client.CloseIdleConnections()
 	l.verify(revision)
 	l.speed(object{}, "config_changed")
-	l.speed(object{"revision": revision}, "speed_disabled")
+	l.speed(object{"revision": revision}, "speed_consent")
 	original := read()
 	check(original.Revision == revision, "initial summary revision")
 	check(len(original.Probes) == 0 && !original.Running && len(original.Speeds) == 0, "default traffic")
-	call("manage", "quality.speed", object{"revision": revision}, "speed_disabled", nil)
+	call("manage", "quality.speedRun", object{"revision": revision}, "speed_consent", nil)
 	ln := tcp()
 	defer func() { ln.Close() }()
 	resolver := dns()
 	defer resolver.Close()
-	speedEnabled := len(os.Args) == 2 && os.Args[1] == "--speed"
+	var cli struct{ State, Arch, Job string }
+	call("api", "quality.speedStatus", object{}, "", &cli)
+	check(cli.State == "missing" && cli.Arch == "aarch64" && cli.Job == "", "expected a missing CLI in the isolated guest, got %+v", cli)
+	call("manage", "quality.speedRun", object{"revision": revision, "accept": true}, "speed_unavailable", nil)
 	config := object{"enabled": true, "interval": 10, "timeout": 2, "fail": 2, "recover": 2, "targets": []object{
 		{"id": "v4", "kind": "icmp", "url": "127.0.0.1"},
 		{"id": "v6", "kind": "icmp", "url": "::1"},
 		{"id": "tcp", "kind": "tcp", "url": tcpAddr},
 		{"id": "dns", "kind": "dns", "url": dnsAddr, "domain": "probe.test"},
 		{"id": "web", "kind": "http", "url": base + "/ping"},
-	}, "speed": object{"enabled": speedEnabled, "minutes": 0, "download": object{"url": base + "/download"}, "upload": object{"url": base + "/upload"}}}
+	}}
 	var saved struct {
 		Revision string
 		Config   struct{ Targets []struct{ URL string } }
 	}
 	call("manage", "config.set", object{"module": "quality", "config": config, "revision": revision}, "", &saved)
 	check(saved.Revision != "" && saved.Revision != revision, "quality revision did not advance")
-	call("manage", "quality.speed", object{"revision": revision}, "config_changed", nil)
+	call("manage", "quality.speedRun", object{"revision": revision}, "config_changed", nil)
 	l.speed(object{"revision": revision}, "config_changed")
 	revision = saved.Revision
 	l.verify(revision)
@@ -513,17 +452,11 @@ func main() {
 	checkHistory(history, at)
 	fmt.Printf("history: 30 buckets at %v, outage=%d recovery=%d per target\n", at, at[3], at[5])
 	checkSpeedEvents(events(), false)
-	checkIdle()
-	fmt.Println("before manual: zero speed requests, bytes and terminal events")
-	var expected [4]int64
-	if speedEnabled {
-		expected = manual(l, revision)
-	}
 	call("manage", "config.set", object{"module": "quality", "config": object{}, "revision": revision}, "", nil)
 	final := read()
 	check(len(final.Probes) == 0 && !final.Running, "probes or speed retained after disable")
 	log := events()
-	completed := checkSpeedEvents(log, speedEnabled)
+	completed := checkSpeedEvents(log, false)
 	changes := map[string][]string{}
 	for _, e := range log {
 		if e.Kind == "quality.change" {
@@ -533,12 +466,8 @@ func main() {
 	for _, id := range []string{"v4", "v6", "dns", "tcp", "web"} {
 		check(strings.Join(changes[id], ",") == "up,down,up", "events %v", changes)
 	}
-	if !speedEnabled {
-		checkIdle()
-		check(len(final.Speeds) == 0, "unexpected speed result")
-	}
-	check(requests() == expected, "unexpected late requests %v", requests())
-	fmt.Printf("events=%v speed.complete=%d requests HEAD/GET/POST/other=%v\n", changes, completed, requests())
+	check(len(final.Speeds) == 0, "unexpected speed result")
+	fmt.Printf("events=%v speed.complete=%d CLI=%s\n", changes, completed, cli.State)
 	fmt.Println("J21 PASS")
 }
 
@@ -552,23 +481,6 @@ func selfTest() {
 		}()
 		fn()
 	}
-	for _, tc := range []struct {
-		method, path string
-		status       int
-	}{
-		{"HEAD", "/download", 200}, {"GET", "/download", 503}, {"POST", "/upload", 503}, {"PUT", "/upload", 503},
-	} {
-		disabled.Store(tc.status == 503)
-		w := httptest.NewRecorder()
-		handle(w, httptest.NewRequest(tc.method, tc.path, nil))
-		check(w.Code == tc.status && downloaded.Load() == 0 && uploaded.Load() == 0, "unexpected fixture result")
-		reject(fmt.Sprintf("%s %d", tc.method, tc.status), "unexpected speed requests", checkIdle)
-		for _, counter := range []*atomic.Int64{&heads, &gets, &posts, &other} {
-			counter.Store(0)
-		}
-	}
-	disabled.Store(false)
-	checkIdle()
 	ok := event{"speed.complete", "speed", "complete"}
 	failed := event{"speed.complete", "speed", "incomplete"}
 	checkSpeedEvents(nil, false)

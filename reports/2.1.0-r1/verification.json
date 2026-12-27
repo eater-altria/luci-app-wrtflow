@@ -1,0 +1,100 @@
+{
+  "version": "2.1.0-r1",
+  "date": "2026-12-27",
+  "packages": {
+    "luci-app-wrtflow-2.1.0-r1.aarch64_generic.apk": {
+      "bytes": 3486737,
+      "sha256": "7204d5447196d709cacee030b223cddb77f3f5851356feddc1f59830e3d21048"
+    },
+    "luci-app-wrtflow-2.1.0-r1.x86_64.apk": {
+      "bytes": 3840400,
+      "sha256": "f5bb75c45cfe5935bf24337ff8fbea709b6771ec8bfb434b5f700107aceaa401"
+    },
+    "luci-app-wrtflow_2.1.0-r1_aarch64_generic.ipk": {
+      "bytes": 3481442,
+      "sha256": "93e1f4a587c013e5a3acf5e1ee304e66dd96f49560ab29e26da1a36e3b9b913e"
+    },
+    "luci-app-wrtflow_2.1.0-r1_x86_64.ipk": {
+      "bytes": 3835553,
+      "sha256": "6d4609d9509255d55f1ac4c63a21200ad067899533170eb8ad3a720dac61fff4"
+    }
+  },
+  "buildsCompared": 2,
+  "daemon": {
+    "aarch64_generic": {
+      "bytes": 8388734,
+      "sha256": "b7f5159ab1c6b3fe94abe52cb8ee1d39296808a6f7837184c7f927041f808569"
+    },
+    "x86_64": {
+      "bytes": 9097342,
+      "sha256": "85ec5e706a40207dcba62310aacc76cbb60214150521a2929278cf9893264d8e"
+    }
+  },
+  "html": {
+    "bytes": 369361,
+    "sha256": "955a2d2759c560dfa900d490e4b5ffb17b9bb9f5ee2bb6cd0d6236324d2c9389"
+  },
+  "go": {
+    "racePassed": 641,
+    "subtestsPassed": 540,
+    "limitCasesDeferred": 6,
+    "limitSuitePassed": 12
+  },
+  "node": {
+    "unit": 24,
+    "features": 129,
+    "interactions": 50
+  },
+  "layouts": 304,
+  "layoutIssues": 0,
+  "contrast": {
+    "layouts": 304,
+    "incomplete": 12704,
+    "byRule": {
+      "color-contrast": {
+        "total": 12704,
+        "automatic": 12694,
+        "manual": 10,
+        "failures": 0
+      },
+      "label-content-name-mismatch": {
+        "total": 0,
+        "automatic": 0,
+        "manual": 0,
+        "failures": 0
+      }
+    },
+    "checks": 14770,
+    "manual": 10,
+    "failures": 0
+  },
+  "cli": {
+    "bundled": false,
+    "officialVersion": "1.3.0",
+    "officialInstallGuest": "aarch64_generic",
+    "liveInternetTest": false,
+    "guestFixturePassed": true
+  },
+  "firmware": "ImmortalWrt 25.12.2",
+  "guestRAMMiB": 256,
+  "lifecycle": [
+    "aarch64_generic",
+    "x86_64"
+  ],
+  "upgradesFrom": [
+    "1.1.0-r3",
+    "2.0.0-r1",
+    "2.0.3-r1"
+  ],
+  "scaleDevices": [
+    10,
+    80,
+    200,
+    500
+  ],
+  "browserBenchmark": {
+    "clientsMeasured": 240,
+    "failed": 0,
+    "timeouts": 0
+  }
+}

@@ -11,6 +11,7 @@ const metrics = {
   'quality.redials': '近 1 小时接口重连（估算）',
   'quality.pppoeRedials': '近 1 小时 PPPoE 重拨（已确认）',
   'quality.publicIPChanged': '公网 IP 变化（已确认）',
+  'speed.complete': '测速结果上报',
   'wan.ip': '接口 IP 变化',
   'quality.ipv6Down': 'IPv6 不可用',
   'quality.rtt': '延迟 · ms',
@@ -57,7 +58,15 @@ const select = (key, label, value, opts) =>
 const num = (k, l, v, min, max) => input(k, l, v, 'number', `required min="${min}" max="${max}"`)
 const toggle = (v) => select('enabled', '状态', String(!!v), { false: '关闭', true: '启用' })
 const units = { B: 1, KiB: 1024, MiB: 1024 ** 2, GiB: 1024 ** 3, TiB: 1024 ** 4 }
-const isEvent = (k) => ['device.new', 'wan.ip', 'quality.publicIPChanged'].includes(k)
+const eventHints = {
+  'device.new': '发现新设备立即触发。未在下方开启“隐藏 MAC 地址”时，通知会附带完整 MAC。',
+  'quality.publicIPChanged':
+    '需先开启公网 IP 探测，仅在确认公网 IP 变化时触发。通知不含探测目标和具体 IP。',
+  'wan.ip': '接口 IP 变化即触发（不代表公网出口 IP 变化）。通知只写接口名，不发具体 IP。',
+  'speed.complete':
+    '手动和定时测速成功或失败均触发，取消或跳过不触发。成功时上报可用的下载和上传速率、延迟、抖动及丢包率，不含 IP、节点、地址或结果链接。通知通过已启用的渠道发送，遵守静默和冷却设置。要逐次上报，请将冷却时间设为 0 秒。'
+}
+const isEvent = (k) => Object.hasOwn(eventHints, k)
 const isTraffic = (k) => ['bytes', 'rate'].includes(k)
 function condition(v = {}) {
   const size = v.threshold ?? 1
@@ -162,11 +171,7 @@ function adapt(node) {
     ? 100
     : 1e18 / (isTraffic(k) ? units[unit.value] : 1)
   node.querySelector('.al-hint').textContent = isEvent(k)
-    ? k === 'device.new'
-      ? '发现新设备立即触发。未在下方开启“隐藏 MAC 地址”时，通知会附带完整 MAC。'
-      : k === 'quality.publicIPChanged'
-        ? '需先开启公网 IP 探测，仅在确认公网 IP 变化时触发；通知不含探测目标和具体 IP。'
-        : '接口 IP 变化即触发（不代表公网出口 IP 变化）；通知只写接口名，不发具体 IP。'
+    ? eventHints[k]
     : {
         bytes: '每分钟检查一次，按已记录的流量累计。',
         deviation: '对比近 1 小时与前 1 小时流量，两段各需至少 90% 的有效采样。',
@@ -613,7 +618,8 @@ export async function mount(root, ctx) {
     if (data.channels.length > 6) return ctx.toast('最多配置 6 个通知渠道，请先清空不用的渠道')
     for (const [i, q] of data.rules.entries()) {
       let problem = ''
-      if (!q.name || new TextEncoder().encode(q.name).length > 96) problem = '请填写规则名称，且不超过 96 字节'
+      if (!q.name || new TextEncoder().encode(q.name).length > 96)
+        problem = '请填写规则名称，且不超过 96 字节'
       const mac = /^d:([a-f0-9]{2}:){5}[a-f0-9]{2}$/.test(q.target)
       if (
         !mac &&

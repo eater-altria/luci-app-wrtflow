@@ -47,7 +47,7 @@ try {
         config: async () => {
           const version = revision
           if (scenario === 'summary-first') await wait
-          return { version, interval: 60, targets: [], speed: { enabled: true } }
+          return { version, interval: 60, targets: [] }
         },
         read: async () => {
           if (scenario === 'config-first') await wait
@@ -73,10 +73,8 @@ try {
         refresh()
         await settle()
       }
-      const run = admin.firstElementChild,
-        reload = admin.lastElementChild
+      const reload = admin.lastElementChild
       const locked =
-        run.disabled &&
         form.querySelector('[type=submit]').disabled &&
         !reload.hidden &&
         admin.innerText.includes('其他会话') &&
@@ -84,16 +82,15 @@ try {
       revision = 'old'
       refresh()
       await settle()
-      const sticky = !reload.hidden && run.disabled && form.querySelector('[type=submit]').disabled
+      const sticky = !reload.hidden && form.querySelector('[type=submit]').disabled
       if (locked) {
-        run.click()
         form.dispatchEvent(new Event('submit', { cancelable: true }))
       }
       revision = 'new'
       reload.click()
       await settle()
       const restored =
-        !admin.firstElementChild.disabled &&
+        !admin.querySelector('[type=submit]').disabled &&
         admin.lastElementChild.hidden &&
         admin.querySelector('form').elements.interval.value === '60'
       return { locked, sticky, restored, writes }
@@ -124,7 +121,6 @@ try {
       config: async () => {
         reads++
         return {
-          speed: { enabled: true },
           targets: [
             { id: 'internalId', kind: 'dns', domain: 'office.internal.test', url: '********' },
             { id: 'b', kind: 'http', url: '********' }
@@ -244,7 +240,7 @@ try {
         const root = document.querySelector('main')
         let refresh,
           saveCount = 0
-        const config = { interval: 60, targets: [], speed: { enabled: false } }
+        const config = { interval: 60, targets: [] }
         const days = [100, null, 92].map((onlinePct, i) => ({
           date: '2026-01-0' + (1 + i),
           onlinePct,
@@ -353,7 +349,6 @@ try {
   const versioned = await page.evaluate(async () => {
     const root = document.querySelector('main')
     const revisions = new WeakMap(),
-      writes = [],
       saves = []
     let current = 'initial'
     const record = (v) => {
@@ -365,21 +360,15 @@ try {
       async () => ({
         writable: true,
         revision: (module, original) => (original ? revisions.get(original) : current),
-        config: async () =>
-          record({
-            interval: 60,
-            speed: { enabled: true, download: { url: '********' }, upload: { url: '********' } }
-          }),
+        config: async () => record({ interval: 60 }),
         read: async () => ({ days: [], issues: [], changes: [], probes: [], speeds: [] }),
         save: async (_, value, version) => {
           saves.push(version)
+          if (current === 'changed') throw Error('config_changed')
           current = 'saved'
           return record(value)
         },
-        write: async (method, args) => {
-          writes.push([method, args.revision])
-          throw Error('config_changed')
-        },
+
         toast() {}
       }),
       console.error
@@ -390,15 +379,14 @@ try {
     await new Promise((resolve) => setTimeout(resolve, 10))
     current = 'changed'
     root.querySelector('[name=interval]').value = '120'
-    const button = root.querySelector('.wq-admin>button')
+    const button = root.querySelector('[type=submit]')
     button.click()
     await new Promise((resolve) => setTimeout(resolve, 10))
     button.click()
     root.querySelector('form').requestSubmit()
     const result = {
-      writes,
       saves,
-      locked: button.disabled && root.querySelector('[type=submit]').disabled,
+      locked: button.disabled,
       draft: root.querySelector('[name=interval]').value,
       conflict: root.innerText.includes('其他会话'),
       reload: !root.querySelector('.wq-admin').lastElementChild.hidden
@@ -406,18 +394,15 @@ try {
     hostPage.dispose()
     current = ''
     await hostPage.update(quality.mount, { privacy: false, from: 1, to: 1000, zone: 'UTC' })
-    root.querySelector('.wq-admin>button').click()
     root.querySelector('form').requestSubmit()
     result.missingBlocked =
-      root.querySelector('.wq-admin>button').disabled &&
       root.querySelector('[type=submit]').disabled &&
       !root.querySelector('.wq-admin').lastElementChild.hidden
     hostPage.dispose()
     return result
   })
   assert.deepEqual(versioned, {
-    writes: [['quality.speed', 'saved']],
-    saves: ['initial'],
+    saves: ['initial', 'saved'],
     missingBlocked: true,
     locked: true,
     draft: '120',
@@ -427,7 +412,6 @@ try {
   await page.clock.install()
   await page.evaluate(async () => {
     const root = document.querySelector('main')
-    let running = false
     const item = { kind: 'dns', id: 'telemetry', path: 'direct' }
     window.runs = 0
     window.testHost = host.featureHost(
@@ -435,17 +419,11 @@ try {
       async () => ({
         writable: true,
         revision: () => 'fixture',
-        config: async () => ({
-          interval: 60,
-          speed: { enabled: true, download: { url: '********' }, upload: { url: '********' } }
-        }),
+        config: async () => ({ interval: 60 }),
         save: async () => {
           throw Error('config_changed')
         },
-        write: async () => {
-          running = true
-          setTimeout(() => (running = false), 500)
-        },
+
         read: async () => {
           runs++
           return {
@@ -453,7 +431,6 @@ try {
             probes: [],
             speeds: [],
             changes: [],
-            running,
             lastSpeed: 3000,
             issues: ['dns:telemetry', 'wan:telemetry'],
             probeOldest: 1000,
@@ -476,20 +453,19 @@ try {
     )
     window.context = { privacy: false, from: 1000, to: 1030, now: 3000, zone: 'UTC', toast() {} }
     await testHost.update(quality.mount, context)
-    root.querySelector('.wq-admin>button').click()
   })
   await page.clock.runFor(4000)
   assert.deepEqual(
     await page.evaluate(() => {
       const root = document.querySelector('main')
       const form = root.querySelector('form')
-      const enabled = !root.querySelector('.wq-admin>button').disabled
+      const enabled = !root.querySelector('[type=submit]').disabled
       form.elements.interval.value = '90'
       form.requestSubmit()
       return {
         runs,
         enabled,
-        lockedDuringSave: root.querySelector('.wq-admin>button').disabled,
+        lockedDuringSave: root.querySelector('[type=submit]').disabled,
         ended: root.innerText.includes('区间之外') && !root.innerText.includes('进行中'),
         evidence:
           root.innerText.includes('DNS 解析异常 · telemetry') && root.innerText.includes('WAN 接口状态'),
@@ -499,7 +475,7 @@ try {
       }
     }),
     {
-      runs: 3,
+      runs: 1,
       enabled: true,
       lockedDuringSave: true,
       ended: true,
@@ -521,7 +497,7 @@ try {
       root.querySelector('.wq-admin').lastElementChild.click()
       return info
     }),
-    { runs: 3, draft: '90', conflict: true }
+    { runs: 1, draft: '90', conflict: true }
   )
   await page.clock.runFor(10)
   assert.equal(await page.locator('input[name=interval]').inputValue(), '60')
@@ -529,33 +505,8 @@ try {
     await testHost.update(quality.mount, { ...context, privacy: true })
     if (document.querySelector('main').innerHTML.includes('telemetry')) throw Error('target leaked')
     await testHost.update(quality.mount, context)
-    document.querySelector('.wq-admin>button').click()
-  })
-  await page.clock.runFor(100)
-  const reads = await page.evaluate(() => {
     testHost.dispose()
-    return runs
   })
-  await page.clock.runFor(40000)
-  assert.equal(await page.evaluate(() => runs), reads)
-  await page.evaluate(async () => {
-    window.runs = 0
-    window.stuck = host.featureHost(
-      document.querySelector('main'),
-      async () => ({
-        writable: false,
-        read: async () => {
-          runs++
-          return { running: true, issues: [], days: [], probes: [], changes: [], speeds: [] }
-        }
-      }),
-      console.error
-    )
-    await stuck.update(quality.mount, context)
-  })
-  await page.clock.runFor(80000)
-  assert.equal(await page.evaluate(() => runs), 19)
-  await page.evaluate(() => stuck.dispose())
 } finally {
   await browser.close()
 }

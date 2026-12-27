@@ -187,7 +187,7 @@ func TestNullConfigDoesNotResetLivePolicy(t *testing.T) {
 	}{
 		{"storage", `{"days":7200,"limitMiB":256,"backupHours":24,"backupCount":8}`, []string{`{"days":null,"limitMiB":null,"backupHours":null,"backupCount":null}`, `{"backupDir":null}`, `{"backupMount":null}`}},
 		{"system", `{"profile":"lite","interval":12,"saveMinutes":60,"downMbps":200}`, []string{`{"profile":null,"interval":null}`, `{"saveMinutes":null}`, `{"downMbps":null}`}},
-		{"quality", `{"interval":30}`, []string{`{"speed":{"minutes":null}}`, `{"speed":null}`, `{"targets":[null]}`}},
+		{"quality", `{"interval":30}`, []string{`{"targets":[null]}`}},
 		{"integrations", `{"prometheus":true}`, []string{`{"mqtt":{"password":null}}`, `{"entities":[null]}`, `{"prometheus":null}`}},
 		{"alerts", `{"maskDevices":true}`, []string{`{"maskDevices":null}`, `{"rules":[null]}`}},
 	} {

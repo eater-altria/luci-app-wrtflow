@@ -23,7 +23,7 @@
 | J04 | J | B、主协调者 | B01 | tests/router-network*, contracts/router-network.md | 网络虚拟机 | 真实内核双栈流量及转发验证 | 四台隔离客机双栈、VLAN、回流与接口重建通过 | fa32299 | INTEGRATED |
 | J05 | RA | 主协调者 | A02,F01 | daemon/scale_test.go, tools/scale-benchmark.sh, contracts/scale.md | 基准 | 四种设备数、分位和并发 | contracts/scale.md 初测 | 2cb0fc1 | INTEGRATED |
 | J06 | J | 主协调者 | A02,J01 | tests/router-lifecycle.py | LuCI、procd、UCI、apk | 安装、身份、重启、外部挂载及旧档回滚 | 128 MB 虚拟机真实升级及降级通过 | 20afac5、5bfa2f4 | INTEGRATED |
-| J07 | E | 主协调者 | E01,J01 | tests/router-quality* | 主动探测与测速 | 隔离系统五种目标启停及双向限流 | 回环故障和 4 MiB 双向测速 | 065b95e | INTEGRATED |
+| J07 | E | 主协调者 | E01,J01 | tests/router-quality* | 主动探测 | 隔离系统五种目标启停 | 回环故障和恢复 | 065b95e | INTEGRATED |
 | J08 | D、G | 主协调者 | C01,D01,E01,G01 | 组合复现目录 | 设备、告警、质量、历史 | 主视图、详情、探测与告警一致 | 独立服务与 Chrome 复现 | 4e1e3bb | INTEGRATED |
 | J09 | RA | 主协调者 | A02 | 隔离复核目录 | rpcd、LuCI 传输 | 多档规模响应上限和超时 | 分块、半关闭和请求期限通过 | 8219a40、4535358、4296302、689622a | INTEGRATED |
 | J10 | RF | 主协调者 | F01,A03 | 隔离复核目录 | 容量和保留策略 | 检查长期可用性和安全降级 | 日档、回绕和损坏重试复验 | 16cc2f8、6559365 | INTEGRATED |
@@ -68,7 +68,7 @@
 | D06 | D | C | D05 | daemon/analytics*、web/features/analytics* | First | 日历、覆盖与缺测 | 28 项后端与 27 项前端复验 | fbbaaff | INTEGRATED |
 | D07 | D | C | D06,I07 | web/features/analytics* | explicitRange | 午夜回拨、暂停、迟到响应 | 与诊断共 35 项专项检查 | 513afe1 | INTEGRATED |
 | E04 | E | G | E03 | daemon/quality*、web/features/quality* | wan.down | 重拨与短时未知转换 | 五种探测和旧目标保护 | 52cfb98、53739d2 | INTEGRATED |
-| E05 | E | G | E04 | daemon/quality*、web/features/quality* | summary | 断线次数及测速草稿 | 质量告警、旧版编辑器和断网计数回归 | 1dc9b51 | INTEGRATED |
+| E05 | E | G | E04 | daemon/quality*、web/features/quality* | summary | 断线次数及编辑草稿 | 质量告警、旧版编辑器和断网计数回归 | 1dc9b51 | INTEGRATED |
 | F08 | F | RF | F07 | daemon/store*、storage*、runtime_migration.go | manifest | 混合日档与备份冲突检查 | 来源重合与旧凭证恢复验证 | e192b84 | INTEGRATED |
 | F09 | F | RF | F08 | daemon/store*、storage*、runtime_migration.go | 来源集合 | 过期清理、冷启动隔离 | 61 个专项测试与容量回归 | 57086c2 | INTEGRATED |
 | F10 | F | D | F09,A04 | daemon/store*、dashboard*、sampler.go、analytics.go | 物理发现证据 | 首次发现不随活跃时间漂移 | 513 台目录溢出与冷启动，压缩切片见 F12 | b957acf | INTEGRATED |
@@ -91,7 +91,7 @@
 | B07 | B | G | B06 | daemon/traffic* | UCI redirect | 字段名精确匹配，异常协议数组及重复项受限 | 294 组字段组合和异常数组复测 | 2f55843 | INTEGRATED |
 | C06 | C | J | C05 | daemon/device*、web/features/devices* | revision | 丢回执保留草稿、回拨立即失效 | 512 台设备双页编辑及查询回拨 | 04cb9b3 | INTEGRATED |
 | C07 | C | D | C06,F13 | daemon/device_presence.go、device_discovery_test.go | Entity.First | 历史信号提前首次发现，不延长活动 | 成员合并、拆分、重启和空闲覆盖 | da91f3d | INTEGRATED |
-| E06 | E | G | E05 | daemon/quality* | wan.down | 配置切换不产生虚假离线 | 三出口组合与同名断线、旧配置测速复验 | ab1f3f5 | INTEGRATED |
+| E06 | E | G | E05 | daemon/quality* | wan.down | 配置切换不产生虚假离线 | 三出口组合与同名断线 | ab1f3f5 | INTEGRATED |
 | F11 | F | RF | F09,F10 | daemon/store*、storage*、runtime_migration* | isolation | 隔离最后一份坏档、中断配额清理后可重启 | 连续重启、同路径替换及容量边界 | 831ce5d | INTEGRATED |
 | F12 | H | D | F10,C07 | daemon/history.go 查询、dashboard、analytics、device_history、alert_metrics | counterStart | 压缩帧不把流量分到发现前 | 第 4、95、366 天，物理切分后字节守恒 | 53d857b | INTEGRATED |
 | F13 | B | D | F10 | daemon/sampler.go、history.go 采样 | deviceRefs | 优先实测，满额时保留活动列 | 实体上限与引用索引，零计数列不淘汰 | 78df3e5 | INTEGRATED |
@@ -99,7 +99,7 @@
 | J18 | I | B | J16 | tools/browser-benchmark.mjs、tests/browser-benchmark.mjs | firstChartMs | 校验在线数和排行的真实呈现 | 排行榜与在线数反例，隐藏数字见 J22 | 8977394 | INTEGRATED |
 | J19 | E | RF | J07 | tests/router-quality* | 质量客机 | 按归档输入构造可复验镜像 | 无网卡 Linux 客机及旧版本拒绝 | 9956789 | INTEGRATED |
 | J20 | J | H | J17 | tests/router-network*、router-transport* | 真实安装包传输 | 校验逐设备归属、分母、上传与续读 | 14 个宿主测试、16 正常及 52 个变异 | 45a06b6 | INTEGRATED |
-| J21 | E | G | J19 | tests/router-quality* | 质量客机 | 端点请求计数、时序和事件完整 | 17 项反例，30 个历史桶、4 MiB 双向 | 130e202 | INTEGRATED |
+| J21 | E | G | J19 | tests/router-quality* | 质量客机 | 探测时序和事件完整 | 30 个历史桶 | 130e202 | INTEGRATED |
 | J22 | 主协调者 | RA | J18 | tools/browser-benchmark.mjs、tests/browser-benchmark.mjs | onlineVisible | 隐藏文字和零字号不能通过基准 | 7 个首屏可见性及异常用例 | 0de36c9、81160e4 | INTEGRATED |
 | J23 | I | 主协调者 | J02 | tests/platform-contrast.mjs、platform-browser.mjs | axe | 核对待复核节点与颜色 | 304 布局，14704 项补查及键盘复验 | 0215740、82e2baf | INTEGRATED |
 | J24 | 主协调者 | J | J20,J21,J22 | tools/verify.sh、package.json、reports | 宿主与客机 | 运行全量回归和基准，保留可追溯结果 | r3 守护程序 616 项、网页 199 项、304 组布局及双架构生命周期，详见 TEST_REPORT.md | 27ed7e0、4340395、348584e、e82fcc4、561be8f、eed72c0、b84629a、f0935fa、a717aeb、22171ce | INTEGRATED |

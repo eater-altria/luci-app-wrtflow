@@ -97,7 +97,7 @@ func validateAlerts(raw json.RawMessage) (any, error) {
 				}
 				q.slow = q.slow || v.Metric != "rate"
 				continue
-			case "device.new", "wan.ip", "quality.publicIPChanged":
+			case "device.new", "wan.ip", "quality.publicIPChanged", "speed.complete":
 				if q.Target != "wan" || len(q.Conditions) != 1 || q.Duration != 0 || q.Count != 1 || v.Threshold != 1 {
 					return nil, errInvalid
 				}
@@ -577,6 +577,10 @@ func (a *alertEngine) record(r *Runtime, q alertRule, key string, t int64, s *al
 }
 func (a *alertEngine) event(r *Runtime, e Event) {
 	switch e.Kind {
+	case "speed.complete":
+		if e.Key != "speed" || e.evidence == "" {
+			return
+		}
 	case "quality.publicIPChanged":
 		if !qualityID.MatchString(e.Key) {
 			return
@@ -619,7 +623,9 @@ func (a *alertEngine) event(r *Runtime, e Event) {
 		}
 		s := a.States[q.ID]
 		q.eventID = e.ID
-		if e.Kind == "wan.ip" && validNetwork.MatchString(e.Key) {
+		if e.Kind == "speed.complete" {
+			q.evidence = e.evidence
+		} else if e.Kind == "wan.ip" && validNetwork.MatchString(e.Key) {
 			q.evidence = "接口 " + e.Key
 		} else if e.Kind == "quality.publicIPChanged" {
 			// A probe ID is user-defined. Do not forward it or the measured address.

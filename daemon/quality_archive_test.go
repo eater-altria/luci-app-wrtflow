@@ -45,17 +45,6 @@ func TestQualityFutureBaseline(t *testing.T) {
 		t.Error(r.Events())
 	}
 }
-func TestQualityShortDownload(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.Write([]byte("x")) }))
-	defer srv.Close()
-	var c qualityConfig
-	c.Speed.Download.URL = srv.URL
-	s := qualitySpeed{}
-	qualityTransfer(context.Background(), c, &s, false)
-	if s.Down != nil || s.DownBytes != 1 {
-		t.Error(s)
-	}
-}
 func TestQualityArchive(t *testing.T) {
 	var healthy atomic.Bool
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -123,7 +112,7 @@ func TestQualityArchiveBudget(t *testing.T) {
 	}
 	v := qualityFloat(100000.1111111111)
 	for i := int64(0); i < 64; i++ {
-		h.Speeds = append(h.Speeds, qualitySpeed{base + i, qualityLimit, qualityLimit, v, v, v, v, true})
+		h.Speeds = append(h.Speeds, legacySample(base+i, v))
 	}
 	for i := int64(0); i < qualityPointLimit; i++ {
 		h.Points = append(h.Points, qualityPoint{qualitySeries{strings.Repeat("d", 24), "http", "direct", 0}, base + i, 8000000, "down", "down", 255, false, ""})

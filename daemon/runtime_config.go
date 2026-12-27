@@ -300,11 +300,23 @@ func openSettings(dir string, r *Runtime) *settings {
 				err = errInvalid
 			}
 		}
+		// Strip retired fields only from saved records. API writes still
+		// pass the strict validator and cannot reactivate old schedules.
+		migrated := false
+		if key == "quality" && err == nil {
+			var fields map[string]json.RawMessage
+			if json.Unmarshal(rec.Data, &fields) == nil && fields["speed"] != nil {
+				delete(fields, "speed")
+				rec.Data, err = json.Marshal(fields)
+				migrated = true
+			}
+		}
 		var value any
 		if err == nil {
 			value, err = m.Validate(rec.Data)
 		}
 		if err != nil {
+			migrated = false
 			r.Emit("system.config", key, "无法载入模块设置，已使用安全默认值", "warning")
 			value, err = m.Validate(json.RawMessage("{}"))
 			if err != nil {
@@ -314,6 +326,12 @@ func openSettings(dir string, r *Runtime) *settings {
 		canonical, err := json.Marshal(value)
 		if err != nil || len(canonical) > maxConfig {
 			continue
+		}
+		if migrated {
+			disk, encodeErr := json.Marshal(privateRecord{1, canonical})
+			if encodeErr != nil || c.write(filepath.Join(dir, key+".json"), disk) != nil {
+				r.Emit("system.storage", key, "已停用旧测速设置，清理配置文件失败，请检查存储空间和权限", "warning")
+			}
 		}
 		c.values[key] = canonical
 		c.revisions[key] = configNonce()
@@ -421,6 +439,14 @@ func (c *settings) handleContext(ctx context.Context, write bool, args json.RawM
 		value, err := m.Validate(clear)
 		if err != nil {
 			return nil, err
+		}
+		// Never let an unversioned probe editor introduce or erase consent
+		// for unattended traffic. Older probe-only clients still work.
+		if next, ok := value.(qualityConfig); ok && req.Revision == "" {
+			var old qualityConfig
+			if json.Unmarshal(current, &old) != nil || old.Schedule != nil || next.Schedule != nil {
+				return nil, errors.New("config_changed")
+			}
 		}
 		if m.CheckChange != nil {
 			if err = m.CheckChange(current, value); err != nil {

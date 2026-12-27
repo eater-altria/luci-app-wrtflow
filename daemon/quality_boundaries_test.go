@@ -92,13 +92,7 @@ func TestQualityExtraDNS(t *testing.T) {
 	}
 }
 func TestQualityConfigurationIsolation(t *testing.T) {
-	started := make(chan struct{}, 1)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == "HEAD" {
-			started <- struct{}{}
-			<-r.Context().Done()
-			return
-		}
 		w.WriteHeader(404)
 	}))
 	defer srv.Close()
@@ -107,9 +101,6 @@ func TestQualityConfigurationIsolation(t *testing.T) {
 	r := newRuntime(nil, nil)
 	m := newQuality()
 	c := qualityConfig{Enabled: true, Interval: 3600, Timeout: 2, Fail: 1, Recover: 1, Targets: []qualityTarget{{Kind: "http", ID: "a", URL: srv.URL}}}
-	c.Speed.Enabled = true
-	c.Speed.Download.URL = srv.URL
-	c.Speed.Upload.URL = srv.URL
 	m.Apply(r, c)
 	go m.Run(ctx, r)
 	wait := func(fn func() bool) {
@@ -123,39 +114,6 @@ func TestQualityConfigurationIsolation(t *testing.T) {
 		}
 	}
 	wait(func() bool { return r.Signals()["quality.lossPct"] == 100 })
-	c.Speed.Minutes = 0
-	c.Speed.Upload.URL += "/new"
-	m.Apply(r, c)
-	if r.Signals()["quality.lossPct"] != 100 {
-		t.Error("speed change cleared probes")
-	}
-	if _, e := m.Write(ctx, r, "speed", []byte("{}")); e != nil {
-		t.Fatal(e)
-	}
-	select {
-	case <-started:
-	case <-time.After(time.Second):
-		t.Fatal("HEAD")
-	}
-	raw, _ := json.Marshal(m.Snapshot())
-	restored := &qualityState{}
-	if restored.restore(raw) != nil || restored.lastSpeed == 0 {
-		t.Error("missing cooldown")
-	}
-	c.Speed.Enabled = false
-	m.Apply(r, c)
-	wait(func() bool {
-		d, _ := m.Read(ctx, r, "summary", []byte("{}"))
-		return !d.(map[string]any)["running"].(bool)
-	})
-	if len(m.Snapshot().(qualityHistory).Speeds) != 0 {
-		t.Error("cancelled result")
-	}
-	for _, e := range r.Events() {
-		if e.Kind == "speed.complete" {
-			t.Error("cancelled notification")
-		}
-	}
 	c.Targets = []qualityTarget{{ID: "b", Kind: "http", URL: srv.URL}}
 	m.Apply(r, c)
 	wait(func() bool { return r.Signals()["quality.lossPct"] == 100 })
@@ -209,7 +167,7 @@ func TestQualityProbeRollback(t *testing.T) {
 func TestQualitySpeedCooldown(t *testing.T) {
 	for _, raw := range []string{`{"speeds":[{"at":800}]}`, `{"lastSpeed":800}`} {
 		q := qualityState{}
-		if q.restore([]byte(raw)) != nil || q.startSpeed(context.Background(), newRuntime(nil, nil), 1099) {
+		if q.restore([]byte(raw)) != nil || q.cooldown(1099) != 1 {
 			t.Error("cooldown bypass")
 		}
 	}

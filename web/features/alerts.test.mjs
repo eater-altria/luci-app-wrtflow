@@ -350,10 +350,11 @@ test('rule editor exposes thresholds, enforces event constraints and preserves e
         assert.ok(summary.includes(part), summary)
       await row.locator('summary').click()
       const metric = row.locator('[name=metric]').first()
-      assert.equal(await metric.locator('option').count(), 18)
+      assert.equal(await metric.locator('option').count(), 19)
       assert.match(await metric.locator('[value="quality.redials"]').textContent(), /接口.*估算/)
       assert.match(await metric.locator('[value="quality.pppoeRedials"]').textContent(), /PPPoE.*确认/)
       assert.match(await metric.locator('[value="quality.publicIPChanged"]').textContent(), /公网.*确认/)
+      assert.equal(await metric.locator('[value="speed.complete"]').textContent(), '测速结果上报')
       assert.match(await metric.locator('[value="wan.ip"]').textContent(), /接口/)
       const controls = await row.evaluate((node) => {
         const select = node.querySelector('[name=metric]')
@@ -392,6 +393,7 @@ test('rule editor exposes thresholds, enforces event constraints and preserves e
       await row.locator('[name=unit]').selectOption('GiB')
       await row.locator('[name=threshold]').fill('1.5')
       await row.locator('[data-action=addCondition]').click()
+      assert.ok(await metric.locator('[value="speed.complete"]').isDisabled())
       assert.ok(await metric.locator('[value="wan.ip"]').isDisabled())
       assert.ok(await metric.locator('[value="quality.publicIPChanged"]').isDisabled())
       await row.locator('[data-action=removeCondition]').last().click()
@@ -459,6 +461,28 @@ test('rule editor exposes thresholds, enforces event constraints and preserves e
         [pulse.target, pulse.count, pulse.duration, pulse.conditions],
         ['wan', 1, 0, [{ metric: 'quality.publicIPChanged', threshold: 1 }]]
       )
+      await row.locator('summary').click()
+      await metric.selectOption('speed.complete')
+      assert.ok(await row.locator('[data-action=addCondition]').isDisabled())
+      for (const field of ['count', 'duration', 'target', 'any', 'threshold'])
+        assert.ok(await row.locator('[name=' + field + ']').isDisabled())
+      const hint = await row.locator('.al-hint').innerText()
+      for (const phrase of [
+        '手动和定时测速成功或失败',
+        '取消或跳过不触发',
+        '不含 IP、节点、地址或结果链接',
+        '冷却时间设为 0 秒'
+      ])
+        assert.ok(hint.includes(phrase), hint)
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 320)
+      await row.locator('[name=cooldown]').fill('0')
+      await page.locator('.al-save').click()
+      const speed = await page.evaluate(() => saved.rules[0])
+      assert.deepEqual(
+        [speed.target, speed.count, speed.duration, speed.any, speed.cooldown, speed.conditions],
+        ['wan', 1, 0, false, 0, [{ metric: 'speed.complete', threshold: 1 }]]
+      )
+      assert.match(await row.locator('summary').innerText(), /测速结果上报/)
       await row.locator('summary').click()
       await metric.selectOption('quality.pppoeRedials')
       await row.locator('[name=threshold]').fill('3')

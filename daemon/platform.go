@@ -90,6 +90,8 @@ type Event struct {
 	Key     string `json:"key"`
 	Message string `json:"message"`
 	Level   string `json:"level"`
+	// Ephemeral, sanitized evidence for the ordered alert dispatcher only.
+	evidence string
 }
 
 type Operation func(context.Context, *Runtime, string, json.RawMessage) (any, error)
@@ -284,17 +286,24 @@ func (r *Runtime) Events() []Event {
 }
 
 func (r *Runtime) Emit(kind, key, message, level string) {
-	if level != "critical" && level != "warning" {
-		level = "info"
+	r.emit(Event{Kind: kind, Key: key, Message: message, Level: level})
+}
+
+func (r *Runtime) emit(e Event) {
+	if e.Level != "critical" && e.Level != "warning" {
+		e.Level = "info"
 	}
+	e.Kind, e.Key, e.Message = cleanName(e.Kind), cleanName(e.Key), cleanName(e.Message)
 	r.mu.Lock()
 	r.seq++
-	e := Event{r.seq, r.now().Unix(), cleanName(kind), cleanName(key), cleanName(message), level}
+	e.ID, e.At = r.seq, r.now().Unix()
 	if len(r.events) >= 256 {
 		copy(r.events, r.events[1:])
 		r.events = r.events[:255]
 	}
-	r.events = append(r.events, e)
+	saved := e
+	saved.evidence = ""
+	r.events = append(r.events, saved)
 	close(r.changed)
 	r.changed = make(chan struct{})
 	// A fresh neighbour dump can report the entire network in one round.

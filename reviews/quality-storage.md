@@ -59,20 +59,17 @@
 | High | `daemon/sampler.go` · interfaces，`daemon/quality.go` · sample | 一次恢复先按载波、再按缓存在线时长下降计为两次重拨，误触发告警 | 载波消失后清零旧在线时长，恢复只计一次 | `42b1449`，`TestTrafficB03Redial` 复验一次重拨、零活动告警 |
 | High | `daemon/quality.go` · sample，`daemon/quality_probe.go` · analysis | 晚到一秒的样本抹掉刚测得的 100% 丢包，告警漏报 | 历史按采样时间记录，实时探测按运行时钟判断 | `51b289f`、`TestQualityProbeAlertOrder` |
 | High | `daemon/quality_probe.go` · analysis | 晚到 1195 秒的离线样本重新发布过期信号，恰好一小时前的重拨也触发告警 | 统一按当前时间核对 300 秒有效期与左开右闭的一小时窗口 | `c8511f6`、`TestQualityDelayedAlertExpiry` |
-| High | `daemon/api.go` · 191，`web/features/quality.js` · mount | 另一会话更改测速地址后，旧页面点击测速向新地址发送四次请求 | 页面提交读取时版本，网关在写入前拒绝旧版本，保留草稿 | `53739d2`、`TestRevisionBindsMaskedSavesAndConfirmations` |
 | Medium | `daemon/quality.go` · addRedial，`daemon/quality_probe.go` · analysis | 四出口共 200 次重拨只剩 172 次，当前 WAN 未知还会抹掉已确认计数 | 独立维护和持久化小时计数，未知期间按时间正常过期 | `TestQualityRedialSnapshot`、`TestQualityRedialAlertAcrossUnknown` |
 | Medium | `daemon/quality.go` · sample | VLAN 短暂消失后确认离线，既漏发转换事件，又可能有离线时长却无断网次数 | 同名接口保留 60 秒明确状态，仅用于转换，未知时段不补覆盖 | `52cfb98`、`1dc9b51`，1、5、15 秒单双出口共六组均只重拨一次 |
 | 未分级 | `daemon/quality.go` · sample | 移除唯一在线出口或整体替换出口时误记断网 | 用持续存在的出口核实真实断线，保留当前离线状态和时长 | `ab1f3f5`、`TestQualityOutletSelection` |
 | Medium | `daemon/quality.go` · sample、restore | 仅有首次地址记录时重启并回拨时钟，未来基线触发虚假变化 | 独立清理未来地址记录，重新建立基线 | `TestQualityFutureBaseline` |
-| Medium | `daemon/quality_speed.go` · qualityTransfer | 下载仅 1 B 仍计为成功并进入速率趋势 | 下载不足 64 KiB 保留实际载荷，速率留空并标记未完成 | `TestQualityShortDownload` |
-| Low | `daemon/quality.go` · restore | 异常快照上传仅 1 B 仍带成功速率 | 上传未达完整 4 MiB 时清除速率和成功标志 | `TestQualitySpeedRestoreConsistency` |
 | Medium | `web/features/quality.js` · mount | 自定义区间没有轮询，手动测速结束后按钮持续禁用 | 测速单独有界轮询，完成或页面销毁后停止 | `46f70df`，自定义区间浏览器回归 |
 | Medium | `web/features/quality.js` · mount | 摘要与编辑版本不一致时仍可操作，首次读取乱序也会留下旧表单 | 冲突后锁定保存及测速，保留草稿并提供重读入口 | `1dc9b51`，四种浏览器版本冲突场景 |
 | Medium | `daemon/quality_archive.go` · archiveRound、qualityArchive | 目标恢复后重查原故障区间，实时结果取代历史诊断 | 有界保留目标观测及故障恢复记录，独立查询历史 | `TestQualityArchive`、`TestQualityArchiveRetention` |
 | Medium | `daemon/quality_archive.go` · qualityArchive | 相邻桶各一个成功样本，改变查询起点后同一桶抖动从 100 毫秒变为空 | 仅在同一桶内配对，单样本不计算抖动 | `TestQualityJitterBucketBoundary` |
 | Medium | `daemon/quality.go` · read | 持锁时查询超过 10 毫秒期限，120 毫秒后仍排队 | 等待模块锁时响应上下文取消 | `TestQualitySummaryCancelWhileLocked` |
 | Low | `web/features/quality.js` · 诊断证据渲染 | 名为 telemetry 的 DNS 目标误显示为 WAN 接口 | 仅对完整 WAN 遥测证据特殊处理 | `46f70df`，同名目标页面回归 |
-| 未分级 | `tests/router-quality.py` · 构建入口，`tests/router-quality.go` · 测速检查 | 固定旧提交导致无版本库时构建失败，额外请求和错误历史归属可漏检 | 构建当前源码，验证版本拒绝、测速前零请求、事件和每桶归属 | `9956789`、`130e202`，17 个宿主负例和 30 个历史桶 |
+| 未分级 | `tests/router-quality.py` · 构建入口，`tests/router-quality.go` · 探测检查 | 固定旧提交导致无版本库时构建失败，错误历史归属可漏检 | 构建当前源码，验证事件和每桶归属 | `9956789`、`130e202`，30 个历史桶 |
 
 ## 设备计量与服务诊断
 
