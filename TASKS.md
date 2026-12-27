@@ -220,3 +220,6 @@
 | I28 | I | 主协调者、D | A25 | web/features/diagnostics* | reconciliation | 同期差异、缺测和旧页面兼容 | 浏览器、明暗 320px、连续刷新焦点和旧档回退 | 78e3e53、5762b89、30aabd4 | INTEGRATED |
 | J50 | J、D、主协调者 | B、J | A25 | tests/router-reconcile* | 三机隔离夹具 | 直连、本机、代理、卸载对照 | 10 项宿主测试、三机对照与自有表清理 | 00dbc97、efee342、21138a6、4d139ee、b8ed501、acc0479 | IN_REVIEW |
 | J51 | 主协调者 | J、RA | B18,B19,I28,J50 | package/VERSION、验证报告 | APK、ubus、LuCI | 独立审查、回归、备份、升级和真实同期比对 | 两种架构安装、重启、回退及私有备份校验通过 | b21210f、b8ed501、0b5d276 | IN_PROGRESS |
+| B20 | 主协调者 | B、RA | B18,B19 | daemon/traffic_boundary*.go、traffic_recon*.go | IP 层短帧长度 | 核对内外两层长度，保留原始值，拒绝矛盾计数 | 实机短帧和单元反例 | — | IN_PROGRESS |
+| J52 | J | 主协调者、B | J50,B20 | tests/router-reconcile* | PPPoE 客机 | 双重封装边界的 34 B 数据报在 54 B 入站记录下仍有 34 B 的有效计量 | — | — | IN_PROGRESS |
+| J53 | D、主协调者 | RA、J | B20,J52 | tests/router-minor*、tools/verify.sh、package/VERSION、验证报告 | r2 与 r3 回退 | 归档兼容、双架构回退、实机共同覆盖 | — | — | IN_PROGRESS |

@@ -111,3 +111,7 @@ LuCI 经 ubus 回退读取时，保留 request 输入和 response 字符串。�
 `traffic.diagnostics` 保留全部原字段和原符号。可选 `reconciliation` 仅在区间内有共同覆盖时提供。其 `seconds` 是下列各项均有效且原对账有效的共同秒数。`rawWAN`、`rawDevices`、`router`、`reference`、`clients`、`local` 均为非负 `{down,up}` 字节数，分别对应原 WAN、原终端、本机 WAN、PPPoE 会话 IP、终端 IP 和本机承接的终端 IP 段。`rawDifference` 和 `difference` 为有符号 `{down,up}`。每个方向分别计算，原差额等于 rawWAN − rawDevices − router，IP 差额等于 reference − clients + local − router。百分比按双向差额之和除以对应的双向 WAN 之和计算。分母为零时无百分比。`history` 是与顶层 history 对齐的 IP 差额桶，结构仍为 `{from,to,seconds,down,up}`，零覆盖表示缺测。旧客户端可忽略扩展，旧帧不回填。
 
 采集使用 `recon:wan`、`recon:clients`、`recon:local` 独立历史列，角色为 `diagnostic`。只在确认独占的普通以太网 PPPoE 会话、已知 LAN 封装和有效计数器基线时提供。客户端段可能包括透明代理、DNS 重定向和旧中继，不能推断具体程序。本机主动访问和代理上游都保留在 router 中。缺失、重置、拓扑冲突或未验证的封装不得用零或差额替代。不得以此修改 WAN 来源、原终端计量或账单历史。
+
+### 2.0.1-r3 兼容修订
+
+外部契约不变。小于 46 字节的 IP 数据报可能在封装之前或之后补齐长度。对于短帧，匹配会话后必须核对 PPPoE 声明长度和 IPv4 总长度或 IPv6 负载长度。只计 IP 首部给出的总字节数。长度矛盾、证据缺失或实际字节超过允许的两层填充上限时，保留原始列并省略该帧 IP 对账。禁止给既有缺口补写估算。
