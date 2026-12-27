@@ -214,3 +214,9 @@
 | K14 | G | RA | J45 | MIGRATION.md、KNOWN_LIMITATIONS.md | 降级与恢复 | 记录扩展兼容、迁移空间与旧版本掩码边界 | 双架构换包并核验状态投影 | d930a8d、5079884、a717aeb | INTEGRATED |
 | K15 | C | J | A22,B16 | ARCHITECTURE.md、DECISIONS.md | 状态与事件 | 确认数据摘要、事件恢复、汇总范围 | 静态核对计量、主档与版本封装 | 656f989、1606d48、5079884 | INTEGRATED |
 | K16 | 主协调者 | J、RA | K11,J47 | README*、CHANGELOG.md、INTEGRATION.md、ROADMAP.md | v2.0.0 | 公开下载名与已验证的 2.0.0-r3 软件包一致 | 从 45edbb0 独立复建四份包并进行字节比对 | ec79f65、193972a | INTEGRATED |
+| A25 | 主协调者 | RA | A24 | 七份治理文件 | traffic.diagnostics | 定义原始与 IP 共同覆盖、兼容与回退 | CONTRACTS.md | — | IMPLEMENTED |
+| B18 | B | 主协调者、RA | A25 | daemon/traffic_boundary*.go | pppoeBoundary | 只采集验证通过的独占 PPPoE IP 帧 | — | — | READY |
+| B19 | 主协调者 | RA、B | A25 | daemon/netdev.go、sampler.go、traffic_services.go、traffic_recon*.go、traffic.go | Meter、Frame、traffic.diagnostics | 本机承接、分层计量、共同区间与回退 | — | — | IN_PROGRESS |
+| I28 | I | 主协调者、D | A25 | web/features/diagnostics* | reconciliation | 同期差异、缺测和旧页面兼容 | — | — | READY |
+| J50 | J | 主协调者 | A25 | tests/router-reconcile* | 三机隔离夹具 | 直连、本机、代理、卸载对照 | — | — | READY |
+| J51 | 主协调者 | J、RA | B18,B19,I28,J50 | package/VERSION、验证报告 | APK、ubus、LuCI | 独立审查、回归、备份、升级和真实同期比对 | — | — | BACKLOG |

@@ -105,3 +105,9 @@ LuCI 经 ubus 回退读取时，保留 request 输入和 response 字符串。�
 - 旧版不认识 `pppoeCarriers`。回退前清空并保存，或恢复与原包配套的配置。保留原生接口列、独立路由器流量及负差异。透明代理、路由器反代和旧中继可能观察到同一业务的不同连接，不能把终端和本机相加作为外网总量。旧中继规则只匹配解析到的 LAN 接口，规则存在不代表已经测到了流量。
 - 若历史实体把任一层标为 LAN，方向和 WAN 定义不同，诊断提示 `pppoe_direction`，对应对照行共同覆盖为 0，保留两层各自的接口历史。现有格式没有逐帧保存角色，跨拓扑变更不能假定方向恒定。显式绑定的接口重建当轮可保留映射，实际来源为 `unavailable`。默认计量时当轮仍可能返回 `logical`。相互矛盾的真实下层和缓存映射未解除前持续拒绝承载计量。
 - `traffic.pppoeCarriers`、`counterLimits`、`localCIDRs` 的直接键是接口或网络标识符，允许与凭据键同名。仅这一层按标识符处理，值仍需通过各自的领域校验。其他模块和嵌套字段沿用凭据掩码。旧中继的网关与接口按最长直连前缀匹配，等长时保留配置顺序，禁止因排除规则改用较宽网段。
+
+## 2.0.1-r2 · IP 层共同覆盖
+
+`traffic.diagnostics` 保留全部原字段和原符号。可选 `reconciliation` 仅在区间内有共同覆盖时提供。其 `seconds` 是下列各项均有效且原对账有效的共同秒数。`rawWAN`、`rawDevices`、`router`、`reference`、`clients`、`local` 均为非负 `{down,up}` 字节数，分别对应原 WAN、原终端、本机 WAN、PPPoE 会话 IP、终端 IP 和本机承接的终端 IP 段。`rawDifference` 和 `difference` 为有符号 `{down,up}`。每个方向分别计算，原差额等于 rawWAN − rawDevices − router，IP 差额等于 reference − clients + local − router。百分比按双向差额之和除以对应的双向 WAN 之和计算。分母为零时无百分比。`history` 是与顶层 history 对齐的 IP 差额桶，结构仍为 `{from,to,seconds,down,up}`，零覆盖表示缺测。旧客户端可忽略扩展，旧帧不回填。
+
+采集使用 `recon:wan`、`recon:clients`、`recon:local` 独立历史列，角色为 `diagnostic`。只在确认独占的普通以太网 PPPoE 会话、已知 LAN 封装和有效计数器基线时提供。客户端段可能包括透明代理、DNS 重定向和旧中继，不能推断具体程序。本机主动访问和代理上游都保留在 router 中。缺失、重置、拓扑冲突或未验证的封装不得用零或差额替代。不得以此修改 WAN 来源、原终端计量或账单历史。
