@@ -228,3 +228,4 @@
 | J55 | D、主协调者 | I、主协调者 | J53,B21 | package/VERSION、tests/router-minor*、tools/verify.sh、验证报告 | 2.0.1-r4 双架构 | 旧档保存、重启、回退、真机有效覆盖与差额 | 双架构升级与回退、六组历史往返、真机 900 秒共同覆盖、895 秒落盘复读和跨版本核对通过 | cf7ef0e、97e04f1、c186bcb、ba5eca2 | INTEGRATED |
 | J56 | 主协调者 | I | J55 | package/VERSION、package*.json、发布文档、reports/2.0.2-r1 | v2.0.2 发布包 | 双架构复建、原版本升级和回退、源码及摘要校验 | 四包重复构建一致、运行文件与 r4 相同，双架构 2.0.1-r1 升降级及宿主回归通过 | 82dfb1b、d9f99a8 | INTEGRATED |
 | I29 | 主协调者 | I | I01,J56 | web/chart.js、tests/chart-gestures.mjs、图表文档 | 主图与分析图的事件标记 | 密集事件不遮挡曲线，逐段详情准确，缩放与隐私有效 | 图表专项 10 项、独立复核、8 档宽度明暗主题回放，曲线路径与总量一致 | dc872c7、f6b4d53、d8e7b88、f746c26 | INTEGRATED |
+| J57 | 主协调者 | I | I29,J56 | 版本文件、下载和升级文档、tests/router-minor*、tools/verify.sh、reports/2.0.3-r1 | v2.0.3 双架构安装包 | 可复现构建、v2.0.2 升级与回退、前端与实测版本一致 | 两次构建、24 项升级检查、两种架构隔离客机、74 项前端测试 | 064dd45、1abecc4 | INTEGRATED |

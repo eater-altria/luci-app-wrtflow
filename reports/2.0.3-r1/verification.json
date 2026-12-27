@@ -1,0 +1,53 @@
+{
+  "snapshot": "064dd45282a068ed2466ff8c88a93fb88400307e",
+  "version": "2.0.3-r1",
+  "packages": {
+    "luci-app-wrtflow-2.0.3-r1.aarch64_generic.apk": {
+      "bytes": 3438203,
+      "sha256": "e4d4adcc929f263e252d7631bb9d073bdfa9aa29b5dd9eb4867754bb3d66e8fa"
+    },
+    "luci-app-wrtflow-2.0.3-r1.x86_64.apk": {
+      "bytes": 3784629,
+      "sha256": "280d56b76bfb3e7f647347d71870f276729b53efd1879a87ca62230dbfb67680"
+    },
+    "luci-app-wrtflow_2.0.3-r1_aarch64_generic.ipk": {
+      "bytes": 3432335,
+      "sha256": "7629ac7d90d819ac62887c9f27e1f775cfe7a5f3ec343935b2b09076d91c886d"
+    },
+    "luci-app-wrtflow_2.0.3-r1_x86_64.ipk": {
+      "bytes": 3779901,
+      "sha256": "d4fb1ad954f4430048f3d70d26c5a29505484070c51b27838a06aa22c4e2375e"
+    }
+  },
+  "daemon": {
+    "aarch64_generic": {
+      "bytes": 8257662,
+      "sha256": "78a86b65077e63fda310118f9186722d92aa2a699fefd12224764398f7981a7c"
+    },
+    "x86_64": {
+      "bytes": 8978558,
+      "sha256": "91bdd78bd882b20267a674a87995fc02e68b8920ef3293516b7596f03e336cdb"
+    }
+  },
+  "html": {
+    "bytes": 358744,
+    "sha256": "aa22aa3617b83dd00bcbda52633bae4e87cb992b88816ded709bd44ab45fbe7c"
+  },
+  "upgradeChecks": 24,
+  "node": {
+    "unit": 24,
+    "interactions": 50
+  },
+  "apkUpgrade": {
+    "firmware": "ImmortalWrt 25.12.2",
+    "ramMiB": 256,
+    "from": "2.0.2-r1",
+    "to": "2.0.3-r1",
+    "daemonRestart": true,
+    "rollback": "2.0.2-r1",
+    "architectures": [
+      "aarch64_generic",
+      "x86_64"
+    ]
+  }
+}
