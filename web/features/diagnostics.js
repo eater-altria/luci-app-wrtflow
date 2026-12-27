@@ -658,7 +658,7 @@ function report(
  ${differences(difference, commonWAN, ctx)}
  ${summary ? '' : '<small>没有可用的同期 IP 层读数。旧记录不补算。</small>'}
  <details data-explain><summary data-keep="explain">为什么会有差异？</summary><p>部分内核统计出口流量时，每个数据包会多算 14 字节的以太网帧头；隧道封装、代理转发等也会带来偏差，所以这个差值不能直接当作未归属流量。</p></details></section>
- <section><h3 data-trend-title tabindex="-1"></h3><div data-trend></div></section>`
+ <section><h3 data-trend-title data-keep="history-title" tabindex="-1"></h3><div data-trend></div></section>`
 }
 export async function mount(root, ctx) {
   root.innerHTML =

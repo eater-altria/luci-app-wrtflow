@@ -196,6 +196,23 @@ test('traffic trend, gaps, paging, services and accessible mobile layout', async
     }, original)
     assert.equal(await mode.inputValue(), 'raw')
     assert.equal(await historyTitle.innerText(), '差额历史 · 原始口径')
+    await mode.press('i')
+    assert.equal(await mode.inputValue(), 'ip')
+    await page.evaluate(async () => {
+      delete payload.reconciliation
+      await reloadTraffic()
+    })
+    assert.equal(await mode.count(), 0)
+    assert.ok(await historyTitle.evaluate((e) => e === document.activeElement))
+    await page.evaluate(() => reloadTraffic())
+    assert.equal(await page.evaluate(() => document.activeElement.tagName), 'H3')
+    assert.ok(await historyTitle.evaluate((e) => e === document.activeElement))
+    await page.keyboard.press('Tab')
+    assert.ok(await chart.evaluate((e) => e === document.activeElement))
+    await page.evaluate(async (snapshot) => {
+      window.payload = snapshot
+      await reloadTraffic()
+    }, original)
     await comparison.locator('summary').click()
     assert.match(await comparison.innerText(), /176 B/)
     assert.doesNotMatch(await comparison.innerText(), /Nikki/)
