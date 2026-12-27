@@ -19,6 +19,7 @@ backend() {
     python3 tests/router-minor-checks.py
     python3 tests/router-network-checks.py
     python3 tests/router-pppoe-checks.py
+    python3 tests/router-reconcile-checks.py
     sh -n tests/router-pppoe.sh
     python3 tests/router-transport-checks.py
     python3 tests/router-transport-fixed.py
@@ -64,6 +65,7 @@ routers() {
     python3 tests/router-network.py --images .work/vm --daemon build/wrtflow --software-offload
     python3 tests/router-network.py --images .work/vm --daemon build/wrtflow --exclude-guest
     python3 tests/router-pppoe.py --run --images .work/vm --daemon build/wrtflow
+    python3 tests/router-reconcile.py --run --images .work/vm --daemon build/wrtflow
     python3 tests/router-quality.py --vm-dir .work/vm
     python3 tests/router-quality.py --vm-dir .work/vm --speed
     python3 tests/router-lifecycle.py --arch x86_64 --ram 256
@@ -84,6 +86,7 @@ minor() {
     revision="$(cat package/VERSION)"
     minor_pair 2.0.0-r1 "${R1_DIR:-dist}"
     if [ -n "${R2_DIR:-}" ]; then minor_pair 2.0.0-r2 "$R2_DIR"; fi
+    if [ -n "${PATCH1_DIR:-}" ]; then minor_pair 2.0.1-r1 "$PATCH1_DIR"; fi
 }
 
 ha() {

@@ -14,7 +14,7 @@ from unittest.mock import Mock, patch
 
 minor = runpy.run_path(str(Path(__file__).with_name('router-minor.py')))
 CURRENT = (Path(__file__).resolve().parents[1] / 'package/VERSION').read_text().strip()
-PREVIOUS = [v for v in ('2.0.0-r1', '2.0.0-r2') if v != CURRENT]
+PREVIOUS = [v for v in ('2.0.0-r1', '2.0.0-r2', '2.0.1-r1') if v != CURRENT]
 
 
 def snapshots(fault, since=22):
@@ -177,7 +177,7 @@ class Minor(unittest.TestCase):
                         addr['since'] = 22
                 if len(windows) == 3 and fault != 'old address':
                     addr['at'] = 42
-                    if previous == '2.0.0-r2' and fault != 'rollback since':
+                    if previous in ('2.0.0-r2', '2.0.1-r1') and fault != 'rollback since':
                         addr['since'] = 22 if fault == 'reset on rollback' else repeated_since
                     if fault == 'owner':
                         addr['key'] = 'd:02:34:00:00:00:02'
@@ -199,7 +199,7 @@ class Minor(unittest.TestCase):
             if method == 'traffic.diagnostics':
                 wan = dict(seconds=10, down=2+len(windows), up=0)
                 data = dict(difference=dict(seconds=10), meters={'wan': wan})
-                if len(windows) == 1 or previous == '2.0.0-r2':
+                if len(windows) == 1 or previous in ('2.0.0-r2', '2.0.1-r1'):
                     data['commonWAN'] = wan
                 if (fault, len(windows)) in [('initial common', 0), ('rollback common', 2)]:
                     del data['commonWAN']
