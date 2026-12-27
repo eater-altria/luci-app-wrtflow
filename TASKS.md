@@ -227,3 +227,4 @@
 | J54 | J | 主协调者、B | B21,J52 | tests/router-reconcile*.py | 出站填充回放 | 观察真实内核的 40 B IP、48 B PPPoE 声明、68 B 发送包，原反例不变 | 隔离内核发送 68 B、接收 54 B、参考 IP 40 B。5 项历史反例和 20 项计数器变异均被拒绝 | 02d984a、97e04f1、e7cee19 | INTEGRATED |
 | J55 | D、主协调者 | I、主协调者 | J53,B21 | package/VERSION、tests/router-minor*、tools/verify.sh、验证报告 | 2.0.1-r4 双架构 | 旧档保存、重启、回退、真机有效覆盖与差额 | 双架构升级与回退、六组历史往返、真机 900 秒共同覆盖、895 秒落盘复读和跨版本核对通过 | cf7ef0e、97e04f1、c186bcb、ba5eca2 | INTEGRATED |
 | J56 | 主协调者 | I | J55 | package/VERSION、package*.json、发布文档、reports/2.0.2-r1 | v2.0.2 发布包 | 双架构复建、原版本升级和回退、源码及摘要校验 | 四包重复构建一致、运行文件与 r4 相同，双架构 2.0.1-r1 升降级及宿主回归通过 | 82dfb1b、d9f99a8 | INTEGRATED |
+| I29 | 主协调者 | I | I01,J56 | web/chart.js、tests/chart-gestures.mjs、图表文档 | 主图与分析图的事件标记 | 密集事件不遮挡曲线，逐段详情准确，缩放与隐私有效 | 升级前本地脱敏副本已复现 256 条贯穿曲线的标记 | — | IN_PROGRESS |

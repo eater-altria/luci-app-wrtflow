@@ -59,6 +59,20 @@ test('offline chart gestures', async (t) => {
         { series, covered: 95, first: start, from: start, to: start + 100, step: 5 },
         { metric: 'speed', lines: { down: true, up }, events, privacy }
       )
+    window.denseEvents = (events, privacy = false) => {
+      const points = Array.from({ length: 115 }, (_, i) => [
+        i * 600,
+        (i + 1) * 600,
+        i * 70,
+        i * 50,
+        i === 113 ? 0 : 600
+      ])
+      draw(
+        { series: points, covered: 114 * 600, first: 1, from: 0, to: 115 * 600, step: 600 },
+        { metric: 'speed', lines: { down: true, up: true }, events, privacy }
+      )
+      render({ lines: [{ key: 'wan', name: 'WAN', points }], events, privacy })
+    }
     main(false)
     const host = document.querySelector('#feature')
     host.hidden = false
@@ -250,6 +264,94 @@ test('offline chart gestures', async (t) => {
     assert.equal(await multi.locator('.mc-peak').count(), 0)
     await p.evaluate(() => cleanup())
     assert.equal(await multi.count(), 0)
+  })
+  await t.test('dense events stay below both plots and keep exact interval counts', async () => {
+    const online = (at) => ({ kind: 'device.online', message: '设备上线', at })
+    const events = [
+      ...Array.from({ length: 250 }, (_, i) => online(114 * 600 + i)),
+      { at: 113 * 600, kind: 'wan.down', message: '外网已断开' },
+      { at: 114 * 600, kind: 'system.reboot', message: '重启 <&>' },
+      online(114 * 600 - 1),
+      { at: 114 * 600 + 599, kind: 'device.offline', message: '设备离线' },
+      online(115 * 600),
+      online(-1)
+    ]
+    const paths = () =>
+      p
+        .locator(
+          '#plot-area .curve, #plot-area circle[stroke-width], #plot-area rect[stroke-width], .mc-area g[data-index] path, .mc-gap'
+        )
+        .evaluateAll((nodes) => nodes.map((node) => node.outerHTML))
+    await p.evaluate(() => denseEvents([]))
+    const reference = await paths()
+    assert.ok(reference.length >= 7)
+    await p.evaluate((events) => denseEvents(events), events)
+    assert.deepEqual(await paths(), reference)
+    for (const area of [main, multi]) {
+      const marks = area.locator('.event-marker')
+      const geometry = await marks.evaluateAll((nodes) =>
+        nodes.map((m) => m.getBBox()).map(({ y, height }) => ({ y, height }))
+      )
+      const baseline = await area.evaluate((el) => el.querySelector('.grid.base')?.getBBox().y ?? 190)
+      assert.ok(
+        geometry.length && geometry.every(({ y, height }) => y > baseline && height <= 8),
+        'event annotations must not cover the data area'
+      )
+      assert.ok(geometry.length <= 5)
+      await area.press('End')
+      const text = await area.getAttribute('aria-valuetext')
+      assert.match(text, /设备上线 250 次/)
+      assert.match(text, /重启 <&>/)
+      assert.match(text, /设备离线/)
+      assert.doesNotMatch(text, /外网已断开/)
+      assert.equal(text.match(/设备上线/g).length, 1)
+      if (area === main) {
+        assert.match(await p.innerText('#tooltip'), /设备上线 250 次/)
+        assert.ok(await p.locator('#tooltip p').evaluate((e) => e.scrollHeight <= e.clientHeight))
+      }
+      await area.press('ArrowLeft')
+      const missing = await area.getAttribute('aria-valuetext')
+      assert.match(missing, /外网已断开/)
+      assert.match(missing, /设备上线/)
+      assert.match(missing, /无采样|暂无记录/)
+      assert.doesNotMatch(missing, /250 次|重启|设备离线/)
+      await area.press('ArrowLeft')
+      assert.doesNotMatch(await area.getAttribute('aria-valuetext'), /设备上线|外网已断开/)
+    }
+    assert.doesNotMatch(await p.evaluate(() => charts.exportPlot()), /设备上线|重启|event-marker/)
+    await p.evaluate((events) => denseEvents(events, true), events)
+    for (const area of [main, multi]) {
+      assert.equal(await area.locator('.event-marker').count(), 0)
+      await area.press('End')
+      assert.doesNotMatch(await area.getAttribute('aria-valuetext'), /设备上线|重启|设备离线/)
+    }
+    assert.deepEqual(await paths(), reference)
+  })
+  await t.test('repeated activity across narrow intervals repacks on zoom and resize', async () => {
+    const events = Array.from({ length: 256 }, (_, i) => ({
+      at: (83 + (i % 32)) * 600 + i,
+      kind: 'device.online',
+      message: '设备上线'
+    }))
+    await p.evaluate((events) => denseEvents(events), events)
+    for (const area of [main, multi]) {
+      const marks = area.locator('.event-marker')
+      const xs = await marks.evaluateAll((nodes) => nodes.map((m) => m.getBoundingClientRect().x))
+      assert.ok(xs.length > 1 && xs.length < 32)
+      assert.ok(xs.every((x, i) => i === 0 || x - xs[i - 1] >= 5))
+      await area.press('End')
+      assert.match(await area.getAttribute('aria-valuetext'), /设备上线 8 次/)
+      await area.press('+')
+      assert.ok((await marks.count()) > xs.length)
+      await area.press('0')
+      assert.equal(await marks.count(), xs.length)
+    }
+    await p.setViewportSize({ width: 1920, height: 900 })
+    await p.waitForFunction(() => document.querySelectorAll('.mc-area .event-marker').length === 32)
+    for (const area of [main, multi]) {
+      await area.press('End')
+      assert.match(await area.getAttribute('aria-valuetext'), /设备上线 8 次/)
+    }
   })
   assert.deepEqual(errors, [])
 })
