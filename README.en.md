@@ -6,6 +6,8 @@ WRTFlow runs on OpenWrt and ImmortalWrt routers to continuously track home netwo
 
 ![Dashboard rendered by the local test service with 80 simulated devices](docs/overview.png)
 
+Source build `2.0.1-r2` adds a [same-window comparison](API.md#同期外网差异) for supported PPPoE links. Diagnostics shows the original counters alongside the IP-layer result and reports how much client traffic the router handled locally. The release links below still point to `2.0.1-r1`.
+
 ## Installation and upgrades
 
 [WRTFlow v2.0.1](https://github.com/eater-altria/luci-app-wrtflow/releases/tag/v2.0.1) ships as package revision `2.0.1-r1`. Match the exact architecture reported by `cat /etc/apk/arch` (apk) or `opkg print-architecture` (opkg). Because the packages are unsigned, verify your download against [SHA256SUMS](https://github.com/eater-altria/luci-app-wrtflow/releases/download/v2.0.1/SHA256SUMS) before installing.

@@ -6,6 +6,8 @@ WRTFlow 运行在 OpenWrt 和 ImmortalWrt 路由器上，用来持续记录家�
 
 ![WRTFlow 总览（由本地预览服务用 80 台模拟设备生成，曲线空白处表示没有采样）](docs/overview.png)
 
+从源码构建的 `2.0.1-r2` 增加了[同期外网差异](USER_GUIDE.md#比较同期外网差异)。使用 PPPoE 和透明代理时，可以对照原始统计和 IP 层计量，判断重复计量影响了多少流量。下方下载链接仍指向已发布的 `2.0.1-r1`。
+
 ## 下载与安装
 
 [WRTFlow v2.0.1](https://github.com/eater-altria/luci-app-wrtflow/releases/tag/v2.0.1) 当前软件包版本为 `2.0.1-r1`。由于安装包未签名，安装前请先对照 [SHA256SUMS](https://github.com/eater-altria/luci-app-wrtflow/releases/download/v2.0.1/SHA256SUMS) 核对校验值。

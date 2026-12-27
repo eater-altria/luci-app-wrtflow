@@ -241,9 +241,26 @@ stream.addEventListener('reset', async () => {
 [流量计量](contracts/traffic.md) 的两个接口都要求传入正整数绝对时间 `{from,to}`，跨度不超过 93 天且 `to` 不晚于当前时间加一天：
 
 - `traffic.services` 返回 `{services}`，每项包含 `key,name,ip,proto,port,external,down,up,seconds,hairpinDown,hairpinUp,hairpinSeconds`，分别根据 `seconds` 和 `hairpinSeconds` 判断 WAN 入站与 LAN 回流的覆盖情况。
-- `traffic.diagnostics` 返回 `{defaultLAN,telemetry,hardwareOffload,meters,history,difference,commonWAN,issues,pppoe?}`。其中 `telemetry` 含 `wans,lans,softwareOffload,ipv6,rules,partial` 和可选 `issues`；`meters` 按计量键给出 `{down,up,seconds}`；`difference` 和最多 96 桶的 `history`（元素格式均为 `{from,to,seconds,down,up}`）只在共同覆盖时段里计算 `WAN - 终端 - 本机` 的有符号差值，不能拿这个差值直接断定流量归属。`issues` 是诊断项数组，局部告警并不代表所有计量都缺测。
+- `traffic.diagnostics` 返回 `{defaultLAN,telemetry,hardwareOffload,meters,history,difference,commonWAN,issues,pppoe?,reconciliation?}`。其中 `telemetry` 含 `wans,lans,softwareOffload,ipv6,rules,partial` 和可选 `issues`；`meters` 按计量键给出 `{down,up,seconds}`；`difference` 和最多 96 桶的 `history`（元素格式均为 `{from,to,seconds,down,up}`）只在共同覆盖时段里计算 `WAN - 终端 - 本机` 的有符号差值，不能拿这个差值直接断定流量归属。`issues` 是诊断项数组，局部告警并不代表所有计量都缺测。
 
 `commonWAN` 为 `{down,up,seconds}`，只累计 WAN、终端和本机三方同时有读数的区间。单方向差异率公式为 `该方向有符号差额 / 同方向 commonWAN 字节数 × 100`，合计差异率则用双向差额之和除以对应字节之和。如果字段缺失、共同覆盖秒数为 0、秒数与 `difference` 对不上或分母为 0，界面应显示未知；没有独立未归属计数时，不要拿差额去硬填。当前 WAN 的 IPv6 地址、所选时段的终端 IPv6 流量和主动连通性探测三者互相独立。
+
+#### 同期外网差异
+
+从软件包 `2.0.1-r2` 起，v1 的 `traffic.diagnostics` 可以返回 `reconciliation`。请求参数、认证、旧字段和签名都保持不变。未取得共同覆盖时省略整个对象。除秒数与历史外，下表各项均为 `{down,up}`，单位为字节。
+
+| 字段 | 含义 |
+| --- | --- |
+| `seconds` | 原始与 IP 层计量同时有效的秒数 |
+| `rawWAN`、`rawDevices`、`router` | 在上述共同采样内的原始 WAN、终端和本机 WAN |
+| `reference` | 在专用以太网承载上按会话识别的 IPv4 和 IPv6 流量，扣除链路头及 PPPoE 封装 |
+| `clients` | 终端收发的 IP 字节，扣除已测得的链路头及填充 |
+| `local` | LAN 侧由本机承接的终端请求和对应回复 |
+| `rawDifference` | 每个方向的有符号原始差额，等于 `rawWAN − rawDevices − router` |
+| `difference` | 每个方向的有符号 IP 层差额，等于 `reference − clients + local − router` |
+| `history` | IP 层差额数组。每项为 `{from,to,seconds,down,up}`，边界与顶层 `history` 一致，覆盖独立，`seconds=0` 为缺测 |
+
+合计时先把两个方向的差额相加，再除以两个方向的分母之和并乘 100%。两种分母分别取 `rawWAN` 和 `reference`，分母为零时显示未知。顶层 `difference` 和 `commonWAN` 可覆盖更多时段。跨升级、重拨或采集缺口时，请使用同一个 `reconciliation` 对象中的两组数做同期比较。
 
 #### PPPoE 双层对照与计量选择
 
