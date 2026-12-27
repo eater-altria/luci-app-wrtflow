@@ -117,7 +117,7 @@ func TestReconciliationLANShortPackets(t *testing.T) {
 			}
 		}
 	}
-	for _, bad := range []string{"missing", "underflow", "impossible", "reset", "short", "packets"} {
+	for _, bad := range []string{"missing", "underflow", "impossible", "reset", "short", "packets", "aggregate"} {
 		old, cur := testCarrierSample(), testCarrierSample()
 		cur.packets["lpu28"] = 1
 		cur.data["lpu28"] = 46
@@ -127,6 +127,9 @@ func TestReconciliationLANShortPackets(t *testing.T) {
 			delete(old.data, "lpu29")
 		case "underflow":
 			input.Up = 17
+		case "aggregate":
+			input.Up = 90
+			cur.packets["lpu29"], cur.data["lpu29"] = 1, 46
 		case "impossible":
 			cur.data["lpu28"]++
 		case "reset":

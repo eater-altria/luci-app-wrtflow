@@ -45,24 +45,27 @@ func paddingRules(lans []Network, devices map[string]string, up, down string) st
 
 // Only remove observed padding, never the whole short packet. The netdev
 // lists are sequential reads and can straddle a packet. Discard a sample
-// if the measured correction would underflow its raw edge delta.
+// if the short frames alone exceed the measured bytes in either direction.
 func (cur edgePacketSample) clientPayload(prev edgePacketSample, raw Bytes, elapsed time.Duration) (Bytes, bool) {
 	for _, dir := range []string{"u", "d"} {
 		amount, header := &raw.Up, uint64(0)
 		if dir == "d" {
 			amount, header = &raw.Down, ethernetHeader
 		}
+		remaining := *amount
 		for size := uint64(20); size < minEthernetPayload; size++ {
 			name := "lp" + dir + strconv.Itoa(int(size))
 			b, n, ok := cur.delta(prev, name, elapsed)
 			if !ok || n > b/(header+size) || b > n*(minEthernetPayload+header) {
 				return Bytes{}, false
 			}
-			pad := b - n*(header+size)
-			if pad > *amount {
+			// Egress Ethernet headers have already been removed from raw.
+			observed := b - n*header
+			if observed > remaining {
 				return Bytes{}, false
 			}
-			*amount -= pad
+			remaining -= observed
+			*amount -= observed - n*size
 		}
 	}
 	return raw, true

@@ -444,11 +444,20 @@ func (o *nftOwner) initDiagnostic(family string, inactive bool) {
 		return
 	}
 	o.diagnostic, o.family = true, family
-	if inactive {
-		if s, err := o.read(); err == nil {
+	// A command failure can mean a missing table or a transient netlink
+	// error. Retry once at cold start, without polling on inactive links.
+	for attempt := 0; inactive && attempt < 2; attempt++ {
+		s, err := o.read()
+		if err == nil {
 			o.handle = s.Handle
-		} else if o.ctx.Err() != nil || errors.Is(err, context.DeadlineExceeded) {
+			return
+		}
+		if errors.Is(err, errForeign) {
+			return
+		}
+		if o.ctx.Err() != nil || errors.Is(err, context.DeadlineExceeded) {
 			o.unverified = true
+			return
 		}
 	}
 }

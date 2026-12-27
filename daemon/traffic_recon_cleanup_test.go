@@ -77,3 +77,69 @@ func TestRDiagnosticCleanup(t *testing.T) {
 		})
 	}
 }
+
+func TestReconciliationStartupRecovery(t *testing.T) {
+	for _, family := range []string{"inet", "netdev"} {
+		for _, mode := range []string{"timeout", "commandFailed", "foreignAfterTimeout", "replacedAfterAdoption", "foreignAfterAdoption", "deleteRetry"} {
+			t.Run(family+"_"+mode, func(t *testing.T) {
+				var m Meter
+				own, other := &m.localLeg, &m.carrier
+				if family == "netdev" {
+					own, other = other, own
+				}
+				other.run = func(input, bin string, args ...string) ([]byte, error) { return nil, errors.New("command_failed") }
+				reads, deletes := 0, 0
+				own.run = func(input, bin string, args ...string) ([]byte, error) {
+					if input != "" {
+						t.Fatal(input)
+					}
+					if args[0] == "delete" {
+						if strings.Join(args, " ") != "delete table "+family+" handle 7" {
+							t.Fatal(args)
+						}
+						deletes++
+						if mode == "deleteRetry" && deletes == 1 {
+							return nil, errors.New("command_failed")
+						}
+						return nil, nil
+					}
+					if strings.Join(args, " ") != "-j list table "+family+" wrtflow_ip" {
+						t.Fatal(args)
+					}
+					reads++
+					if reads == 1 {
+						switch mode {
+						case "timeout", "foreignAfterTimeout":
+							return nil, context.DeadlineExceeded
+						case "commandFailed":
+							return nil, errors.New("command_failed")
+						}
+					}
+					tag, h := "wrtflow-v1", 7
+					if reads >= 2 && strings.HasPrefix(mode, "foreign") {
+						tag = "foreign"
+					}
+					if reads >= 2 && mode == "replacedAfterAdoption" {
+						h = 8
+					}
+					return []byte(fmt.Sprintf(`{"nftables":[{"table":{"family":"%s","name":"wrtflow_ip","comment":"%s","handle":%d}}]}`, family, tag, h)), nil
+				}
+				for i := 0; i < 3; i++ {
+					m.observeReconciliation(context.Background(), &Observation{})
+				}
+				m.clear()
+				want := 1
+				if strings.HasPrefix(mode, "foreign") || mode == "replacedAfterAdoption" {
+					want = 0
+				}
+				if mode == "deleteRetry" {
+					want = 2
+				}
+				t.Logf("reads=%d deleteAttempts=%d pending=%t", reads, deletes, own.dirty())
+				if deletes != want || own.dirty() {
+					t.Errorf("expected %d delete attempts", want)
+				}
+			})
+		}
+	}
+}
