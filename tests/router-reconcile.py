@@ -180,6 +180,33 @@ def check_shutdown(router):
     print('PASS both diagnostic tables removed and fw4 unchanged', flush=True)
 
 
+def short_frames(r, c):
+    # Exercise both short PPPoE length buckets and the first unpadded length.
+    # Each ICMPv4 echo is one IPv4 header + ICMP header + the specified bytes.
+    J46['ready'](r, False, 'logical')
+    start = history(r)['last']
+    sizes = (1, 9, 10)
+    for size in sizes:
+        c.command(f'ping -c 1 -W 2 -s {size} 192.0.2.2')
+    time.sleep(7)
+    rep = history(r, start)
+    stop = rep['to']
+    diag = api(r, 'traffic.diagnostics', **{'from': start, 'to': stop})
+    total = sum(size+28 for size in sizes)
+    ip = (total, total)
+    edge = (total+14*len(sizes), total)
+    require(pair(rep['total']) == ip and rep['covered'] == rep.get('clientSeconds') == stop-start,
+            ('short ICMP delivery and coverage', rep['total']))
+    verify_extension(diag, start, stop, dict(
+        rawWAN=ip, rawDevices=edge, router=(0, 0), reference=ip, clients=ip,
+        local=(0, 0), rawDifference=(-14*len(sizes), 0), difference=(0, 0)))
+    for direction in ('d', 'u'):
+        for size in (29, 37):
+            out = r.command(f'nft list counter netdev wrtflow_ip ps{direction}{size}')
+            require(re.findall(r'packets (\d+) bytes', out) == ['1'], ('short bucket', out))
+    print('PASS short ICMP frames, 29/37/38 IP bytes in both directions', flush=True)
+
+
 def experiment(r, c, ac):
     def offload(enabled):
         r.command(f'uci set firewall.@defaults[0].flow_offloading={int(enabled)} && '
@@ -193,6 +220,7 @@ def experiment(r, c, ac):
     ac.command('./peer serve 192.0.2.2:9001 </dev/null >direct.log 2>&1 & echo $! >direct.pid')
     for g in (r, c):
         g.command('chmod +x traffic')
+    short_frames(r, c)
     observe(r, c, 'direct', False)
     offload(True)
     observe(r, c, 'direct', True)
