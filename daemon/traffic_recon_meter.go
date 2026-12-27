@@ -174,8 +174,9 @@ func (s *Sampler) prepareReconciliation(o *Observation, links map[string]Link, l
 		}
 		if boundary, ok := s.pppoeBoundary(o, links, lans); ok {
 			rules, count := localLegRules(lans, exclude, relays, peers)
-			if rules != "" {
-				m.rules, m.devices, m.epoch = boundary.rules, boundary.devices, boundary.epoch
+			padding, err := edgeSpec(lans, exclude, relays, peers, boundary.devices)
+			if rules != "" && err == nil && padding != "" {
+				m.rules, m.devices, m.epoch = boundary.rules+padding, boundary.devices, boundary.epoch
 				m.localRules, m.localCount = rules, count
 				return
 			}
@@ -256,7 +257,10 @@ func (m *Meter) observeReconciliation(ctx context.Context, o *Observation) {
 		return fmt.Sprintf("table %s %s {\ncomment %q\n%s}\n", family, ipTableName, tableOwner, rules)
 	}
 	carrier, cs := m.carrier.sync("netdev", spec("netdev", ip.rules), ip.epoch, func(s tableSnapshot) bool {
-		if len(s.Counters) != 39 || len(s.Packets) != 39 || s.Rules != strings.Count(ip.rules, "counter name ")+strings.Count(ip.rules, " return\n") {
+		want := 39 + lanPaddingCounters
+		rules := strings.Count(ip.rules, "counter name ") + strings.Count(ip.rules, " return\n") +
+			strings.Count(ip.rules, " goto size_") + strings.Count(ip.rules, " goto pad_")
+		if len(s.Counters) != want || len(s.Packets) != want || s.Rules != rules {
 			return false
 		}
 		for chain, dev := range ip.devices {
@@ -283,9 +287,11 @@ func (m *Meter) observeReconciliation(ctx context.Context, o *Observation) {
 	}
 	down, dok := ip.previous.payload(prev, true, elapsed)
 	up, uok := ip.previous.payload(prev, false, elapsed)
-	if !dok || !uok {
+	clients, cok := ip.previous.clientPayload(prev, ip.clients, elapsed)
+	if !dok || !uok || !cok {
 		return
 	}
+	ip.clients = clients
 	ip.reference = Bytes{down, up}
 	ip.record(o, priorLocal, leg.Counters, elapsed)
 }

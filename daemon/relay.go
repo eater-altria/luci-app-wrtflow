@@ -138,7 +138,7 @@ func (m relayMatch) device(lans []Network) string {
 // Match the server port on both legs. Peer, transport and port must all
 // match before the usual local-prefix exclusion. Reuse the normal MAC/IP
 // counter and return immediately, so each packet is attributed only once.
-func writeRelays(chain *strings.Builder, lans []Network, matches []relayMatch, family, set, key, other string) {
+func writeRelays(chain *strings.Builder, lans []Network, matches []relayMatch, family, action, key, other string) {
 	port, dev := "sport", "iifname"
 	if key == "daddr" {
 		port, dev = "dport", "oifname"
@@ -155,7 +155,7 @@ func writeRelays(chain *strings.Builder, lans []Network, matches []relayMatch, f
 			}
 			fmt.Fprintf(chain, "%s %q ", dev, device)
 		}
-		fmt.Fprintf(chain, "%s %s %s %s %s %s %s %s %d update @%s { ether %s . %s %s } return comment \"wrtflow-relay\"\n",
-			family, other, m.gateway, family, key, m.addr.Addr(), m.proto, port, m.addr.Port(), set, key, family, key)
+		fmt.Fprintf(chain, "%s %s %s %s %s %s %s %s %d %s comment \"wrtflow-relay\"\n",
+			family, other, m.gateway, family, key, m.addr.Addr(), m.proto, port, m.addr.Port(), action)
 	}
 }

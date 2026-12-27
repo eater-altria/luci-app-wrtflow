@@ -59,6 +59,10 @@ func TestReconciliationPacketEvidence(t *testing.T) {
 func testCarrierSample() edgePacketSample {
 	a := edgePacketSample{map[string]uint64{"pwdown": 0, "pwup": 0, "pfc": 0}, map[string]uint64{"pwdown": 0, "pwup": 0, "pfc": 0}}
 	for _, dir := range []string{"d", "u"} {
+		for n := 20; n < 46; n++ {
+			k := fmt.Sprintf("lp%s%d", dir, n)
+			a.data[k], a.packets[k] = 0, 0
+		}
 		for n := 20; n < 38; n++ {
 			k := fmt.Sprintf("ps%s%d", dir, n)
 			a.data[k], a.packets[k] = 0, 0

@@ -146,6 +146,12 @@ func skipPeers(v6 bool) []string {
 }
 
 func edgeRules(lans []Network, exclude []string, relays []relayMatch, peers ...netip.Prefix) (string, error) {
+	return edgeSpec(lans, exclude, relays, peers, nil)
+}
+
+// Use identical endpoint selection for raw counters and the optional LAN
+// padding audit. The latter lives in another table and creates no sets.
+func edgeSpec(lans []Network, exclude []string, relays []relayMatch, peers []netip.Prefix, padding map[string]string) (string, error) {
 	var nets []netip.Prefix
 	if len(lans) == 0 {
 		return "", errors.New("LAN not ready")
@@ -194,7 +200,11 @@ func edgeRules(lans []Network, exclude []string, relays []relayMatch, peers ...n
 				key, other, chain = "daddr", "saddr", &down
 			}
 			name := dir + suffix
-			fmt.Fprintf(&declarations, "set %s { type ether_addr . %s; flags dynamic,timeout; timeout 30m; size %d; counter; }\n", name, kind, setCapacity)
+			action := "goto size_" + dir
+			if padding == nil {
+				fmt.Fprintf(&declarations, "set %s { type ether_addr . %s; flags dynamic,timeout; timeout 30m; size %d; counter; }\n", name, kind, setCapacity)
+				action = fmt.Sprintf("update @%s { ether %s . %s %s } return", name, key, family, key)
+			}
 			for _, p := range exclude {
 				cidr, err := netip.ParsePrefix(p)
 				if err != nil {
@@ -204,7 +214,7 @@ func edgeRules(lans []Network, exclude []string, relays []relayMatch, peers ...n
 					fmt.Fprintf(chain, "%s %s %s return\n%s %s %s return\n", family, key, cidr, family, other, cidr)
 				}
 			}
-			writeRelays(chain, lans, relays, family, name, key, other)
+			writeRelays(chain, lans, relays, family, action, key, other)
 			// Separate return rules allow overlapping delegated IPv6 prefixes.
 			for _, cidr := range append(skip, local...) {
 				fmt.Fprintf(chain, "%s %s %s return\n", family, other, cidr)
@@ -216,11 +226,14 @@ func edgeRules(lans []Network, exclude []string, relays []relayMatch, peers ...n
 				}
 				for _, p := range lan.prefixes() {
 					if p.Addr().Is6() == v6 {
-						fmt.Fprintf(chain, "%s %q %s %s %s update @%s { ether %s . %s %s } return\n", dev, lan.L3, family, key, p, name, key, family, key)
+						fmt.Fprintf(chain, "%s %q %s %s %s %s\n", dev, lan.L3, family, key, p, action)
 					}
 				}
 			}
 		}
+	}
+	if padding != nil {
+		return paddingRules(lans, padding, up.String(), down.String()), nil
 	}
 	var hooks strings.Builder
 	seen := map[string]bool{}
