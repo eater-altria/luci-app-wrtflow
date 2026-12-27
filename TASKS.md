@@ -223,3 +223,6 @@
 | B20 | 主协调者 | B、RA | B18,B19 | daemon/traffic_boundary*.go、traffic_recon*.go | IP 层短帧长度 | 核对内外两层长度，保留原始值，拒绝矛盾计数 | 单元反例、936 组规则复验、真实内核长度冲突和恢复 | 8dcfb61、a7681dd | VERIFIED |
 | J52 | J、主协调者 | 主协调者、B | J50,B20 | tests/router-reconcile* | PPPoE 客机 | 双重封装边界的 34 B 数据报在 54 B 入站记录下仍有 34 B 的有效计量 | 14 项宿主测试、两种异常后恢复及 12 组增量变异 | 4fcd2e4、7bd5e7c、782e513 | VERIFIED |
 | J53 | D、主协调者 | I、主协调者 | B20,J52 | tests/router-minor*、tools/verify.sh、package/VERSION、验证报告 | r2 与 r3 回退 | 归档兼容、双架构回退、实机共同覆盖 | 双架构安装、重启、回退，真实部署前校验已通过 | 1667182、3c1c069、929d80b | IN_PROGRESS |
+| B21 | 主协调者 | RA、B | B20,J53 | daemon/traffic_boundary*.go、traffic_recon*test.go | 出站最小帧与 IP 声明 | 只识别 68/48 出站长度组合，保留其他异常拒绝和原始量 | 实机 12 个出站包匹配 12 次异常 | — | IN_PROGRESS |
+| J54 | J | 主协调者、B | B21,J52 | tests/router-reconcile*.py | 出站填充回放 | 观察真实内核的 40 B IP、48 B PPPoE 声明、68 B 发送包，原反例不变 | — | — | IN_PROGRESS |
+| J55 | D、主协调者 | I、主协调者 | J53,B21 | package/VERSION、tests/router-minor*、tools/verify.sh、验证报告 | 2.0.1-r4 双架构 | 旧档保存、重启、回退、真机有效覆盖与差额 | — | — | IN_PROGRESS |
