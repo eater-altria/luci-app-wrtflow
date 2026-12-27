@@ -51,8 +51,11 @@ export function connect(root, ctx, method, render, editor, parse, bind) {
           view.querySelector('[data-explain]').open = true
         if (breakdown) view.querySelector('[data-reconciliation] details')?.setAttribute('open', '')
         bind?.(view, data, ctx)
-        if (focus)
-          view.querySelector('[data-keep="' + CSS.escape(focus) + '"]')?.focus({ preventScroll: true })
+        if (focus) {
+          const target = view.querySelector('[data-keep="' + CSS.escape(focus) + '"]')
+          const fallback = focus === 'history' ? view.querySelector('[data-trend-title]') : null
+          ;(target ?? fallback)?.focus({ preventScroll: true })
+        }
         if (
           method === 'traffic.diagnostics' &&
           typeof data.defaultLAN === 'string' &&
@@ -557,6 +560,7 @@ function reconcile(r, ctx) {
 
 function historyView(view, { history, reconciliation: r }, ctx, state) {
   const host = view.querySelector('[data-trend]')
+  const title = view.querySelector('[data-trend-title]')
   const ip = r?.history
   const aligned =
     sharedReadings(r, ctx) &&
@@ -574,6 +578,7 @@ function historyView(view, { history, reconciliation: r }, ctx, state) {
     ip.reduce((sum, b) => sum + b.seconds, 0) === r.seconds
   const draw = () => {
     const useIP = aligned && state.ip
+    title.textContent = useIP ? '差额历史 · IP 层口径' : '差额历史 · 原始口径'
     const buckets = useIP ? ip : history
     host.innerHTML = trend(buckets, ctx)
     if (useIP) host.querySelector('[role=slider]').setAttribute('aria-label', 'IP 层差额逐段查看')
@@ -582,7 +587,7 @@ function historyView(view, { history, reconciliation: r }, ctx, state) {
   if (aligned) {
     host.insertAdjacentHTML(
       'beforebegin',
-      '<label class="wf-diag-mode">差额历史<select data-keep="history"><option value="raw">原始差额</option><option value="ip">IP 层差额</option></select></label>'
+      '<label class="wf-diag-mode">切换原始与 IP 层口径<select data-keep="history"><option value="raw">原始差额</option><option value="ip">IP 层差额</option></select></label>'
     )
     const select = view.querySelector('[data-keep=history]')
     select.value = state.ip ? 'ip' : 'raw'
@@ -648,12 +653,12 @@ function report(
  }</section>
  ${comparison.html}
  <section><h3>流量与覆盖</h3>${hasData ? '' : `<p>${empty}，可调整时间范围或检查上方采集状态。</p>`}<div class="wf-diag-grid">${rows}</div></section>
- <section><h3>外网差异${summary ? ' · 原始口径' : ''}</h3><p>计算方式为“外网 − 终端 − 路由器自身”，只比较三方都有采样的重叠时段；零轴上方表示外网更大，下方表示外网更小。</p>
+ <section><h3>外网差异 · 原始口径</h3><p>计算方式为“外网 − 终端 − 路由器自身”，只比较三方都有采样的重叠时段；零轴上方表示外网更大，下方表示外网更小。</p>
  <p>如果路由器上运行了代理，路由器自身的出入站（input/output）会包含代理对外连接，终端侧也会统计客户端到代理的连接，同一份流量被计入两处时差值就会为负。因此不要把终端和路由器自身流量简单相加当作外网总量；规则中的 DIRECT 只表示代理选择了直连出口，不代表客户端绕过了代理。</p>
  ${differences(difference, commonWAN, ctx)}
  ${summary ? '' : '<small>没有可用的同期 IP 层读数。旧记录不补算。</small>'}
- <div data-trend></div>
- <details data-explain><summary data-keep="explain">为什么会有差异？</summary><p>部分内核统计出口流量时，每个数据包会多算 14 字节的以太网帧头；隧道封装、代理转发等也会带来偏差，所以这个差值不能直接当作未归属流量。</p></details></section>`
+ <details data-explain><summary data-keep="explain">为什么会有差异？</summary><p>部分内核统计出口流量时，每个数据包会多算 14 字节的以太网帧头；隧道封装、代理转发等也会带来偏差，所以这个差值不能直接当作未归属流量。</p></details></section>
+ <section><h3 data-trend-title tabindex="-1"></h3><div data-trend></div></section>`
 }
 export async function mount(root, ctx) {
   root.innerHTML =

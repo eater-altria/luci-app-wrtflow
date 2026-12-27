@@ -149,6 +149,53 @@ test('traffic trend, gaps, paging, services and accessible mobile layout', async
     assert.match(await comparison.innerText(), /\+1 B/)
     assert.match(await page.locator('[data-difference]').last().innerText(), /−10\.0%/)
     assert.ok((await comparison.boundingBox()).y < 840)
+    const historySection = page.locator('section').filter({ has: chart })
+    const historyTitle = historySection.getByRole('heading')
+    const original = await page.evaluate(async () => {
+      const snapshot = structuredClone(payload)
+      const bucket = { from: ctx.from, to: ctx.to, seconds: 60 }
+      payload.history = [{ ...bucket, down: -145, up: 0 }]
+      payload.difference = { down: -145, up: 0, seconds: 60 }
+      payload.commonWAN = { down: 1000, up: 0, seconds: 60 }
+      const pair = (down) => ({ down, up: 0 })
+      payload.reconciliation = {
+        seconds: 60,
+        rawWAN: pair(1000),
+        rawDevices: pair(1045),
+        router: pair(100),
+        reference: pair(960),
+        clients: pair(1000),
+        local: pair(200),
+        rawDifference: pair(-145),
+        difference: pair(60),
+        history: [{ ...bucket, down: 60, up: 0 }]
+      }
+      await reloadTraffic()
+      return snapshot
+    })
+    assert.equal(await mode.inputValue(), 'raw')
+    assert.match(await chart.getAttribute('aria-valuetext'), /−145 B/)
+    await mode.press('i')
+    assert.match(await chart.getAttribute('aria-valuetext'), /\+60 B/)
+    assert.equal(await historyTitle.innerText(), '差额历史 · IP 层口径')
+    assert.equal(await historySection.locator('[data-difference]').count(), 0)
+    assert.match(await page.locator('[data-difference]').last().innerText(), /−145 B/)
+    assert.ok(await mode.evaluate((e) => e === document.activeElement))
+    await chart.press('Home')
+    await page.evaluate(async () => {
+      delete payload.reconciliation
+      await reloadTraffic()
+    })
+    assert.equal(await mode.count(), 0)
+    assert.equal(await historyTitle.innerText(), '差额历史 · 原始口径')
+    assert.match(await chart.getAttribute('aria-valuetext'), /−145 B/)
+    assert.ok(await chart.evaluate((e) => e === document.activeElement))
+    await page.evaluate(async (snapshot) => {
+      window.payload = snapshot
+      await reloadTraffic()
+    }, original)
+    assert.equal(await mode.inputValue(), 'raw')
+    assert.equal(await historyTitle.innerText(), '差额历史 · 原始口径')
     await comparison.locator('summary').click()
     assert.match(await comparison.innerText(), /176 B/)
     assert.doesNotMatch(await comparison.innerText(), /Nikki/)
@@ -163,6 +210,7 @@ test('traffic trend, gaps, paging, services and accessible mobile layout', async
     await chart.press('ArrowRight')
     await page.evaluate(() => reloadTraffic())
     assert.equal(await mode.inputValue(), 'ip')
+    assert.equal(await historyTitle.innerText(), '差额历史 · IP 层口径')
     assert.match(await chart.getAttribute('aria-valuetext'), /\+5 B.*15 秒/)
     assert.ok(await chart.evaluate((e) => e === document.activeElement))
     assert.ok(await comparison.locator('details').evaluate((e) => e.open))
@@ -206,6 +254,7 @@ test('traffic trend, gaps, paging, services and accessible mobile layout', async
     assert.match(await chart.getAttribute('aria-valuetext'), /下载 0 B，上传 0 B/)
     await chart.press('Home')
     assert.match(await chart.getAttribute('aria-valuetext'), /下载 −1 B/)
+    await mode.focus()
     await page.evaluate(async () => {
       ctx.privacy = false
       delete payload.telemetry.wans
@@ -216,6 +265,8 @@ test('traffic trend, gaps, paging, services and accessible mobile layout', async
     })
     assert.equal(await mode.count(), 0)
     assert.equal(await chart.count(), 1)
+    assert.ok(await historyTitle.evaluate((e) => e === document.activeElement))
+    assert.equal(await historyTitle.innerText(), '差额历史 · 原始口径')
     await page.evaluate(async () => {
       delete payload.reconciliation.local
       await reloadTraffic()
