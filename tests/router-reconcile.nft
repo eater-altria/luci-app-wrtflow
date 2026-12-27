@@ -1,0 +1,15 @@
+table inet j50 {
+ chain overlapup { type filter hook input priority 12; policy accept; iifname "eth0" ip saddr 10.11.0.0/24 ct direction original ct original ip daddr 192.0.2.2 counter; }
+ chain overlapdn { type filter hook output priority 12; policy accept; oifname "eth0" ip daddr 10.11.0.0/24 ct direction reply ct original ip daddr 192.0.2.2 counter; }
+ chain lanin { type filter hook input priority 11; policy accept; iifname "eth0" ip saddr 10.11.0.2 udp dport { 9000, 19000 } counter; }
+ chain lanout { type filter hook output priority 11; policy accept; oifname "eth0" ip daddr 10.11.0.2 udp sport { 9000, 19000 } counter; }
+ chain wanin { type filter hook input priority 11; policy accept; iifname "pppoe-wan" udp sport { 9000, 9001 } counter; }
+ chain wanout { type filter hook output priority 11; policy accept; oifname "pppoe-wan" udp dport { 9000, 9001 } counter; }
+ chain auditforward { type filter hook forward priority -10; policy accept; iifname "eth0" oifname "pppoe-wan" udp dport { 9000, 9001 } counter; }
+}
+table netdev extra {
+ chain fromwan { type filter hook ingress device "eth1" priority -501; policy accept; ether type 0x8864 @ll,160,16 0x0021 counter; }
+ chain towan { type filter hook egress device "eth1" priority 501; policy accept; ether type 0x8864 @ll,160,16 0x0021 counter; }
+ chain tolan { type filter hook egress device "eth0" priority 501; policy accept; ip saddr 192.0.2.2 udp sport { 9000, 9001 } counter; }
+ chain fromlan { type filter hook ingress device "eth0" priority -501; policy accept; ip daddr 192.0.2.2 udp dport { 9000, 9001 } counter; }
+}

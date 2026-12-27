@@ -1,0 +1,249 @@
+"""J50. Run with --run --daemon build/wrtflow --images .work/vm.
+
+Three disposable ARM64 guests on private Unix links. Transparent mode uses
+IP_TRANSPARENT + policy routing, not the nft tproxy module or a full proxy.
+No extra capture process, modified daemon, or host network is required.
+"""
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import runpy
+import subprocess
+import tarfile
+import tempfile
+import time
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parent
+J46 = runpy.run_path(str(HERE / 'router-pppoe.py'))
+J04 = J46['J04']
+require, pair = J46['require'], J46['pair']
+api, history = J46['api'], J46['history']
+DIRECTIONS = ('down', 'up')
+
+
+def signed(row):
+    values = tuple(row[k] for k in DIRECTIONS)
+    require(all(type(v) is int for v in values), row)
+    return values
+
+
+def verify_extension(diag, start, stop, expected):
+    rec = diag.get('reconciliation')
+    require(isinstance(rec, dict), 'missing reconciliation on fully observed PPPoE')
+    require(rec['seconds'] == stop-start, ('common seconds', rec))
+    for key, total in expected.items():
+        require(signed(rec[key]) == total, (key, rec[key], total))
+    raw, ip = diag['history'], rec['history']
+    require(len(raw) == len(ip) > 0, 'history length')
+    cursor = start
+    for a, b in zip(raw, ip):
+        require(a['from'] == cursor < a['to'] <= stop and
+                a['seconds'] == a['to'] - cursor and
+                all(b[k] == a[k] for k in ('from', 'to', 'seconds')), (a, b))
+        cursor = a['to']
+    require(cursor == stop, 'missing final bucket')
+    for bins, key in [(raw, 'rawDifference'), (ip, 'difference')]:
+        totals = tuple(map(sum, zip(*(signed(b) for b in bins))))
+        require(totals == expected[key], (key, totals, bins))
+
+
+def verify(rep, diag, counts, software, source, direct, proxy, own):
+    start, stop = rep['from'], rep['to']
+    seconds = stop-start
+    n, edge, local = direct+proxy+own, direct+proxy, proxy+own
+    row = J46['mapping'](diag, software, source)
+    require(seconds >= 5 and rep['covered'] == diag['difference']['seconds'] == seconds and
+            (diag['difference']['from'], diag['difference']['to']) == (start, stop), 'raw coverage')
+
+    # Independent IPv4 UDP probes, untagged Ethernet. RX excludes Ethernet;
+    # TX includes it. PPPoE session and protocol fields occupy eight bytes.
+    def check(name, packets, size):
+        require(counts[name] == (packets, packets*size), (name, counts[name], packets, size))
+        return counts[name][1]
+
+    reference = (check('fromwan', n, 548)-8*n, check('towan', n, 178)-22*n)
+    devices = (check('tolan', edge, 554), check('fromlan', edge, 156))
+    clients = (devices[0]-14*edge, devices[1])
+    overlap = (check('overlapdn', proxy, 540), check('overlapup', proxy, 156))
+    check('lanin', proxy, 156)
+    check('lanout', proxy, 540)
+    router = (check('wanin', local, 540), check('wanout', local, 156))
+    hits = counts['auditforward'][0]
+    check('auditforward', hits, 156)
+    require((0 < hits < direct) if software and direct else hits == direct, ('forward', hits))
+    if direct == J46['PACKETS']:
+        J46['verify'](rep, diag, software, source, hits)
+    logical, physical = pair(row['session']), pair(row['underlay'])
+    raw = J04['totals'](rep)
+    require(row['session']['seconds'] == row['underlay']['seconds'] == seconds and
+            raw['i:pppoe-wan'] == logical and raw['i:eth1'] == physical and
+            raw['router'] == router and raw['d:02:04:00:00:01:02'] == devices, raw)
+    require(logical == ((hits+local)*540, n*156), ('PPP session', logical, hits))
+    # Physical counters also include unrelated link control frames.
+    require(all(0 <= p-v-22*n <= 4096 for p, v in zip(physical, reference)), physical)
+    wan = logical if source == 'logical' else physical
+    require(pair(rep['total']) == pair(diag['commonWAN']) == wan and
+            diag['commonWAN']['seconds'] == seconds, 'WAN mismatch')
+    for key, value in [('wan', wan), ('devices', devices), ('ipv4', devices), ('router', router)]:
+        meter = diag['meters'][key]
+        require(pair(meter) == value and meter['seconds'] == seconds, (key, meter, value))
+    original = tuple(w-d-r for w, d, r in zip(wan, devices, router))
+    residual = tuple(w-c+l-r for w, c, l, r in zip(reference, clients, overlap, router))
+    require(signed(diag['difference']) == original and sum(original) < 0, original)
+    require(residual == (0, 0), residual)
+    verify_extension(diag, start, stop, dict(rawWAN=wan, rawDevices=devices, router=router,
+                     reference=reference, clients=clients, local=overlap,
+                     rawDifference=original, difference=residual))
+
+
+def transfer(guest, port, count):
+    if not count:
+        return
+    cmd = f'./traffic one 192.0.2.2:{port}'
+    if count != 1:
+        require(count % 64 == 0, count)
+        cmd = f'for i in $(seq 1 {count//64}); do ./traffic burst 192.0.2.2:{port} || break; done'
+    out = guest.command(cmd, 35)
+    replies = re.findall(r'(?m)^(\d+) replies ', out)
+    require(replies == (['1'] if count == 1 else ['64']*(count//64)), ('UDP delivery', replies))
+
+
+def observe(r, c, mode, software, source='logical', single=False):
+    J46['ready'](r, software, source)
+    fw = r.command('nft list table inet fw4')
+    require(('flowtable' in fw) == software and bool(re.search(r'flow (?:add|offload) @', fw)) == software,
+            'fw4 flow table mismatch')
+    direct, proxy, own = {'direct': (768, 0, 0), 'transparent': (128, 192, 64),
+                          'redirect': (0, 1 if single else 768, 0)}[mode]
+    r.command('nft -f audit.nft')
+    start = history(r)['last']
+    transfer(c, 9000, proxy)
+    transfer(c, 9001, direct)
+    transfer(r, 9001, own)
+    audit = r.command('nft list table inet j50 && nft list table netdev extra')
+    counts = {k: (int(x), int(y)) for k, x, y in
+              re.findall(r'chain (\w+) \{(?:(?!chain ).)*?counter packets (\d+) bytes (\d+)', audit, re.S)}
+    r.command('nft delete table inet j50 && nft delete table netdev extra')
+    time.sleep(7)
+    rep = history(r, start)
+    require(rep['from'] == start and rep['to'] == rep['last'], 'history range')
+    diag = api(r, 'traffic.diagnostics', **{'from': start, 'to': rep['to']})
+    print(json.dumps(dict(mode=mode, software=software, source=source, audit=counts,
+                          raw=diag['difference'], pppoe=diag['pppoe'], meters=diag['meters'],
+                          reconciliation=diag.get('reconciliation'))), flush=True)
+    verify(rep, diag, counts, software, source, direct, proxy, own)
+    return rep
+
+
+def experiment(r, c, ac):
+    def offload(enabled):
+        r.command(f'uci set firewall.@defaults[0].flow_offloading={int(enabled)} && '
+                  'uci commit firewall && /etc/init.d/firewall restart', 20)
+
+    def relay(mode):
+        r.command(f'./traffic {mode} 192.0.2.2:9000 </dev/null >relay.log 2>&1 & echo $! >relay.pid')
+        time.sleep(.5)
+        r.command('kill -0 $(cat relay.pid)')
+
+    ac.command('./peer serve 192.0.2.2:9001 </dev/null >direct.log 2>&1 & echo $! >direct.pid')
+    for g in (r, c):
+        g.command('chmod +x traffic')
+    observe(r, c, 'direct', False)
+    offload(True)
+    observe(r, c, 'direct', True)
+    relay('transparent')
+    r.command('ip route add local 192.0.2.2/32 dev lo table 100 && ip rule add priority 120 fwmark 0x80 lookup 100')
+    r.command("""nft 'add table inet j50mark; add chain inet j50mark pre { type filter hook prerouting priority -151; policy accept; }; add rule inet j50mark pre iifname eth0 ip saddr 10.11.0.2 ip daddr 192.0.2.2 udp dport 9000 meta mark set 0x80'""")
+    observe(r, c, 'transparent', True)
+    offload(False)
+    observe(r, c, 'transparent', False)
+    r.command('nft delete table inet j50mark && ip rule del priority 120 && kill $(cat relay.pid)')
+    relay('redirect')
+    r.command("""nft 'add table inet j50nat; add chain inet j50nat pre { type nat hook prerouting priority -101; policy accept; }; add rule inet j50nat pre iifname eth0 ip daddr 192.0.2.2 udp dport 9000 redirect to :19000'""")
+    offload(True)
+    observe(r, c, 'redirect', True)
+    offload(False)
+    prior = observe(r, c, 'redirect', False)
+    observe(r, c, 'redirect', False, single=True)
+    J46['configure'](r, 'eth1')
+    observe(r, c, 'redirect', False, 'carrier')
+    old = history(r, prior['from'], prior['to'])
+    require(old['total'] == prior['total'] and old['covered'] == prior['covered'], 'WAN history changed')
+    print('PASS eight isolated reconciliation windows', flush=True)
+
+
+def run(work, sockets, kernel, token, guests):
+    for role in J04['nodes']:
+        if role != 'router':
+            for _ in range(100):
+                if (sockets / 'link2').is_socket():
+                    break
+                time.sleep(.05)
+            else:
+                raise RuntimeError('private Unix links not ready')
+        guests[role] = J04['Guest'](role, work, kernel, sockets, token)
+    for guest in guests.values():
+        guest.wait('Please press Enter|Please press ENTER')
+        guest.send('')
+    time.sleep(6)
+    router, client, ac = (guests[k] for k in ('router', 'client', 'upstream'))
+    for guest in (client, ac, router):
+        guest.wait('root@.*[#]')
+        try:
+            guest.command('cd /tmp && tar xf /dev/vdb && sh setup ' + guest.role, 55)
+        except RuntimeError:
+            if guest is router:
+                print(ac.command('tail -25 ac.log'), flush=True)
+            raise
+    ac.command(r"grep 'J46 accepted session 46' ac.log && grep -i '^00002e00[[:space:]]\+02:04:00:00:02:01[[:space:]]\+eth0$' /proc/net/pppoe")
+    ac.command('ip -4 addr show | grep "inet 192.0.2.2 peer 192.0.2.1"')
+    ac.command('./peer serve 192.0.2.2:9000 </dev/null >peer.log 2>&1 & echo $! >peer.pid')
+    time.sleep(3)
+    ac.command('kill -0 $(cat peer.pid)')
+    router.command('ip -4 route show | grep "192.0.2.2.*dev pppoe-wan"')
+    # Check netifd's mapping independently of WRTFlow's derived fields.
+    router.command("ubus call network.interface.wan status >status.json && "
+                   "test \"$(jsonfilter -i status.json -e '@.proto')\" = pppoe && "
+                   "test \"$(jsonfilter -i status.json -e '@.device')\" = eth1 && "
+                   "test \"$(jsonfilter -i status.json -e '@.l3_device')\" = pppoe-wan")
+    experiment(router, client, ac)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--daemon', type=Path, required=True)
+    parser.add_argument('--images', type=Path, required=True)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument('--run', action='store_true')
+    mode.add_argument('--check', action='store_true', help='offline image and build checks only')
+    args = parser.parse_args()
+    cache = ROOT / '.work'
+    cache.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=cache) as directory:
+        work = Path(directory)
+        kernel, token = J46['prepare'](work, args.images, args.daemon)
+        env = dict(os.environ, GOOS='linux', GOARCH='arm64', CGO_ENABLED='0', GOWORK='off',
+                   GOENV='off', GOFLAGS='', GOPROXY='off', GOTOOLCHAIN='local', GOMAXPROCS='2',
+                   GOCACHE=str(cache / 'j46-cache'))
+        subprocess.run(['go', 'build', '-trimpath', '-buildvcs=false', '-o', work/'traffic',
+                        HERE/'router-reconcile.go'], cwd=ROOT, env=env, check=True, timeout=180)
+        with tarfile.open(work/'data.tar', 'a') as disk:
+            disk.add(work/'traffic', arcname='traffic')
+            disk.add(HERE/'router-reconcile.nft', arcname='audit.nft')
+        if args.check:
+            print('PASS offline inputs only')
+            return
+        with tempfile.TemporaryDirectory(dir='/tmp') as sockets:
+            guests = {}
+            try:
+                run(work, Path(sockets), kernel, token, guests)
+            finally:
+                for guest in guests.values():
+                    guest.close()
+
+
+if __name__ == '__main__':
+    main()
