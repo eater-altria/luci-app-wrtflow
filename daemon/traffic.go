@@ -236,6 +236,7 @@ func (cfg *trafficSettings) readTraffic(ctx context.Context, r *Runtime, op stri
 	var commonWAN trafficMeter
 	var sample Sample
 	var comparison trafficComparison
+	var reconciliation trafficReconciliation
 	if op == "diagnostics" {
 		sample = r.Latest()
 		comparison.selectWANs(sample.Telemetry.WANs, h.entities)
@@ -268,6 +269,7 @@ func (cfg *trafficSettings) readTraffic(ctx context.Context, r *Runtime, op stri
 		}
 		var wan, router Bytes
 		var wOK, rOK bool
+		var ip reconciliationFrame
 		for _, v := range f.Values {
 			if op == "services" {
 				prefix, k, _ := strings.Cut(v.Key, ":")
@@ -300,6 +302,15 @@ func (cfg *trafficSettings) readTraffic(ctx context.Context, r *Runtime, op stri
 				wan, wOK = v.Bytes, true
 			case "router":
 				router, rOK = v.Bytes, true
+			case referenceKey:
+				ip.reference, ip.haveReference = v.Bytes, true
+				continue
+			case clientIPKey:
+				ip.clients, ip.haveClients = v.Bytes, true
+				continue
+			case localLegKey:
+				ip.local, ip.haveLocal = v.Bytes, true
+				continue
 			case "lan", "ipv4", "ipv6", "unattributed":
 			default:
 				if comparison.slots != nil && strings.HasPrefix(key, "i:") {
@@ -333,19 +344,25 @@ func (cfg *trafficSettings) readTraffic(ctx context.Context, r *Runtime, op stri
 			return
 		}
 		for l := a; l < z; {
-			bin := &bins[(l-q.From)/step]
+			index := int((l - q.From) / step)
+			bin := &bins[index]
 			u := min(z, bin.To)
-			w, b := part(wan, l, u), part(router, l, u)
+			w, localWAN := part(wan, l, u), part(router, l, u)
+			var devices Bytes
 			for _, v := range f.Values {
 				if strings.HasPrefix(v.Key, "d:") {
-					b.add(devicePart(v, l, u))
+					devices.add(devicePart(v, l, u))
 				}
 			}
 			commonWAN.add(w)
 			commonWAN.Seconds += u - l
-			bin.Down += int64(w.Down) - int64(b.Down)
-			bin.Up += int64(w.Up) - int64(b.Up)
+			bin.Down += int64(w.Down) - int64(devices.Down) - int64(localWAN.Down)
+			bin.Up += int64(w.Up) - int64(devices.Up) - int64(localWAN.Up)
 			bin.Seconds += u - l
+			if ip.haveReference && ip.haveClients && ip.haveLocal {
+				reconciliation.observe(bins, index, u-l, w, devices, localWAN,
+					part(ip.reference, l, u), part(ip.clients, l, u), part(ip.local, l, u))
+			}
 			l = u
 		}
 	})
@@ -393,6 +410,9 @@ func (cfg *trafficSettings) readTraffic(ctx context.Context, r *Runtime, op stri
 	result := map[string]any{"defaultLAN": cfg.lanName(), "difference": diff, "commonWAN": commonWAN, "hardwareOffload": sample.Offload, "meters": meters, "telemetry": t, "issues": issues, "history": bins}
 	if len(comparison.pairs) > 0 {
 		result["pppoe"] = comparison.pairs
+	}
+	if reconciliation.Seconds > 0 {
+		result["reconciliation"] = reconciliation
 	}
 	return result, nil
 }
