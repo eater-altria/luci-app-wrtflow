@@ -281,10 +281,7 @@ export function chart() {
     const dateKey = data.to - data.from > 86400 ? 'full' : data.step >= 60 ? 'hm' : 'hms'
     const time = stamp(p.a, dateKey) + ' – ' + stamp(p.z, dateKey)
     const [down, up] = [tpl.d, tpl.u].map((n) => format(n, mode.rate, options.bits))
-    const messages = (options.events || [])
-      .filter((e) => e.at >= p.a && e.at < p.z)
-      .map((e) => e.message || e.kind)
-      .join(' · ')
+    const messages = p.messages.join(' · ')
     const label = time + '，' + (p.n ? '下载 ' + down + '，上传 ' + up : '暂无记录')
     area.setAttribute('aria-valuenow', current)
     area.setAttribute('aria-valuetext', label + ' ' + messages)
@@ -412,16 +409,12 @@ export function chart() {
     body += gaps(values, tx, values[0].a, values.at(-1).z, top, base)
     if (options.lines.down) body += seriesPath(points, 'd', base, 'download')
     if (options.lines.up) body += seriesPath(points, 'u', base, 'upload')
-    for (const event of options.events || []) {
-      if (event.at < values[0].a || event.at >= values.at(-1).z) continue
-      body += marker(tx(event.at), top, base, event)
-    }
+    body += eventMarkers(points, options.events, base + 8)
     peakIndex = values.findIndex(
       (p) => p.n && ((options.lines.down && p.d === mode.max) || (options.lines.up && p.u === mode.max))
     )
     $('peak').disabled = peakIndex < 0
-    $('peak').textContent =
-      peakIndex < 0 ? '无采样' : '峰值 ' + format(mode.max, mode.rate, options.bits)
+    $('peak').textContent = peakIndex < 0 ? '无采样' : '峰值 ' + format(mode.max, mode.rate, options.bits)
     if (peakIndex >= 0)
       body +=
         '<circle cx="' +
@@ -541,8 +534,53 @@ export function chart() {
   }
 }
 
-function marker(x, top, base, event) {
-  return `<path class="event-marker" stroke="var(--warning)" stroke-dasharray="3 3" d="M${pt(x, top)}V${base}"><title>${esc(event.message || event.kind)}</title></path>`
+const milestones = new Set([
+  'wan.down',
+  'wan.up',
+  'wan.redial',
+  'system.reboot',
+  'system.start',
+  'system.gap'
+])
+
+// Index the full, half-open intervals before thinning glyphs. Inspection always
+// uses the selected bin, even when the axis is too narrow for every dot.
+function eventMarkers(bins, events, y) {
+  const ordered = [...(events || [])].filter((e) => Number.isFinite(e.at)).sort((a, b) => a.at - b.at)
+  let i = 0,
+    body = ''
+  const last = new Map()
+  for (const bin of bins) {
+    bin.messages = []
+    while (i < ordered.length && ordered[i].at < bin.a) i++
+    if (i === ordered.length || ordered[i].at >= bin.z) continue
+    const groups = new Map()
+    while (i < ordered.length && ordered[i].at < bin.z) {
+      const { kind, message, level } = ordered[i++]
+      const text = message || kind
+      if (!text) continue
+      const key = JSON.stringify([kind, text])
+      const group = groups.get(key) || { text, count: 0, important: false }
+      group.count++
+      group.important ||= milestones.has(kind) || level === 'warning' || level === 'critical'
+      groups.set(key, group)
+    }
+    const x = bin.x
+    let highlights = ''
+    for (const [key, { text, count, important }] of groups) {
+      const label = count > 1 ? text + ' ' + count + ' 次' : text
+      bin.messages.push(label)
+      if (!important && last.has(key) && x - last.get(key) < 8) continue
+      last.set(key, x)
+      const title = '<title>' + esc(label) + '</title>'
+      if (important)
+        highlights += `<path class="event-marker" fill="var(--warning)" d="M${pt(x, y - 3.5)}l3.5 3.5-3.5 3.5-3.5-3.5Z">${title}</path>`
+      else
+        body += `<circle class="event-marker" fill="var(--fine)" cx="${x}" cy="${round(y)}" r="1.65">${title}</circle>`
+    }
+    body += highlights
+  }
+  return body
 }
 
 // Empty intervals interrupt the line. Coalesce adjacent missing bins into a
@@ -700,8 +738,7 @@ export function multiChart(
       const p = line.visibleValues.find((p) => p.a <= a && p.z > a)
       labels.push(line.name + ' ' + (p?.value == null ? '无采样' : amount(p.value)))
     }
-    for (const event of currentEvents)
-      if (event.at >= a && event.at < z) labels.push(event.message || event.kind)
+    labels.push(...(bins[i].messages || []))
     const text = [time(a) + ' – ' + time(z), ...labels].join(' · ')
     area.setAttribute('aria-valuenow', i)
     area.setAttribute('aria-valuetext', text)
@@ -770,7 +807,7 @@ export function multiChart(
     }
     const y = (v) => round(190 - (154 * v) / (peak?.value || 1))
     let body = `<text x="8" y="16">${peak ? amount(peak.value) : '无采样'}</text><path stroke="var(--line)" d="M8 190H${width - 8}"/><text x="8" y="212">${time(from)}</text><text x="${width - 8}" y="212" text-anchor="end">${time(to)}</text>`
-    for (const event of currentEvents) body += marker(x(event.at), 28, 190, event)
+    body += eventMarkers(bins, currentEvents, 197)
     for (const l of active) {
       let path = '',
         last

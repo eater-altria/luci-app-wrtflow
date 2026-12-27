@@ -262,6 +262,8 @@ test('offline chart gestures', async (t) => {
     await p.evaluate(() => render({ lines: [{ key: 'k', name: '无数据', points: [[0, 1, 1, 1, 0]] }] }))
     assert.equal(await save.isDisabled(), true)
     assert.equal(await multi.locator('.mc-peak').count(), 0)
+    await multi.press('Home')
+    assert.match(await multi.getAttribute('aria-valuetext'), /无采样/)
     await p.evaluate(() => cleanup())
     assert.equal(await multi.count(), 0)
   })
