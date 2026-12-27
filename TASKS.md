@@ -215,11 +215,11 @@
 | K15 | C | J | A22,B16 | ARCHITECTURE.md、DECISIONS.md | 状态与事件 | 确认数据摘要、事件恢复、汇总范围 | 静态核对计量、主档与版本封装 | 656f989、1606d48、5079884 | INTEGRATED |
 | K16 | 主协调者 | J、RA | K11,J47 | README*、CHANGELOG.md、INTEGRATION.md、ROADMAP.md | v2.0.0 | 公开下载名与已验证的 2.0.0-r3 软件包一致 | 从 45edbb0 独立复建四份包并进行字节比对 | ec79f65、193972a | INTEGRATED |
 | A25 | 主协调者 | RA | A24 | 七份治理文件 | traffic.diagnostics | 定义原始与 IP 共同覆盖、兼容与回退 | CONTRACTS.md、诊断 API 联测 | 0bdf58f、0b5d276 | INTEGRATED |
-| B18 | B | 主协调者、RA | A25 | daemon/traffic_boundary*.go | pppoeBoundary | 只采集验证通过的独占 PPPoE IP 帧 | 双栈、会话、378 组短包组合、隔离 ICMP | 11b1328、bc50804 | VERIFIED |
-| B19 | 主协调者 | RA、B | A25 | daemon/netdev.go、relay.go、sampler.go、traffic_services.go、traffic_recon*.go、traffic.go | Meter、Frame、traffic.diagnostics | 本机承接、分层计量、共同区间与回退 | Go 竞态与 API、清理、重拨及读取时差反例 | 2a30334、6e5c962、8ab7611、66bee7b、75d777e、a459190、0c0e118 | VERIFIED |
+| B18 | B | 主协调者、RA | A25 | daemon/traffic_boundary*.go | pppoeBoundary | 只采集验证通过的独占 PPPoE IP 帧 | 双栈、会话、378 组短包组合、隔离 ICMP | 11b1328、bc50804 | INTEGRATED |
+| B19 | 主协调者 | RA、B | A25 | daemon/netdev.go、relay.go、sampler.go、traffic_services.go、traffic_recon*.go、traffic.go | Meter、Frame、traffic.diagnostics | 本机承接、分层计量、共同区间与回退 | Go 竞态与 API、清理、重拨及读取时差反例 | 2a30334、6e5c962、8ab7611、66bee7b、75d777e、a459190、0c0e118 | INTEGRATED |
 | I28 | I | 主协调者、D | A25 | web/features/diagnostics* | reconciliation | 同期差异、缺测和旧页面兼容 | 浏览器、明暗 320px、连续刷新焦点和旧档回退 | 78e3e53、5762b89、30aabd4 | INTEGRATED |
-| J50 | J、D、主协调者 | B、J | A25 | tests/router-reconcile* | 三机隔离夹具 | 直连、本机、代理、卸载对照 | 10 项宿主测试、三机对照与自有表清理 | 00dbc97、efee342、21138a6、4d139ee、b8ed501、acc0479 | IN_REVIEW |
-| J51 | 主协调者 | J、RA | B18,B19,I28,J50 | package/VERSION、验证报告 | APK、ubus、LuCI | 独立审查、回归、备份、升级和真实同期比对 | 两种架构安装、重启、回退及私有备份校验通过 | b21210f、b8ed501、0b5d276 | IN_PROGRESS |
-| B20 | 主协调者 | B、RA | B18,B19 | daemon/traffic_boundary*.go、traffic_recon*.go | IP 层短帧长度 | 核对内外两层长度，保留原始值，拒绝矛盾计数 | 实机短帧和单元反例 | — | IN_PROGRESS |
-| J52 | J | 主协调者、B | J50,B20 | tests/router-reconcile* | PPPoE 客机 | 双重封装边界的 34 B 数据报在 54 B 入站记录下仍有 34 B 的有效计量 | — | — | IN_PROGRESS |
-| J53 | D、主协调者 | RA、J | B20,J52 | tests/router-minor*、tools/verify.sh、package/VERSION、验证报告 | r2 与 r3 回退 | 归档兼容、双架构回退、实机共同覆盖 | — | — | IN_PROGRESS |
+| J50 | J、D、主协调者 | B、J | A25 | tests/router-reconcile* | 三机隔离夹具 | 直连、本机、代理、卸载对照 | 10 项宿主测试、三机对照与自有表清理 | 00dbc97、efee342、21138a6、4d139ee、b8ed501、acc0479 | INTEGRATED |
+| J51 | 主协调者 | J、RA | B18,B19,I28,J50 | package/VERSION、验证报告 | APK、ubus、LuCI | 独立审查、回归、备份、升级和真实同期比对 | 双架构升级回退、原盘与备份核验、实机同窗对账和冷加载 | b21210f、b8ed501、0b5d276 | INTEGRATED |
+| B20 | 主协调者 | B、RA | B18,B19 | daemon/traffic_boundary*.go、traffic_recon*.go | IP 层短帧长度 | 核对内外两层长度，保留原始值，拒绝矛盾计数 | 单元反例、936 组规则复验、真实内核长度冲突和恢复 | 8dcfb61、a7681dd | VERIFIED |
+| J52 | J、主协调者 | 主协调者、B | J50,B20 | tests/router-reconcile* | PPPoE 客机 | 双重封装边界的 34 B 数据报在 54 B 入站记录下仍有 34 B 的有效计量 | 14 项宿主测试、两种异常后恢复及 12 组增量变异 | 4fcd2e4、7bd5e7c、782e513 | VERIFIED |
+| J53 | D、主协调者 | I、主协调者 | B20,J52 | tests/router-minor*、tools/verify.sh、package/VERSION、验证报告 | r2 与 r3 回退 | 归档兼容、双架构回退、实机共同覆盖 | 双架构安装、重启、回退，真实部署前校验已通过 | 1667182、3c1c069、929d80b | IN_PROGRESS |
