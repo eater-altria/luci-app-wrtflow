@@ -155,6 +155,10 @@ func (s *Sampler) pppoeBoundaryFS(o *Observation, links map[string]Link, lans []
 	// Check both declarations: PPPoE includes the PPP protocol (2 bytes),
 	// IPv4 has total length, IPv6 only declares the payload after 40 bytes.
 	for _, dir := range []string{"down", "up"} {
+		header := int(pppSessionHeader)
+		if dir == "up" {
+			header += int(ethernetHeader)
+		}
 		for size := 20; size < minEthernetPayload; size++ {
 			fmt.Fprintf(&rules, "counter ps%s%d { packets 0 bytes 0 }\n", dir[:1], size)
 		}
@@ -163,9 +167,13 @@ func (s *Sampler) pppoeBoundaryFS(o *Observation, links map[string]Link, lans []
 			if v6 {
 				chain, minSize, offset, fixed = "short6_", 40, 208, 40
 			}
-			fmt.Fprintf(&rules, "chain %s%s {\n@ll,144,16 >= %d return\n", chain, dir, minEthernetPayload+2)
+			// Both headers must describe a long packet to skip the short
+			// checks. An outer length alone can hide a short inner datagram.
+			fmt.Fprintf(&rules, "chain %s%s {\n@ll,144,16 >= %d @ll,%d,16 >= %d return\n", chain, dir, minEthernetPayload+2, offset, minEthernetPayload-fixed)
 			for size := minSize; size < minEthernetPayload; size++ {
-				fmt.Fprintf(&rules, "@ll,144,16 %d @ll,%d,16 %d counter name ps%s%d return\n", size+2, offset, size-fixed, dir[:1], size)
+				// Bound each packet before aggregation. For instance, 55+53
+				// and 54+54 have the same total but only the latter is valid.
+				fmt.Fprintf(&rules, "@ll,144,16 %d @ll,%d,16 %d meta length %d-%d counter name ps%s%d return\n", size+2, offset, size-fixed, size+header, minEthernetPayload+header, dir[:1], size)
 			}
 			rules.WriteString("counter name pmismatch\n}\n")
 		}
@@ -195,7 +203,7 @@ func (s *Sampler) pppoeBoundaryFS(o *Observation, links map[string]Link, lans []
 		}
 		seen[dev], seen[w.Device] = true, true
 		fmt.Fprintf(epoch, "wan %s %s %s %s %s %s\n", w.Name, w.Device, w.Index, links[w.Device].IfLink, links[dev].Index, w.CounterDevice)
-		// Only a fully matched IPv4 packet reaches the length buckets.
+		// Only fully matched IP packets reach the length buckets.
 		chain := func(prefix, hook, dir, src, dst string, priority int) {
 			name := fmt.Sprintf("%s%d", prefix, i)
 			devices[name] = dev
@@ -203,6 +211,10 @@ func (s *Sampler) pppoeBoundaryFS(o *Observation, links map[string]Link, lans []
 			match := fmt.Sprintf("ether saddr %s ether daddr %s ether type 0x8864 @ll,112,16 0x1100 @ll,128,16 0x%04x", src, dst, session.id)
 			fmt.Fprintf(&rules, "%s @ll,144,16 >= 22 @ll,160,16 0x0021 @ll,176,8 & 0xf0 == 0x40 counter name pw%s goto short_%s\n", match, dir, dir)
 			fmt.Fprintf(&rules, "%s @ll,144,16 >= 42 @ll,160,16 0x0057 @ll,176,8 & 0xf0 == 0x60 counter name pw%s goto short6_%s\n", match, dir, dir)
+			// The two goto verdicts finish this base chain. A matching IP
+			// protocol left here failed the length minimum or version check.
+			fmt.Fprintf(&rules, "%s @ll,160,16 0x0021 counter name pmismatch\n", match)
+			fmt.Fprintf(&rules, "%s @ll,160,16 0x0057 counter name pmismatch\n", match)
 			// PFC moves the IP header one byte earlier. Flag only IP, not
 			// control protocols, and never feed it into the fixed offsets.
 			fmt.Fprintf(&rules, "%s @ll,144,16 >= 21 @ll,160,8 0x21 @ll,168,8 & 0xf0 == 0x40 counter name pfc\n", match)
