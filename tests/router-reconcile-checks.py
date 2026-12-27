@@ -64,6 +64,64 @@ class Reconcile(unittest.TestCase):
                 with self.subTest(key=key, value=value), self.assertRaises(RuntimeError):
                     check(rep, diag, {**audit, key: value}, True, 'logical', 128, 192, 64)
 
+    def test_submit_failure_cleanup(self):
+        # Check ordering without allowing a real worker to hang the suite.
+        from unittest.mock import MagicMock
+        link = suite['padded_link']
+        listener, router, upstream, pool = (MagicMock() for _ in range(4))
+        listener.accept.return_value = (upstream, None)
+        pool.submit.side_effect = [Mock(), RuntimeError('second submit')]
+        events = []
+        router.shutdown.side_effect = lambda _: events.append('router')
+        upstream.shutdown.side_effect = lambda _: events.append('upstream')
+        pool.__exit__.side_effect = lambda *_: events.append('pool')
+        contexts = [MagicMock(), MagicMock()]
+        contexts[0].__enter__.return_value = listener
+        contexts[1].__enter__.return_value = router
+        executor = MagicMock()
+        executor.return_value.__enter__.return_value = pool
+        executor.return_value.__exit__.side_effect = pool.__exit__
+        with patch('socket.socket', side_effect=contexts), patch.dict(
+                link.__wrapped__.__globals__, ThreadPoolExecutor=executor):
+            with self.assertRaisesRegex(RuntimeError, 'second submit'):
+                with link(MagicMock(), Mock()):
+                    self.fail('incomplete link exposed')
+        self.assertEqual(events, ['router', 'upstream', 'pool'])
+
+    def test_fault_sequence(self):
+        # A single malformed sample must be followed by a good one immediately.
+        f = suite['fault_windows']
+        pad = suite['Padding']()
+        client = Mock()
+        frame = bytes.fromhex('020400000201 020400000202 8864 1100 002e 0024 0021 '
+                              '45000022000140004001b6d6c0000202c0000201 '
+                              '0000c39d12340001616263646566')
+        results = []
+
+        def ping(cmd):
+            self.assertTrue(pad.armed)
+            for part in cmd.split(' && '):
+                self.assertEqual(part, 'ping -c 1 -W 2 -s 6 192.0.2.2')
+                reply = pad.reply(frame)
+                self.assertEqual(reply[:18], frame[:18])
+                self.assertEqual(reply[20:56], frame[20:])
+                self.assertFalse(any(reply[56:]))
+                results.append((int.from_bytes(reply[18:20], 'big'), len(reply)-14))
+
+        client.command.side_effect = ping
+        check = Mock()
+        with patch('builtins.print'), patch.dict(
+                f.__globals__, history=Mock(return_value={'last': 5, 'total': dict(down=34, up=34)}), api=Mock(return_value={}),
+                next_sample=Mock(side_effect=[10, 15, 20, 25, 30]),
+                mismatches=Mock(side_effect=[(3, 150), (4, 204), (4, 204), (5, 259), (5, 259)]),
+                verify_fault=check):
+            f(Mock(), client, pad)
+        self.assertFalse(pad.armed)
+        self.assertEqual(results, [(48, 54), (36, 54), (36, 55), (36, 53), (36, 54)])
+        self.assertEqual([(c.args[:3], c.args[-1]) for c in check.call_args_list], [
+            (('mismatch', 10, 15), (1, 54)), (('valid', 15, 20), (0, 0)),
+            (('oversize', 20, 25), (1, 55)), (('valid', 25, 30), (0, 0))])
+
     def test_padding_link(self):
         # Checksummed echo reply. Only the outer stream record size changes.
         frame = bytes.fromhex('020400000201 020400000202 8864 1100 002e 0024 0021 '
@@ -156,6 +214,32 @@ class Reconcile(unittest.TestCase):
             bad['reconciliation'][key] = meter(wrong, 34)
             with self.subTest(key=key), self.assertRaises(RuntimeError):
                 run(data=bad)
+
+        check = suite['verify_fault']
+        check('valid', 10, 15, rep, diag, (0, 0))
+        with self.assertRaises(RuntimeError):
+            check('valid', 10, 15, rep, dict(diag, reconciliation=None), (0, 0))
+        for mode, rx, tx, carrier_rx, client_rx, delta in [
+                ('mismatch', 46, 34, 68, 48, (1, 54)),
+                ('oversize', 68, 68, 136, 96, (1, 55))]:
+            report, data = deepcopy((rep, diag))
+            del data['reconciliation']
+            data['commonWAN'].update(meter(rx, tx))
+            data['meters']['devices'].update(meter(client_rx, tx))
+            data['pppoe'][0]['underlay'].update(meter(carrier_rx, tx+22*(tx//34)))
+            data['difference']['down'] = rx-client_rx
+            for row in report['rows']:
+                row.update({'i:pppoe-wan': data['commonWAN'], 'router': zero,
+                            'd:02:04:00:00:01:02': data['meters']['devices'],
+                            'i:eth1': data['pppoe'][0]['underlay']}[row['key']])
+            check(mode, 10, 15, report, data, delta)
+            if mode == 'mismatch':
+                with self.assertRaises(RuntimeError):
+                    check(mode, 10, 15, report, data, (0, 0))
+            for invalid in [dict(data, reconciliation=diag['reconciliation']),
+                            dict(data, meters={}), dict(data, difference=ip)]:
+                with self.assertRaises(RuntimeError):
+                    check(mode, 10, 15, report, invalid, delta)
 
     @patch('builtins.print')
     def test_short_frames(self, _print):

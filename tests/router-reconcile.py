@@ -184,22 +184,34 @@ def check_shutdown(router):
 
 
 class Padding:
-    """One J46 echo reply, AC to router only. Never change PPP or IP data."""
+    """J46 AC to router only. Preserve session, IPv4 and ICMP bytes."""
 
     def __init__(self):
         self.armed = False
         self.changed = 0
+        self.mode = 'valid'
+        self.lengths = (54,)
+
+    def select(self, mode):
+        require(not self.armed, 'padding window still active')
+        self.mode = mode
+        self.lengths = (55, 53) if mode == 'oversize' else (54,)
+        self.changed = 0
+        self.armed = True
 
     def reply(self, frame):
         # Ethernet endpoints, PPPoE v1 session 46, 36 bytes incl. IPv4 protocol.
-        if (self.armed and self.changed == 0 and 56 <= len(frame) <= 60 and
+        if (self.armed and self.changed < len(self.lengths) and 56 <= len(frame) <= 60 and
                 frame.startswith(bytes.fromhex('020400000201 020400000202 8864 1100 002e 0024 0021 45')) and
                 frame[24:26] == b'\x00\x22' and frame[31] == 1 and
                 frame[34:44] == bytes.fromhex('c0000202 c0000201 0000') and
                 not any(frame[56:])):
             # Some drivers already added the minimum Ethernet padding.
+            size = self.lengths[self.changed]
             self.changed += 1
-            return frame.ljust(68, b'\0')
+            if self.mode == 'mismatch':
+                frame = frame[:18] + (48).to_bytes(2, 'big') + frame[20:]
+            return frame.ljust(14+size, b'\0')
         return frame
 
 
@@ -234,9 +246,9 @@ def padded_link(sockets, start_upstream):
         start_upstream(ac)
         upstream, _ = listener.accept()
         with upstream, ThreadPoolExecutor(max_workers=2) as pool:
-            tasks = [pool.submit(pump, router, upstream, None),
-                     pool.submit(pump, upstream, router, pad.reply)]
             try:
+                tasks = [pool.submit(pump, router, upstream, None),
+                         pool.submit(pump, upstream, router, pad.reply)]
                 yield pad
                 for task in tasks:
                     if task.done():
@@ -248,6 +260,96 @@ def padded_link(sockets, start_upstream):
                         endpoint.shutdown(socket.SHUT_RDWR)
                     except OSError:
                         pass
+
+
+def verify_short_raw(rep, diag, start, stop, ip, edge, minimum, expected_diff):
+    require(pair(rep['total']) == ip and rep['covered'] == rep.get('clientSeconds') == stop-start,
+            ('short ICMP delivery and coverage', rep['total']))
+    link = J46['mapping'](diag, False, 'logical')
+    seconds = stop-start
+    rows = {row['key']: pair(row) for row in rep['rows']}
+    underlay = link.get('underlay')
+    require(isinstance(underlay, dict) and underlay.get('seconds') == seconds and
+            rows.get('i:eth1') == pair(underlay) and
+            all(base <= amount <= base + 4096 for base, amount in zip(minimum, pair(underlay))), ('short ICMP carrier', underlay))
+    require(rows.get('i:pppoe-wan') == ip and rows.get('d:02:04:00:00:01:02') == edge and
+            rows.get('router') == (0, 0), ('short ICMP raw rows', rows))
+    meters = diag.get('meters')
+    require(isinstance(meters, dict), 'missing short ICMP meters')
+    for key, meter, expected in [('session', link['session'], ip),
+                                 ('commonWAN', diag.get('commonWAN'), ip),
+                                 ('wan', meters.get('wan'), ip),
+                                 ('devices', meters.get('devices'), edge),
+                                 ('ipv4', meters.get('ipv4'), edge),
+                                 ('router', meters.get('router'), (0, 0))]:
+        require(isinstance(meter, dict) and meter.get('seconds') == seconds and
+                pair(meter) == expected, ('short ICMP', key, meter, expected))
+    diff = diag.get('difference')
+    require(isinstance(diff, dict) and diff.get('from') == start and diff.get('to') == stop and
+            diff.get('seconds') == seconds and signed(diff) == expected_diff,
+            ('short ICMP raw difference', diff))
+
+
+def next_sample(router, after):
+    deadline = time.monotonic() + 12
+    while time.monotonic() < deadline:
+        end = history(router, -15)['last']
+        if end > after:
+            return end
+        time.sleep(.15)
+    raise RuntimeError('no new sample for padding checks')
+
+
+def mismatches(router):
+    text = router.command('nft list counter netdev wrtflow_ip pmismatch')
+    found = re.findall(r'packets (\d+) bytes (\d+)\b', text)
+    require(len(found) == 1, 'missing pmismatch')
+    return tuple(map(int, found[0]))
+
+
+def fault_windows(r, c, pad):
+    # Do not average 55 and 53 into two valid packets. Keep each bad sample
+    # and its immediate recovery separate so adjacent valid seconds cannot mask it.
+    count = mismatches(r)
+    start = next_sample(r, history(r, -15)['last'])
+    for mode in ('mismatch', 'valid', 'oversize', 'valid'):
+        pad.select(mode)
+        try:
+            ping = 'ping -c 1 -W 2 -s 6 192.0.2.2'
+            c.command(' && '.join([ping] * len(pad.lengths)))
+        finally:
+            pad.armed = False
+        require(pad.changed == len(pad.lengths), ('incomplete echo sequence', mode, pad.changed))
+        stop = next_sample(r, start)
+        after = mismatches(r)
+        delta = tuple(a-b for a, b in zip(after, count))
+        rep = history(r, start, stop)
+        diag = api(r, 'traffic.diagnostics', **{'from': start, 'to': stop})
+        verify_fault(mode, start, stop, rep, diag, delta)
+        print('PASS', mode, start, stop, 'pmismatch', delta, 'WAN', pair(rep['total']),
+              'IP covered', diag.get('reconciliation', {}).get('seconds', 0), flush=True)
+        start, count = stop, after
+
+
+def verify_fault(mode, start, stop, rep, diag, delta):
+    require(rep['from'] == start and rep['to'] == stop and stop <= rep['last'] and
+            stop-start == 5, ('expected one sample', start, stop, rep['last']))
+    n = 2 if mode == 'oversize' else 1
+    # Linux PPP accounts the PPP payload before IPv4 trims its 12 trailing
+    # bytes. The LAN and the IP header still carry just 34 bytes per reply.
+    raw = (46 if mode == 'mismatch' else 34*n, 34*n)
+    edge = (48*n, 34*n)
+    diff = (raw[0]-edge[0], 0)
+    verify_short_raw(rep, diag, start, stop, raw, edge, (68*n, 56*n), diff)
+    if mode == 'valid':
+        require(delta == (0, 0), ('mismatch on recovery', delta))
+        verify_extension(diag, start, stop, dict(
+            rawWAN=raw, rawDevices=edge, router=(0, 0), reference=raw, clients=raw,
+            local=(0, 0), rawDifference=diff, difference=(0, 0)))
+    else:
+        if mode == 'mismatch':
+            require(delta == (1, 54), ('PPP length contradiction', delta))
+        require('reconciliation' not in diag, ('unexpected IP evidence', mode))
 
 
 def short_frames(r, c, pad=None):
@@ -276,33 +378,8 @@ def short_frames(r, c, pad=None):
     total = sum(size+28 for size in sizes)
     ip = (total, total)
     edge = (total+14*len(sizes), total)
-    require(pair(rep['total']) == ip and rep['covered'] == rep.get('clientSeconds') == stop-start,
-            ('short ICMP delivery and coverage', rep['total']))
-    link = J46['mapping'](diag, False, 'logical')
-    seconds = stop-start
-    rows = {row['key']: pair(row) for row in rep['rows']}
-    # The padded reply adds 12 bytes on the carrier only, not on the LAN.
     minimum = (68, 56) if pad is not None else (total + 22*len(sizes),)*2
-    underlay = link.get('underlay')
-    require(isinstance(underlay, dict) and underlay.get('seconds') == seconds and
-            rows.get('i:eth1') == pair(underlay) and
-            all(base <= amount <= base + 4096 for base, amount in zip(minimum, pair(underlay))), ('short ICMP carrier', underlay))
-    require(rows.get('i:pppoe-wan') == ip and rows.get('d:02:04:00:00:01:02') == edge and
-            rows.get('router') == (0, 0), ('short ICMP raw rows', rows))
-    meters = diag.get('meters')
-    require(isinstance(meters, dict), 'missing short ICMP meters')
-    for key, meter, expected in [('session', link['session'], ip),
-                                 ('commonWAN', diag.get('commonWAN'), ip),
-                                 ('wan', meters.get('wan'), ip),
-                                 ('devices', meters.get('devices'), edge),
-                                 ('ipv4', meters.get('ipv4'), edge),
-                                 ('router', meters.get('router'), (0, 0))]:
-        require(isinstance(meter, dict) and meter.get('seconds') == seconds and
-                pair(meter) == expected, ('short ICMP', key, meter, expected))
-    diff = diag.get('difference')
-    require(isinstance(diff, dict) and diff.get('from') == start and diff.get('to') == stop and
-            diff.get('seconds') == seconds and signed(diff) == (-14*len(sizes), 0),
-            ('short ICMP raw difference', diff))
+    verify_short_raw(rep, diag, start, stop, ip, edge, minimum, (-14*len(sizes), 0))
     verify_extension(diag, start, stop, dict(
         rawWAN=ip, rawDevices=edge, router=(0, 0), reference=ip, clients=ip,
         local=(0, 0), rawDifference=(-14*len(sizes), 0), difference=(0, 0)))
@@ -340,6 +417,7 @@ def experiment(r, c, ac, pad):
         g.command('chmod +x traffic')
     short_frames(r, c)
     short_frames(r, c, pad)
+    fault_windows(r, c, pad)
     observe(r, c, 'direct', False)
     offload(True)
     observe(r, c, 'direct', True)
