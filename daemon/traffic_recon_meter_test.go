@@ -338,3 +338,19 @@ func TestReconciliationObservedShortFrame(t *testing.T) {
 		t.Fatal("accepted excessive padding")
 	}
 }
+
+func TestReconciliationObservedPaddedUplink(t *testing.T) {
+	prev, cur := testCarrierSample(), testCarrierSample()
+	for _, k := range []string{"pwup", "psu40"} {
+		cur.data[k] = 12 * 68
+		cur.packets[k] = 12
+	}
+	if got, ok := cur.payload(prev, false, 5*time.Second); !ok || got != 12*40 {
+		t.Fatalf("padded upload: %d %v", got, ok)
+	}
+	cur.data["pwup"]++
+	cur.data["psu40"]++
+	if _, ok := cur.payload(prev, false, 5*time.Second); ok {
+		t.Fatal("accepted excess egress padding")
+	}
+}

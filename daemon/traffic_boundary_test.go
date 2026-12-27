@@ -212,7 +212,7 @@ func TestBoundaryDual(t *testing.T) {
 	if !ok || len(b.devices) != 4 || strings.Count(b.rules, "counter pw") != 2 || strings.Count(boundaryIPRules(b.rules), "counter name ") != 8 || strings.Count(boundaryIPRules(b.rules), "@ll,128,16 0x002f") != 4 {
 		t.Fatal(b)
 	}
-	if strings.Count(b.rules, " { packets 0 bytes 0 }") != 56 || strings.Count(b.rules, "counter name ") != 92 || strings.Count(b.rules, "counter name pfc") != 8 {
+	if strings.Count(b.rules, " { packets 0 bytes 0 }") != 56 || strings.Count(b.rules, "counter name ") != 92+32 || strings.Count(b.rules, "counter name pfc") != 8 {
 		t.Fatal(b.rules)
 	}
 	for _, line := range strings.Split(b.rules, "\n") {
@@ -261,9 +261,9 @@ func TestBoundaryPaddingAndPFC(t *testing.T) {
 		t.Errorf("PFC rules=%d, want 4", got)
 	}
 	for _, dir := range []string{"down", "up"} {
-		header := 8
+		header, want4, want6 := 8, 27, 7
 		if dir == "up" {
-			header = 22
+			header, want4, want6 = 22, 27+26, 7+6
 		}
 		six := "short6_" + dir
 		start6 := strings.Index(b.rules, "chain "+six+" {\n")
@@ -271,7 +271,7 @@ func TestBoundaryPaddingAndPFC(t *testing.T) {
 			t.Fatal(six)
 		}
 		body6, _, _ := strings.Cut(b.rules[start6:], "}\n")
-		if !strings.HasPrefix(body6, "chain "+six+" {\n@ll,144,16 >= 48 @ll,208,16 >= 6 return\n") || strings.Count(body6, "counter name ") != 7 || !strings.HasSuffix(body6, "counter name pmismatch\n") {
+		if !strings.HasPrefix(body6, "chain "+six+" {\n@ll,144,16 >= 48 @ll,208,16 >= 6 return\n") || strings.Count(body6, "counter name ") != want6 || !strings.HasSuffix(body6, "counter name pmismatch\n") {
 			t.Fatal(body6)
 		}
 		for size := 40; size < 46; size++ {
@@ -290,7 +290,7 @@ func TestBoundaryPaddingAndPFC(t *testing.T) {
 		if !strings.HasPrefix(body, "chain "+chain+" {\n@ll,144,16 >= 48 @ll,192,16 >= 46 return\n") {
 			t.Error("long frames must bypass short-length comparisons")
 		}
-		if strings.Count(body, "counter name ") != 27 || !strings.HasSuffix(body, "counter name pmismatch\n") {
+		if strings.Count(body, "counter name ") != want4 || !strings.HasSuffix(body, "counter name pmismatch\n") {
 			t.Fatal(body)
 		}
 		for size := 20; size <= 45; size++ {
@@ -304,7 +304,7 @@ func TestBoundaryPaddingAndPFC(t *testing.T) {
 
 func TestBoundaryProtocolOffsets(t *testing.T) {
 	b, ok := newBoundaryFixture().boundary()
-	if !ok || strings.Count(b.rules, "counter pfc { packets 0 bytes 0 }") != 1 || strings.Count(b.rules, "counter name ") != 80 {
+	if !ok || strings.Count(b.rules, "counter pfc { packets 0 bytes 0 }") != 1 || strings.Count(b.rules, "counter name ") != 80+32 {
 		t.Fatal(b)
 	}
 	local, peer := "02:04:00:00:02:01", "02:04:00:00:02:02"
@@ -324,6 +324,43 @@ func TestBoundaryProtocolOffsets(t *testing.T) {
 		} {
 			if strings.Count(b.rules, "\n"+prefix+suffix+"\n") != 1 {
 				t.Error(prefix + suffix)
+			}
+		}
+	}
+}
+
+func TestBoundaryUplinkPaddedPayload(t *testing.T) {
+	b, ok := newBoundaryFixture().boundary()
+	if !ok {
+		t.Fatal("missing boundary")
+	}
+	const outer = "@ll,144,16 48 "
+	if got := strings.Count(b.rules, outer); got != 32 {
+		t.Errorf("uplink 48-byte declarations: got %d want 32", got)
+	}
+	for _, s := range []struct {
+		chain              string
+		offset, min, fixed int
+	}{
+		{"short_", 192, 20, 0}, {"short6_", 208, 40, 40},
+	} {
+		for _, dir := range []string{"down", "up"} {
+			_, rest, ok := strings.Cut(b.rules, "chain "+s.chain+dir+" {\n")
+			body, _, closed := strings.Cut(rest, "}\n")
+			if !ok || !closed {
+				t.Fatal(s.chain, dir)
+			}
+			if dir == "down" {
+				if strings.Contains(body, outer) {
+					t.Fatal("outbound-only exception at ingress")
+				}
+				continue
+			}
+			for length := s.min; length < 46; length++ {
+				rule := fmt.Sprintf("@ll,144,16 48 @ll,%d,16 %d meta length 68 counter name psu%d return\n", s.offset, length-s.fixed, length)
+				if strings.Count(body, rule) != 1 || strings.Index(body, rule) > strings.Index(body, "counter name pmismatch") {
+					t.Fatalf("missing exact outbound case %s", rule)
+				}
 			}
 		}
 	}

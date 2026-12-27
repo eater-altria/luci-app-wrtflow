@@ -152,7 +152,7 @@ func (s *Sampler) pppoeBoundaryFS(o *Observation, links map[string]Link, lans []
 	rules.WriteString("counter pfc { packets 0 bytes 0 }\n")
 	rules.WriteString("counter pmismatch { packets 0 bytes 0 }\n")
 	// A short datagram can be padded before or after PPPoE encapsulation.
-	// Check both declarations: PPPoE includes the PPP protocol (2 bytes),
+	// Check both declarations. PPPoE includes the PPP protocol (2 bytes),
 	// IPv4 has total length, IPv6 only declares the payload after 40 bytes.
 	for _, dir := range []string{"down", "up"} {
 		header := int(pppSessionHeader)
@@ -174,6 +174,15 @@ func (s *Sampler) pppoeBoundaryFS(o *Observation, links map[string]Link, lans []
 				// Bound each packet before aggregation. For instance, 55+53
 				// and 54+54 have the same total but only the latter is valid.
 				fmt.Fprintf(&rules, "@ll,144,16 %d @ll,%d,16 %d meta length %d-%d counter name ps%s%d return\n", size+2, offset, size-fixed, size+header, minEthernetPayload+header, dir[:1], size)
+			}
+			if dir == "up" {
+				// An already padded LAN datagram can reach the PPPoE
+				// encapsulator as 46 bytes. The outer declaration includes
+				// this padding. Accept only the exact on-link size, and
+				// still use the IP header to select the byte count.
+				for size := minSize; size < minEthernetPayload; size++ {
+					fmt.Fprintf(&rules, "@ll,144,16 %d @ll,%d,16 %d meta length %d counter name psu%d return\n", minEthernetPayload+2, offset, size-fixed, minEthernetPayload+header, size)
+				}
 			}
 			rules.WriteString("counter name pmismatch\n}\n")
 		}
