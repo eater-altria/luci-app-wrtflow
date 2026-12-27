@@ -25,6 +25,55 @@ def sample():
 
 
 class Reconcile(unittest.TestCase):
+    def test_egress_frame(self):
+        # Validate the fixed guest bytes without opening a packet socket.
+        import re
+        import struct
+        source = Path(__file__).with_name('router-reconcile-egress.go').read_text()
+        literal = source.split('hex.DecodeString(', 1)[1].split(')', 1)[0]
+        frame = bytes.fromhex(''.join(re.findall('"([a-f0-9]+)"', literal)))
+        self.assertEqual(len(frame), 68)
+        self.assertEqual(frame[:22], bytes.fromhex('020400000202 020400000201 8864 1100 002e 0030 0021'))
+        self.assertEqual(frame[22:28], bytes.fromhex('4500 0028 0036'))
+        self.assertEqual(frame[31], 17)
+        self.assertEqual(sum(struct.unpack('!10H', frame[22:42])) % 65535, 0)
+        self.assertEqual(frame[34:42], bytes.fromhex('c0000201 c0000202'))
+        self.assertEqual(struct.unpack('!HH', frame[44:48]), (9000, 20))
+        self.assertEqual(frame[62:], bytes(6))
+
+    def test_egress_only(self):
+        def meter(up):
+            return dict(seconds=5, down=0, up=up)
+
+        zero, carrier = meter(0), meter(68)
+        raw = dict(zero, **{'from': 10, 'to': 15})
+        rep = {'from': 10, 'to': 15, 'last': 15, 'covered': 5, 'clientSeconds': 5,
+               'total': zero, 'rows': [dict(carrier, key='i:eth1')]}
+        link = dict(name='wan', device='pppoe-wan', protocol='pppoe', known=True, up=True,
+                    carrier='eth1', counterDevice='pppoe-wan')
+        diag = dict(telemetry=dict(softwareOffload=False, rules=True, wans=[link]),
+                    issues=[], hardwareOffload=False, commonWAN=zero, difference=raw, history=[raw],
+                    pppoe=[dict(name='wan', logical='pppoe-wan', carrier='eth1', source='logical',
+                                session=zero, underlay=carrier)],
+                    meters=dict(wan=zero, devices=zero, router=zero),
+                    reconciliation=dict(seconds=5, rawWAN=zero, rawDevices=zero, router=zero,
+                                        reference=meter(40), clients=zero, local=zero,
+                                        rawDifference=zero, difference=meter(40), history=[dict(raw, up=40)]))
+        counts = dict(tx=(1, 68), rx=(1, 54), pwup=(1, 68), psu40=(1, 68), pmismatch=(0, 0))
+        verify = suite['verify_egress']
+        verify(10, 15, rep, diag, counts)
+        for key in counts:
+            changed = (1, 68) if key == 'pmismatch' else (0, 0)
+            with self.subTest(key=key), self.assertRaises(RuntimeError):
+                verify(10, 15, rep, diag, {**counts, key: changed})
+        for key in ('reference', 'difference', 'rawWAN', 'router', 'clients', 'local'):
+            bad = deepcopy(diag)
+            bad['reconciliation'][key] = meter(46)
+            with self.subTest(key=key), self.assertRaises(RuntimeError):
+                verify(10, 15, rep, bad, counts)
+        with self.assertRaises(RuntimeError):
+            verify(10, 15, rep, dict(diag, reconciliation=None), counts)
+
     def test_mixed(self):
         diag, values = sample()
         verify(diag, 10, 20, values)

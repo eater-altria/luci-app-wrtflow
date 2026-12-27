@@ -1,5 +1,6 @@
 """J50. Run with --run --daemon build/wrtflow --images .work/vm.
 
+Add --egress-only for the separate J54 outbound padding case.
 Three disposable ARM64 guests on private Unix links. Transparent mode uses
 IP_TRANSPARENT + policy routing, not the nft tproxy module or a full proxy.
 No extra capture process, modified daemon, or host network is required.
@@ -445,7 +446,64 @@ def experiment(r, c, ac, pad):
     check_shutdown(r)
 
 
-def run(work, sockets, kernel, token, guests):
+def egress_counter(guest, name, table='wrtflow_ip'):
+    out = guest.command(f'nft list counter netdev {table} {name}')
+    match = re.findall(r'packets (\d+) bytes (\d+)\b', out)
+    require(len(match) == 1, ('missing egress evidence', table, name))
+    return tuple(map(int, match[0]))
+
+
+def verify_egress(start, stop, rep, diag, counts):
+    # AF_PACKET bypasses the logical PPP socket and inet output. It must
+    # leave all original IP meters alone, and credit only the wire reference.
+    seconds = stop - start
+    require(counts == dict(tx=(1, 68), rx=(1, 54), pwup=(1, 68),
+                           psu40=(1, 68), pmismatch=(0, 0)), counts)
+    require(seconds >= 5 and rep['from'] == start and rep['to'] == stop == rep['last'] and
+            rep['covered'] == rep['clientSeconds'] == seconds and
+            pair(rep['total']) == (0, 0), 'egress raw WAN')
+    link = J46['mapping'](diag, False, 'logical')
+    carrier = link['underlay']
+    require(carrier['seconds'] == seconds and pair(carrier)[1] >= 68 and
+            J04['totals'](rep).get('i:eth1') == pair(carrier), ('carrier', carrier))
+    for meter in (link['session'], diag['commonWAN'], diag['meters']['wan'],
+                  diag['meters']['devices'], diag['meters']['router']):
+        require(meter['seconds'] == seconds and pair(meter) == (0, 0), meter)
+    diff = diag['difference']
+    require((diff['from'], diff['to'], diff['seconds']) == (start, stop, seconds)
+            and signed(diff) == (0, 0), diff)
+    verify_extension(diag, start, stop, dict(
+        rawWAN=(0, 0), rawDevices=(0, 0), router=(0, 0), reference=(0, 40),
+        clients=(0, 0), local=(0, 0), rawDifference=(0, 0), difference=(0, 40)))
+
+
+def egress_only(router, ac):
+    J46['ready'](router, False, 'logical')
+    # Match both length fields and the fixed session, addresses and probe ID
+    # independently at both netdev hooks. RX has already pulled Ethernet.
+    for guest, hook, dev, length in [(router, 'egress', 'eth1', 68), (ac, 'ingress', 'eth0', 54)]:
+        guest.command("nft 'add table netdev j54; add counter netdev j54 probe; "
+                      f"add chain netdev j54 audit {{ type filter hook {hook} device {dev} priority 505; policy accept; }}; "
+                      "add rule netdev j54 audit ether saddr 02:04:00:00:02:01 ether daddr 02:04:00:00:02:02 "
+                      "ether type 0x8864 @ll,112,16 0x1100 @ll,128,16 46 @ll,144,16 48 @ll,160,16 0x0021 "
+                      f"@ll,176,8 0x45 @ll,192,16 40 @ll,208,16 54 meta length {length} counter name probe'")
+    names = ('pwup', 'psu40', 'pmismatch')
+    before = {k: egress_counter(router, k) for k in names}
+    start = next_sample(router, history(router, -15)['last'])
+    router.command('chmod +x traffic && ./traffic')
+    stop = next_sample(router, start)
+    rep = history(router, start)
+    diag = api(router, 'traffic.diagnostics', **{'from': start, 'to': stop})
+    counts = dict(tx=egress_counter(router, 'probe', 'j54'), rx=egress_counter(ac, 'probe', 'j54'))
+    for key in names:
+        counts[key] = tuple(a-b for a, b in zip(egress_counter(router, key), before[key]))
+    print(json.dumps(dict(egress=counts, pppoe=diag['pppoe'], raw=diag['difference'],
+                          reconciliation=diag.get('reconciliation'))), flush=True)
+    verify_egress(start, stop, rep, diag, counts)
+    print('PASS outbound PPPoE 48, IPv4 40, TX 68, AC RX 54, reference up 40', flush=True)
+
+
+def run(work, sockets, kernel, token, guests, outbound=False):
     for role in J04['nodes']:
         if role != 'router':
             for _ in range(100):
@@ -461,10 +519,10 @@ def run(work, sockets, kernel, token, guests):
         guests['upstream'] = J04['Guest']('upstream', work, kernel, directory, token)
 
     with padded_link(sockets, start_upstream) as pad:
-        boot_and_test(guests, pad)
+        boot_and_test(guests, pad, outbound)
 
 
-def boot_and_test(guests, pad):
+def boot_and_test(guests, pad, outbound=False):
     for guest in guests.values():
         guest.wait('Please press Enter|Please press ENTER')
         guest.send('')
@@ -489,6 +547,9 @@ def boot_and_test(guests, pad):
                    "test \"$(jsonfilter -i status.json -e '@.proto')\" = pppoe && "
                    "test \"$(jsonfilter -i status.json -e '@.device')\" = eth1 && "
                    "test \"$(jsonfilter -i status.json -e '@.l3_device')\" = pppoe-wan")
+    if outbound:
+        egress_only(router, ac)
+        return
     experiment(router, client, ac, pad)
 
 
@@ -499,6 +560,7 @@ def main():
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument('--run', action='store_true')
     mode.add_argument('--check', action='store_true', help='offline image and build checks only')
+    parser.add_argument('--egress-only', action='store_true', help='J54 only, skip J50/J52 windows')
     args = parser.parse_args()
     cache = ROOT / '.work'
     cache.mkdir(exist_ok=True)
@@ -508,8 +570,9 @@ def main():
         env = dict(os.environ, GOOS='linux', GOARCH='arm64', CGO_ENABLED='0', GOWORK='off',
                    GOENV='off', GOFLAGS='', GOPROXY='off', GOTOOLCHAIN='local', GOMAXPROCS='2',
                    GOCACHE=str(cache / 'j46-cache'))
+        helper = 'router-reconcile-egress.go' if args.egress_only else 'router-reconcile.go'
         subprocess.run(['go', 'build', '-trimpath', '-buildvcs=false', '-o', work/'traffic',
-                        HERE/'router-reconcile.go'], cwd=ROOT, env=env, check=True, timeout=180)
+                        HERE/helper], cwd=ROOT, env=env, check=True, timeout=180)
         with tarfile.open(work/'data.tar', 'a') as disk:
             disk.add(work/'traffic', arcname='traffic')
             disk.add(HERE/'router-reconcile.nft', arcname='audit.nft')
@@ -519,7 +582,7 @@ def main():
         with tempfile.TemporaryDirectory(dir='/tmp') as sockets:
             guests = {}
             try:
-                run(work, Path(sockets), kernel, token, guests)
+                run(work, Path(sockets), kernel, token, guests, args.egress_only)
             finally:
                 for guest in guests.values():
                     guest.close()
