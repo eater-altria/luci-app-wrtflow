@@ -225,4 +225,4 @@
 | J53 | D、主协调者 | I、主协调者 | B20,J52 | tests/router-minor*、tools/verify.sh、package/VERSION、验证报告 | r2 与 r3 回退 | 归档兼容、双架构回退、实机共同覆盖 | 双架构升级、重启、回退通过。实机原始覆盖正常，出站导致 IP 缺测，已转 B21 修复 | 1667182、3c1c069、929d80b、4421fef | INTEGRATED |
 | B21 | 主协调者 | RA、B | B20,J53 | daemon/traffic_boundary*.go、traffic_recon*test.go | 出站最小帧与 IP 声明 | 只识别 68/48 出站长度组合，保留其他异常拒绝和原始量 | 实机逐包比对，256 组新边界和 936 组既有边界复核，出站 68 B 计为 40 B IP | 7c3f2e7、0f83f26、2be1ce6 | INTEGRATED |
 | J54 | J | 主协调者、B | B21,J52 | tests/router-reconcile*.py | 出站填充回放 | 观察真实内核的 40 B IP、48 B PPPoE 声明、68 B 发送包，原反例不变 | 隔离内核发送 68 B、接收 54 B、参考 IP 40 B。5 项历史反例和 20 项计数器变异均被拒绝 | 02d984a、97e04f1、e7cee19 | INTEGRATED |
-| J55 | D、主协调者 | I、主协调者 | J53,B21 | package/VERSION、tests/router-minor*、tools/verify.sh、验证报告 | 2.0.1-r4 双架构 | 旧档保存、重启、回退、真机有效覆盖与差额 | — | — | IN_PROGRESS |
+| J55 | D、主协调者 | I、主协调者 | J53,B21 | package/VERSION、tests/router-minor*、tools/verify.sh、验证报告 | 2.0.1-r4 双架构 | 旧档保存、重启、回退、真机有效覆盖与差额 | 双架构升级与回退、六组历史往返、真机 900 秒共同覆盖、895 秒落盘复读和跨版本核对通过 | cf7ef0e、97e04f1、c186bcb、ba5eca2 | INTEGRATED |
