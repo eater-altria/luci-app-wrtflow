@@ -1,0 +1,210 @@
+{
+  "snapshot": "782e513a1477929da4dfa6df14369d96d8175244",
+  "version": "2.0.1-r3",
+  "packages": {
+    "luci-app-wrtflow-2.0.1-r3.aarch64_generic.apk": {
+      "bytes": 3437135,
+      "sha256": "93ff411330c92d1972de0b8b552c6436ecbb7486fb8e6a620254f9003b91df2a"
+    },
+    "luci-app-wrtflow-2.0.1-r3.x86_64.apk": {
+      "bytes": 3783926,
+      "sha256": "0a19b1dcd58138ccab509116713abf48a90d3a5929398bc1943882018f19e33f"
+    },
+    "luci-app-wrtflow_2.0.1-r3_aarch64_generic.ipk": {
+      "bytes": 3431347,
+      "sha256": "68be00c1aaf3338c13114494f4b1a11923fb35e191bb0923d621825598ddb553"
+    },
+    "luci-app-wrtflow_2.0.1-r3_x86_64.ipk": {
+      "bytes": 3779020,
+      "sha256": "22167c346968b223b39026542e23ba5e6896d69bf2908e2cfea0b89fa889b786"
+    }
+  },
+  "daemon": {
+    "bytes": 8257662,
+    "sha256": "3132328aebdc83002fa964b1d8dbb22c36edf99e89dd60420ca05316fc5b4f5b"
+  },
+  "html": {
+    "bytes": 357124,
+    "sha256": "cfed8fa57bc253e9099180e7953e1cf365adecce9a288f7abbc7cbe1a0165a32"
+  },
+  "daemonTests": {
+    "raceTopLevelPassed": 634,
+    "subtestsPassed": 540,
+    "gatedByLimits": 6,
+    "separateStorageRun": {
+      "topLevelPassed": 12,
+      "subtestsPassed": 43
+    }
+  },
+  "node": {
+    "unit": 24,
+    "feature": 128,
+    "interactions": 47
+  },
+  "layout": {
+    "cases": 304,
+    "issues": 0
+  },
+  "isolatedReconciliation": [
+    {
+      "mode": "direct",
+      "software": false,
+      "source": "logical",
+      "seconds": 10,
+      "rawDifference": {
+        "down": -10752,
+        "up": 0
+      },
+      "difference": {
+        "down": 0,
+        "up": 0
+      },
+      "reference": {
+        "down": 414720,
+        "up": 119808
+      }
+    },
+    {
+      "mode": "direct",
+      "software": true,
+      "source": "logical",
+      "seconds": 10,
+      "rawDifference": {
+        "down": -418992,
+        "up": 0
+      },
+      "difference": {
+        "down": 0,
+        "up": 0
+      },
+      "reference": {
+        "down": 414720,
+        "up": 119808
+      }
+    },
+    {
+      "mode": "transparent",
+      "software": true,
+      "source": "logical",
+      "seconds": 10,
+      "rawDifference": {
+        "down": -176200,
+        "up": -29952
+      },
+      "difference": {
+        "down": 0,
+        "up": 0
+      },
+      "reference": {
+        "down": 207360,
+        "up": 59904
+      }
+    },
+    {
+      "mode": "transparent",
+      "software": false,
+      "source": "logical",
+      "seconds": 10,
+      "rawDifference": {
+        "down": -108160,
+        "up": -29952
+      },
+      "difference": {
+        "down": 0,
+        "up": 0
+      },
+      "reference": {
+        "down": 207360,
+        "up": 59904
+      }
+    },
+    {
+      "mode": "redirect",
+      "software": true,
+      "source": "logical",
+      "seconds": 10,
+      "rawDifference": {
+        "down": -425472,
+        "up": -119808
+      },
+      "difference": {
+        "down": 0,
+        "up": 0
+      },
+      "reference": {
+        "down": 414720,
+        "up": 119808
+      }
+    },
+    {
+      "mode": "redirect",
+      "software": false,
+      "source": "logical",
+      "seconds": 5,
+      "rawDifference": {
+        "down": -425472,
+        "up": -119808
+      },
+      "difference": {
+        "down": 0,
+        "up": 0
+      },
+      "reference": {
+        "down": 414720,
+        "up": 119808
+      }
+    },
+    {
+      "mode": "redirect",
+      "software": false,
+      "source": "logical",
+      "seconds": 5,
+      "rawDifference": {
+        "down": -554,
+        "up": -156
+      },
+      "difference": {
+        "down": 0,
+        "up": 0
+      },
+      "reference": {
+        "down": 540,
+        "up": 156
+      }
+    },
+    {
+      "mode": "redirect",
+      "software": false,
+      "source": "carrier",
+      "seconds": 10,
+      "rawDifference": {
+        "down": -408336,
+        "up": -102672
+      },
+      "difference": {
+        "down": 0,
+        "up": 0
+      },
+      "reference": {
+        "down": 414720,
+        "up": 119808
+      }
+    }
+  ],
+  "guestSuites": {
+    "firmware": "ImmortalWrt 25.12.2",
+    "kernel": "6.12.103",
+    "dualWAN": true,
+    "pppoe": true,
+    "shortFrames": true,
+    "lengthConflicts": true,
+    "nextSampleRecovery": true,
+    "counterCleanup": true,
+    "upgradeFrom": "2.0.1-r2",
+    "downgradeTo": "2.0.1-r2",
+    "architectures": [
+      "aarch64_generic",
+      "x86_64"
+    ]
+  }
+}
